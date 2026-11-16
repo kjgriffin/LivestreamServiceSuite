@@ -1,0 +1,200 @@
+/// @lsb-import v1 id="sys:header"
+
+////////////////////////////////////
+// XENON AUTO GEN: From Service File 'fixture1-full-service.html'
+////////////////////////////////////
+
+// #DEFINE PEW-BIBLES
+// #DEFINE GRAND_PIANO_COMMUNION
+/// @lsb-import /v1 id="sys:header"
+/// @lsb-import v1 id="el-e739" type="ExternalPrefab" block="TITLEPAGE" order="0" inf="true" src="e73956bfefdd3bc8" gen="Converted into CopyTilte [Flags=UseCopyTitle]"
+#scripted
+{
+
+    first=#callscript{scriptname(load-master-panel)}
+
+    #scope(copytitle)
+    {
+        #var("html.Layout", "Xenon.Titles::CopyTitle")
+    
+        /// </MANUAL_UPDATE name='TitlePage Details'>
+        #html
+        {
+            text[service-name]{Grace Community Worship}
+            text[service-type]{Worship Service}
+            text[service-date]{November 8, 2026}
+            /// </MANUAL_UPDATE name='Service Time'>
+            text[service-time]{11:00 a.m.}
+            text[ack-lsb]{Music copyright placeholder text for the import smoke test.<br>}
+            text[ack-bible]
+            {
+    #IF PEW-BIBLES
+            Scripture quotations marked(NIV) are taken from the Holy Bible, New International Version®, NIV®. Copyright © 1973, 1978, 1984, 2011 by Biblica, Inc.™ Used by permission of Zondervan.All rights reserved worldwide. www.zondervan.comThe “NIV” and “New International Version” are trademarks registered in the United States Patent and Trademark Office by Biblica, Inc.™
+    #ENDIF
+            }
+            text[ack-ccli]{CCLI License # 524846; CSPL127841}
+            img[hc-logo](HCLogo-white)
+            img[church-img](HCChurch-cartoon)
+        }::postset(last=5)
+    }
+    
+
+}
+/// @lsb-import /v1 id="el-e739"
+/// @lsb-import v1 id="el-68a6" type="ExternalPrefab" block="HYMN_INTRO" order="3" inf="true" src="68a6e53790dd68f0" gen="Next element is [hymn]"
+#scope(upnext-hymn)
+{
+    #var("html.Layout", "Xenon.HymnTitles::UpNext")
+    #scripted
+    {
+        first=#callscript{scriptname(upnext-first)}
+        duplast=#callscript{scriptname(upnext-last)}
+
+        #html
+        {
+            text[annotation]{Great Is Thy Faithfulness}
+            text[hymn]{}
+        }
+    }
+}
+/// @lsb-import /v1 id="el-68a6"
+/// @lsb-import v1 id="el-ada3" type="LSBElementHymn" block="HYMN" order="4" inf="false" src="ada3bc3e2ae3bb8c" gen="[Top LSB Element]; (E) => E.C:hymn"
+#texthymn("Hymn", "Great Is Thy Faithfulness", "", "", "")
+{
+    #verse(Verse 1)
+    {
+        When I survey the wondrous cross
+        On which the Prince of glory died
+    }
+    #verse(Verse 2)
+    {
+        My ransomer his blood has shed
+        Tis all the price I paid for sin
+    }
+}::postset(last=6)
+/// @lsb-import /v1 id="el-ada3"
+/// @lsb-import v1 id="sys:pilot-a"
+>>pilot{
+    <0>{
+        run[lectern](READING)@15:READING;
+    }
+}
+/// @lsb-import /v1 id="sys:pilot-a"
+/// @lsb-import v1 id="el-5fa2" type="LSBElementReading" block="READING" order="5" inf="false" src="5fa20edc7282cde5" gen="[Top LSB Element]; (E) => E.C:reading"
+#liturgy{
+ All: Thank you, Lord, for your word.
+}::postset(first=7)
+#reading("The Word of God", "1 Corinthians 13:1-8")
+/// @lsb-import /v1 id="el-5fa2"
+/// @lsb-import v1 id="sys:pilot-b"
+>>pilot{
+    <0>{
+        run[center](FRONT)@15:FRONT;
+    }
+}
+/// @lsb-import /v1 id="sys:pilot-b"
+/// @lsb-import v1 id="el-46db" type="ExternalPrefab" block="MISC_CORPERATE" order="6" inf="true" src="46db4e0874b38c34" gen="Next element NOT [liturgy] is [UNKNOWN]. Previous element was [liturgy]"
+#liturgyoff
+/// @lsb-import /v1 id="el-46db"
+/// @lsb-import v1 id="el-361b" type="LSBElementIsPrefab" block="CREED" order="7" inf="false" src="361b717d77120c62" gen="[Top LSB Element]; (E) => E.C:prayer; (E) => E has <Caption>"
+#nicenecreed
+/// @lsb-import /v1 id="el-361b"
+/// @lsb-import v1 id="sys:pilot-c"
+>>pilot{
+    <0>{
+        run[pulpit](JESUS)@15:JESUS;
+        run[center](SERMON)@15:SERMON;
+        run[lectern](SERMON)@15:SERMON;
+    }
+}
+/// @lsb-import /v1 id="sys:pilot-c"
+/// @lsb-import v1 id="el-0a81" type="LSBElementCaption" block="SERMON" order="8" inf="false" src="0a817d1b4f840cdb" gen="[Top LSB Element]; (E) => E.C:caption; ===> INCLUDED [servicifier known caption]"
+#scope(Sermon)
+{
+    #var("html.Layout", "Xenon.Sermons::html.SermonTitleBar")
+
+    #scripted
+    {
+
+        first=#callscript{scriptname(sermon)}
+
+        #html
+        {
+            /// </MANUAL_UPDATE name='preacher'>
+            text[preacher]{PREACHER}
+            /// </MANUAL_UPDATE name='sermon title'>
+            text[title]{SERMON_TITLE}
+            /// </MANUAL_UPDATE name='sermon text'>
+            text[reference]{REFERENCE}
+        }
+    }
+}
+/// @lsb-import /v1 id="el-0a81"
+/// @lsb-import v1 id="el-0fc7" type="ExternalPrefab" block="HYMN_INTRO" order="9" inf="true" src="0fc703f4004df36e" gen="Next element is [hymn]"
+#scope(upnext-hymn)
+{
+    #var("html.Layout", "Xenon.HymnTitles::UpNext")
+    #scripted
+    {
+        first=#callscript{scriptname(upnext-first)}
+        duplast=#callscript{scriptname(upnext-last)}
+
+        #html
+        {
+            text[annotation]{A Mighty Fortress Is Our God}
+            text[hymn]{}
+        }
+    }
+}
+/// @lsb-import /v1 id="el-0fc7"
+/// @lsb-import v1 id="el-b2d5" type="LSBElementHymn" block="HYMN" order="10" inf="false" src="b2d5113a37bdfcaa" gen="[Top LSB Element]; (E) => E.C:hymn"
+#texthymn("Hymn", "A Mighty Fortress Is Our God", "", "", "")
+{
+    #verse(Verse 1)
+    {
+        A mighty fortress is our God
+        A bulwark never failing
+    }
+    #verse(Verse 2)
+    {
+        He holds our fortress firm and true
+        Against the storm of battle
+    }
+}::postset(last=5)
+/// @lsb-import /v1 id="el-b2d5"
+/// @lsb-import v1 id="el-9341" type="ExternalPrefab" block="TITLEPAGE" order="12" inf="true" src="9341f6d31b1ac187" gen="Generate Copy Title [Flags=UseCopyTitle]"
+#scripted
+{
+    first=#callscript{scriptname(pip-postlude)}
+    last=#callscript{scriptname(end-fade)}
+
+    #scope(endpage-live)
+    {
+        #var("html.Layout", "Xenon.Titles::EndPageLive")
+
+        #html
+        {
+            /// </MANUAL_UPDATE name='EndPage Service Title'>
+            text[title]{Grace Community Worship}
+            /// </MANUAL_UPDATE name='EndPage Postlude Title'>
+            text[postlude]{Postlude}
+            /// </MANUAL_UPDATE name='EndPage Postlude Musician/Composer'>
+            text[credit]{Credits}
+        }
+    }
+
+    #scope(endpage-static)
+    {
+        #var("html.Layout", "Xenon.Titles::EndPage")
+        #html
+        {
+            /// </MANUAL_UPDATE name='EndPage Service Title'>
+            text[title]{Grace Community Worship}
+        }
+    }
+
+}
+/// @lsb-import /v1 id="el-9341"
+/// @lsb-import v1 id="el-b5b2" type="ExternalPrefab" block="IGNORED" order="13" inf="true" src="b5b2a461696d01d9" gen="PostInference-AddElements:: PANEL DEFS"
+
+/// @lsb-import /v1 id="el-b5b2"

@@ -1,0 +1,178 @@
+
+////////////////////////////////////
+// XENON AUTO GEN: From Service File 'fixture1-full-service.html'
+////////////////////////////////////
+
+// #DEFINE PEW-BIBLES
+// #DEFINE GRAND_PIANO_COMMUNION
+
+#scripted
+{
+
+    first=#callscript{scriptname(load-master-panel)}
+
+    #scope(copytitle)
+    {
+        #var("html.Layout", "Xenon.Titles::CopyTitle")
+    
+        /// </MANUAL_UPDATE name='TitlePage Details'>
+        #html
+        {
+            text[service-name]{Grace Community Worship}
+            text[service-type]{Worship Service}
+            text[service-date]{November 8, 2026}
+            /// </MANUAL_UPDATE name='Service Time'>
+            text[service-time]{11:00 a.m.}
+            text[ack-lsb]{Music copyright placeholder text for the import smoke test.<br>}
+            text[ack-bible]
+            {
+    #IF PEW-BIBLES
+            Scripture quotations marked(NIV) are taken from the Holy Bible, New International Version®, NIV®. Copyright © 1973, 1978, 1984, 2011 by Biblica, Inc.™ Used by permission of Zondervan.All rights reserved worldwide. www.zondervan.comThe “NIV” and “New International Version” are trademarks registered in the United States Patent and Trademark Office by Biblica, Inc.™
+    #ENDIF
+            }
+            text[ack-ccli]{CCLI License # 524846; CSPL127841}
+            img[hc-logo](HCLogo-white)
+            img[church-img](HCChurch-cartoon)
+        }::postset(last=5)
+    }
+    
+
+}
+#scope(upnext-hymn)
+{
+    #var("html.Layout", "Xenon.HymnTitles::UpNext")
+    #scripted
+    {
+        first=#callscript{scriptname(upnext-first)}
+        duplast=#callscript{scriptname(upnext-last)}
+
+        #html
+        {
+            text[annotation]{Great Is Thy Faithfulness}
+            text[hymn]{}
+        }
+    }
+}
+
+#texthymn("Hymn", "Great Is Thy Faithfulness", "", "", "")
+{
+    #verse(Verse 1)
+    {
+        When I survey the wondrous cross
+        On which the Prince of glory died
+    }
+    #verse(Verse 2)
+    {
+        My ransomer his blood has shed
+        Tis all the price I paid for sin
+    }
+}::postset(last=6)
+>>pilot{
+    <0>{
+        run[lectern](READING)@15:READING;
+    }
+}
+
+#liturgy{
+ All: Thank you, Lord, for your word.
+}::postset(first=7)
+#reading("The Word of God", "1 Corinthians 13:1-8")
+>>pilot{
+    <0>{
+        run[center](FRONT)@15:FRONT;
+    }
+}
+
+#liturgyoff
+#nicenecreed
+>>pilot{
+    <0>{
+        run[pulpit](JESUS)@15:JESUS;
+        run[center](SERMON)@15:SERMON;
+        run[lectern](SERMON)@15:SERMON;
+    }
+}
+
+#scope(Sermon)
+{
+    #var("html.Layout", "Xenon.Sermons::html.SermonTitleBar")
+
+    #scripted
+    {
+
+        first=#callscript{scriptname(sermon)}
+
+        #html
+        {
+            /// </MANUAL_UPDATE name='preacher'>
+            text[preacher]{PREACHER}
+            /// </MANUAL_UPDATE name='sermon title'>
+            text[title]{SERMON_TITLE}
+            /// </MANUAL_UPDATE name='sermon text'>
+            text[reference]{REFERENCE}
+        }
+    }
+}
+
+#scope(upnext-hymn)
+{
+    #var("html.Layout", "Xenon.HymnTitles::UpNext")
+    #scripted
+    {
+        first=#callscript{scriptname(upnext-first)}
+        duplast=#callscript{scriptname(upnext-last)}
+
+        #html
+        {
+            text[annotation]{A Mighty Fortress Is Our God}
+            text[hymn]{}
+        }
+    }
+}
+
+#texthymn("Hymn", "A Mighty Fortress Is Our God", "", "", "")
+{
+    #verse(Verse 1)
+    {
+        A mighty fortress is our God
+        A bulwark never failing
+    }
+    #verse(Verse 2)
+    {
+        He holds our fortress firm and true
+        Against the storm of battle
+    }
+}::postset(last=5)
+
+#scripted
+{
+    first=#callscript{scriptname(pip-postlude)}
+    last=#callscript{scriptname(end-fade)}
+
+    #scope(endpage-live)
+    {
+        #var("html.Layout", "Xenon.Titles::EndPageLive")
+
+        #html
+        {
+            /// </MANUAL_UPDATE name='EndPage Service Title'>
+            text[title]{Grace Community Worship}
+            /// </MANUAL_UPDATE name='EndPage Postlude Title'>
+            text[postlude]{Postlude}
+            /// </MANUAL_UPDATE name='EndPage Postlude Musician/Composer'>
+            text[credit]{Credits}
+        }
+    }
+
+    #scope(endpage-static)
+    {
+        #var("html.Layout", "Xenon.Titles::EndPage")
+        #html
+        {
+            /// </MANUAL_UPDATE name='EndPage Service Title'>
+            text[title]{Grace Community Worship}
+        }
+    }
+
+}
+

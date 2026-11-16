@@ -1,0 +1,157 @@
+using System.Collections.Generic;
+
+namespace LutheRun.ReImport
+{
+    /// <summary>
+    /// The assembled three-way diff for one re-import (plan §D5) — the DTO the diff UI binds to
+    /// (plan §5.2). Skeleton (W0.2): shape only — assembled by W3.5.
+    /// </summary>
+    public class ReImportDiffReport
+    {
+        // --- Summary bar (plan §5.2: "N elements: x unchanged · y updated · z conflicts · a added · r removed") ---
+
+        public int UnchangedCount { get; set; }
+        public int GeneratedUpdatedCount { get; set; }
+        public int UserEditedCount { get; set; }
+        public int ConflictCount { get; set; }
+        public int AddedCount { get; set; }
+        public int RemovedCount { get; set; }
+        public int UserOwnedCount { get; set; }
+
+        /// <summary>Number of changed settings (plan §5.2: "options: k changed").</summary>
+        public int OptionsChangedCount { get; set; }
+
+        /// <summary>The changed settings, for the review panel (plan §10.3 pre-warn uses <see cref="OptionChange.AffectsElementCount"/>).</summary>
+        public List<OptionChange> OptionChanges { get; set; } = new List<OptionChange>();
+
+        /// <summary>Whether the source HTML changed between the snapshot and the new run (plan §5.2: "source HTML: changed|identical").</summary>
+        public bool SourceHtmlChanged { get; set; }
+
+        /// <summary>Source-HTML sha256 from the snapshot.</summary>
+        public string SnapshotSourceHtmlSha256 { get; set; } = "";
+
+        /// <summary>Source-HTML sha256 of the new run.</summary>
+        public string NewSourceHtmlSha256 { get; set; } = "";
+
+        // --- Detail ---
+
+        /// <summary>One entry per aligned element (or region), in new (THEIRS) document order (plan §5.2 element list).</summary>
+        public List<ElementDiff> Elements { get; set; } = new List<ElementDiff>();
+
+        /// <summary>The asset delta for the final text (plan §D6.2).</summary>
+        public AssetDelta Assets { get; set; } = new AssetDelta();
+
+        /// <summary>The underlying pipeline result the diff was computed from (kept for the Apply step, plan §D6).</summary>
+        public ReImportResult Result { get; set; }
+    }
+
+    /// <summary>The diff state and user decisions for one aligned element (or region).</summary>
+    public class ElementDiff
+    {
+        /// <summary>The aligned chunk (identity, provenance, marker info).</summary>
+        public ImportChunk Chunk { get; set; }
+
+        /// <summary>The classification outcome (plan §D5).</summary>
+        public ChunkClassification Classification { get; set; }
+
+        /// <summary>True when identity was resolved by the fallback alignment (plan §D2 step 2) — shown as an "identity guess" badge.</summary>
+        public bool IdentityGuess { get; set; }
+
+        /// <summary>BASE-side text of this chunk.</summary>
+        public string BaseText { get; set; } = "";
+
+        /// <summary>OURS-side text of this chunk.</summary>
+        public string CurrentText { get; set; } = "";
+
+        /// <summary>THEIRS-side text of this chunk.</summary>
+        public string NewText { get; set; } = "";
+
+        /// <summary>
+        /// Line-level hunks within the chunk (plan §D5) — for display and for hunk-level adopt/keep
+        /// decisions on CONFLICT / GENERATED_UPDATED (advanced "Decide per hunk" mode).
+        /// </summary>
+        public List<Hunk> Hunks { get; set; } = new List<Hunk>();
+
+        /// <summary>
+        /// Why the chunk changed (plan §D5, G4) — e.g. "stanza text changed in source" vs.
+        /// "no source change — generator/options change".
+        /// </summary>
+        public string ChangeReason { get; set; } = "";
+
+        /// <summary>The user's decision for this element (plan §5.2 detail pane).</summary>
+        public ChunkDecision Decision { get; set; } = ChunkDecision.Default;
+
+        /// <summary>When <see cref="Decision"/> is <see cref="ChunkDecision.HandMerged"/>, the user's merged text.</summary>
+        public string HandMergedText { get; set; } = "";
+    }
+
+    /// <summary>The user's per-element choice (defaults per plan §D5).</summary>
+    public enum ChunkDecision
+    {
+        /// <summary>Apply the classification's default action.</summary>
+        Default,
+
+        /// <summary>Adopt the new (THEIRS) text.</summary>
+        AdoptNew,
+
+        /// <summary>Keep the current (OURS) text.</summary>
+        KeepCurrent,
+
+        /// <summary>Use the user's <see cref="ElementDiff.HandMergedText"/>.</summary>
+        HandMerged,
+
+        /// <summary>Remove the element from the project (for REMOVED classifications).</summary>
+        Delete,
+    }
+
+    /// <summary>A line-level diff hunk within an aligned chunk (plan §D5; produced by the Myers-style utility in W3.2).</summary>
+    public class Hunk
+    {
+        /// <summary>True when this hunk is a change (add/remove/modify); false for context lines.</summary>
+        public bool IsChange { get; set; }
+
+        /// <summary>
+        /// 1-based line number (in the OURS text) of the hunk's first line, when that line exists
+        /// on the OURS side (an equal line or a deletion); 0 when the hunk begins with a THEIRS
+        /// insertion (its first line exists only on the THEIRS side).
+        /// </summary>
+        public int CurrentStartLine { get; set; }
+
+        /// <summary>Number of lines on the OURS side.</summary>
+        public int CurrentLineCount { get; set; }
+
+        /// <summary>
+        /// 1-based line number (in the THEIRS text) of the hunk's first line, when that line
+        /// exists on the THEIRS side (an equal line or an insertion); 0 when the hunk begins with
+        /// an OURS deletion (its first line exists only on the OURS side).
+        /// </summary>
+        public int NewStartLine { get; set; }
+
+        /// <summary>Number of lines on the THEIRS side.</summary>
+        public int NewLineCount { get; set; }
+
+        public string CurrentText { get; set; } = "";
+        public string NewText { get; set; } = "";
+    }
+
+    /// <summary>The asset delta for the final (post-decisions) text (plan §D6.2).</summary>
+    public class AssetDelta
+    {
+        /// <summary>Referenced by the final text but not in the project → create from staged bitmaps.</summary>
+        public List<string> Added { get; set; } = new List<string>();
+
+        /// <summary>Referenced and present, but the content hash differs → replace the bitmap, keep Name/Id (plan §10.4: backup-only for v1).</summary>
+        public List<AssetReplace> Replaced { get; set; } = new List<AssetReplace>();
+
+        /// <summary>Current group-LSB assets no longer referenced → report only; optional explicit delete (NG4).</summary>
+        public List<string> Orphans { get; set; } = new List<string>();
+    }
+
+    /// <summary>A single asset replacement (plan §D6.2).</summary>
+    public class AssetReplace
+    {
+        public string Name { get; set; } = "";
+        public string CurrentSha256 { get; set; } = "";
+        public string NewSha256 { get; set; } = "";
+    }
+}

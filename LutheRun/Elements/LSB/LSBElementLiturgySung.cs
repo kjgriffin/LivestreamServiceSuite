@@ -54,18 +54,16 @@ namespace LutheRun.Elements.LSB
                         var urls = src.Split(", ");
                         foreach (var url in urls)
                         {
+                            // A srcset entry is "<url> [descriptor]" — strip any size
+                            // descriptor (e.g. " 2x", " 1x") so the URL stays fetchable.
+                            string clean = url.Trim().Split(' ').First();
                             if (url.Contains("retina"))
                             {
-                                string s = url.Trim();
-                                if (s.EndsWith(" 2x"))
-                                {
-                                    s = s.Substring(0, s.Length - 3);
-                                }
-                                imageline.RetinaScreenURL = s.Trim();
+                                imageline.RetinaScreenURL = clean;
                             }
                             else
                             {
-                                imageline.ScreenURL = url.Trim();
+                                imageline.ScreenURL = clean;
                             }
                         }
                     }
@@ -88,19 +86,19 @@ namespace LutheRun.Elements.LSB
         public async Task GetResourcesFromLocalOrWeb(string localpath = "")
         {
             // try loading locally
-            string path = Path.Combine(localpath, Image.LocalPath);
-            string file = Path.GetFullPath(path);
-            if (File.Exists(file))
+            string file = ResolveLocalImageFile(localpath, Image.LocalPath);
+            // (path resolution moved into ResolveLocalImageFile, which also matches percent-encoded names)
+            if (file != null)
             {
                 try
                 {
-                    Debug.WriteLine($"Loading image from local file {path}.");
+                    Debug.WriteLine($"Loading image from local file {file}.");
                     Image.Bitmap = new Bitmap(file);
                     return;
                 }
                 catch (Exception ex)
                 {
-                    Debug.WriteLine($"Failed to load local file {path} because {ex}. Falling back to web.");
+                    Debug.WriteLine($"Failed to load local file {file} because {ex}. Falling back to web.");
                 }
             }
             // use screenurls

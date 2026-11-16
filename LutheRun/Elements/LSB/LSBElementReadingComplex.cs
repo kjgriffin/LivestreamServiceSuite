@@ -647,18 +647,16 @@ namespace LutheRun.Elements.LSB
                             var urls = src.Split(", ");
                             foreach (var url in urls)
                             {
+                                // A srcset entry is "<url> [descriptor]" — strip any size
+                                // descriptor (e.g. " 2x", " 1x") so the URL stays fetchable.
+                                string clean = url.Trim().Split(' ').First();
                                 if (url.Contains("retina"))
                                 {
-                                    string s = url.Trim();
-                                    if (s.EndsWith(" 2x"))
-                                    {
-                                        s = s.Substring(0, s.Length - 3);
-                                    }
-                                    imageline.RetinaScreenURL = s.Trim();
+                                    imageline.RetinaScreenURL = clean;
                                 }
                                 else
                                 {
-                                    imageline.ScreenURL = url.Trim();
+                                    imageline.ScreenURL = clean;
                                 }
                             }
                         }

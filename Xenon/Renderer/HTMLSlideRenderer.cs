@@ -265,8 +265,8 @@ namespace Xenon.Renderer
 
         internal static async Task SpindownPUPPET()
         {
-            await _puppetSem.WaitAsync();
-            await _puppet.CloseAsync();
+            await _puppetSem?.WaitAsync();
+            await _puppet?.CloseAsync();
         }
     }
 

@@ -1,0 +1,528 @@
+using System;
+using System.Collections.Generic;
+
+namespace LutheRun.ReImport
+{
+    /// <summary>
+    /// The three-way differ (plan §D5; work item W3.2) — the engine half of the re-import diff.
+    /// Given a completed pipeline result (<see cref="ReImportResult"/>) and the stored import
+    /// snapshot (<see cref="ImportSnapshot"/>), it classifies every aligned chunk over its
+    /// (BASE, OURS, THEIRS) texts into the seven <see cref="ChunkClassification"/> values,
+    /// computes the line-level hunks (<see cref="LineDiff"/>) for CONFLICT / GENERATED_UPDATED,
+    /// derives the options delta against the persisted snapshot, and fills the
+    /// <see cref="ReImportDiffReport"/> the diff UI binds to (plan §5.2).
+    /// <para>
+    /// The plan §D5 table, plus the two cases it leaves implicit, resolved here:
+    /// O == T != B (the user already edited to exactly the new output) classifies as
+    /// GENERATED_UPDATED — adopt-new and keep-user are byte-identical, so nothing is forced on
+    /// the user. A chunk the user deleted from the project (no OURS copy) classifies as
+    /// USER_EDITED when T == B (keep the deletion) and CONFLICT when T != B (generator update
+    /// vs. user deletion; keep the user's state by default and surface it).
+    /// </para>
+    /// <para>
+    /// Malformed chunks are never auto-merged (plan §6.1 / §7 R2): when either side of a pair,
+    /// or an added chunk, is <see cref="ImportChunk.Malformed"/>, the default decision is forced
+    /// to <see cref="ChunkDecision.KeepCurrent"/> even when the classification would adopt new.
+    /// </para>
+    /// <para>
+    /// G4 "why did this change?" (plan §D5): for aligned elements, the snapshot's
+    /// <c>sourceHtml.previewHtml</c> is compared with the new run's
+    /// <see cref="ImportChunk.SourceHtmlPreview"/> — different → <see cref="ReasonSourceChanged"/>,
+    /// equal → <see cref="ReasonNoSourceChange"/>. For ADDED / REMOVED entries one side has no
+    /// element at all, so the options delta decides: options changed →
+    /// <see cref="ReasonNoSourceChange"/> (e.g. a filter toggle), otherwise
+    /// <see cref="ReasonSourceChanged"/>. System regions are generator-driven and always get
+    /// <see cref="ReasonNoSourceChange"/>.
+    /// </para>
+    /// <para>
+    /// Report entry order: THEIRS document order for the marked entries (paired + ADDED
+    /// interleaved, then REMOVED in BASE order), then USER_OWNED entries in OURS document order.
+    /// The merge runner (W4.1) re-derives user-owned placement from the parser spans (plan
+    /// §D6.1); the report order is display order.
+    /// </para>
+    /// Pure: no I/O, no UI. Null/empty inputs degrade to an empty report.
+    /// </summary>
+    public static class ThreeWayChunkDiffer
+    {
+        /// <summary>G4 reason: the element's source HTML differs between the base snapshot and the new run.</summary>
+        public const string ReasonSourceChanged = "Source HTML changed";
+
+        /// <summary>G4 reason: the element's source HTML is unchanged — the change is generator/options-driven.</summary>
+        public const string ReasonNoSourceChange = "No source change — generator/options change";
+
+        /// <summary>
+        /// Name of the options-delta sentinel row — one row reported when the options hash
+        /// changed but no stored per-setting value changed (covers theme libs / macros / planned
+        /// cameras / <c>Filter.*</c>, which the persisted snapshot does not store individually).
+        /// </summary>
+        public const string OptionsHashChangeName = "OptionsHash";
+
+        /// <summary>
+        /// Runs the three-way diff over <paramref name="result"/> against
+        /// <paramref name="snapshot"/> and returns the assembled report (plan §D5). Both
+        /// parameters may be null — the result degrades to an empty report (no exceptions).
+        /// </summary>
+        public static ReImportDiffReport Diff(ReImportResult result, ImportSnapshot snapshot)
+        {
+            ReImportResult r = result ?? new ReImportResult();
+
+            var report = new ReImportDiffReport { Result = r };
+
+            // --- summary: source HTML identity (plan §5.2 "source HTML: changed|identical (sha)") ---
+            string snapshotSha = snapshot?.SourceHtml?.Sha256 ?? "";
+            string newSha = r.SourceHtmlSha256 ?? "";
+            report.SnapshotSourceHtmlSha256 = snapshotSha;
+            report.NewSourceHtmlSha256 = newSha;
+            report.SourceHtmlChanged = snapshotSha.Length > 0 && newSha.Length > 0
+                && !string.Equals(snapshotSha, newSha, StringComparison.OrdinalIgnoreCase);
+
+            // --- summary: options delta vs. the persisted snapshot (plan §D4.2, §10.3) ---
+            OptionsDelta optionsDelta = ComputeOptionsDelta(snapshot?.Options, r.OptionsSnapshot);
+            report.OptionChanges = optionsDelta.Changes;
+            report.OptionsChangedCount = optionsDelta.ChangedCount;
+            bool optionsChanged = optionsDelta.HasChanges;
+
+            // --- OURS side: current project text, parsed for marked chunks + user-owned spans ---
+            XenonMarkerParseResult ours = XenonMarkerParser.Parse(r.CurrentText ?? "");
+            var oursById = new Dictionary<string, ImportChunk>(StringComparer.Ordinal);
+            foreach (ImportChunk chunk in ours.Chunks)
+            {
+                if (chunk != null && !string.IsNullOrEmpty(chunk.Id) && !oursById.ContainsKey(chunk.Id))
+                {
+                    oursById[chunk.Id] = chunk;
+                }
+            }
+
+            // --- BASE x THEIRS alignment (W3.1) ---
+            AlignmentResult alignment = ChunkAligner.Align(r.BaseElements, r.NewElements);
+            var pairByTheirs = new Dictionary<ImportChunk, AlignedChunkPair>();
+            foreach (AlignedChunkPair pair in alignment.Pairs)
+            {
+                if (pair != null && pair.Theirs != null)
+                {
+                    pairByTheirs[pair.Theirs] = pair;
+                }
+            }
+
+            // --- snapshot element index (G4 preview lookup, by id and by fingerprint src) ---
+            var snapshotElById = new Dictionary<string, SnapshotElement>(StringComparer.Ordinal);
+            var snapshotElBySrc = new Dictionary<string, SnapshotElement>(StringComparer.OrdinalIgnoreCase);
+            if (snapshot != null)
+            {
+                foreach (SnapshotElement se in snapshot.Elements)
+                {
+                    if (se == null)
+                    {
+                        continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(se.Id) && !snapshotElById.ContainsKey(se.Id))
+                    {
+                        snapshotElById[se.Id] = se;
+                    }
+
+                    string src = SrcPrefix(se.Fingerprint);
+                    if (src.Length > 0 && !snapshotElBySrc.ContainsKey(src))
+                    {
+                        snapshotElBySrc[src] = se;
+                    }
+                }
+            }
+
+            // --- element entries, THEIRS document order (pairs + ADDED interleaved), then REMOVED ---
+            var entries = new List<ElementDiff>();
+            List<ImportChunk> theirs = r.NewElements ?? new List<ImportChunk>();
+            foreach (ImportChunk t in theirs)
+            {
+                if (t == null)
+                {
+                    continue;
+                }
+
+                if (pairByTheirs.TryGetValue(t, out AlignedChunkPair pair))
+                {
+                    entries.Add(MakePairEntry(pair, oursById, snapshotElById, snapshotElBySrc, optionsChanged));
+                }
+                else
+                {
+                    entries.Add(MakeAddedEntry(t, snapshotElById, snapshotElBySrc, optionsChanged));
+                }
+            }
+
+            foreach (ImportChunk b in alignment.Removed)
+            {
+                if (b == null)
+                {
+                    continue;
+                }
+
+                entries.Add(MakeRemovedEntry(b, oursById, snapshotElById, snapshotElBySrc, optionsChanged));
+            }
+
+            // --- USER_OWNED entries (unmarked OURS spans, OURS document order) ---
+            foreach (ParsedSpan span in ours.Spans)
+            {
+                if (span == null || span.Marked)
+                {
+                    continue;
+                }
+
+                ImportChunk owned = new ImportChunk
+                {
+                    Marked = false,
+                    Classification = ChunkClassification.USER_OWNED,
+                    XenonCode = span.Text ?? "",
+                    LineStart = span.StartLine,
+                    LineEnd = span.EndLine,
+                };
+
+                entries.Add(new ElementDiff
+                {
+                    Chunk = owned,
+                    Classification = ChunkClassification.USER_OWNED,
+                    BaseText = "",
+                    CurrentText = span.Text ?? "",
+                    NewText = "",
+                    Decision = ChunkDecision.Default,
+                });
+            }
+
+            // --- summary counts (plan §5.2 summary bar) ---
+            foreach (ElementDiff e in entries)
+            {
+                switch (e.Classification)
+                {
+                    case ChunkClassification.UNCHANGED: report.UnchangedCount++; break;
+                    case ChunkClassification.GENERATED_UPDATED: report.GeneratedUpdatedCount++; break;
+                    case ChunkClassification.USER_EDITED: report.UserEditedCount++; break;
+                    case ChunkClassification.CONFLICT: report.ConflictCount++; break;
+                    case ChunkClassification.ADDED: report.AddedCount++; break;
+                    case ChunkClassification.REMOVED: report.RemovedCount++; break;
+                    case ChunkClassification.USER_OWNED: report.UserOwnedCount++; break;
+                }
+            }
+
+            report.Elements = entries;
+            return report;
+        }
+
+        /// <summary>
+        /// The options delta between the persisted snapshot's options and this run's capture
+        /// (plan §D4.2). The snapshot stores only the top-level <c>[BoolSetting]</c> values
+        /// (<see cref="SnapshotOptions.Settings"/>) plus the canonical
+        /// <see cref="SnapshotOptions.Sha256"/>, so the delta is: one row per <c>Settings</c>
+        /// key whose value changed (or that appeared / disappeared), plus exactly one sentinel
+        /// row (<see cref="OptionsHashChangeName"/>) when the <c>Sha256</c> differs but no
+        /// stored setting changed — that covers the options the snapshot does not store
+        /// individually (theme libs, macros, planned cameras, <c>Filter.*</c>). The sentinel is
+        /// suppressed when setting rows are present (they already explain the hash change).
+        /// Rows carry <c>AffectsElementCount = false</c>: the v1 rule is that only
+        /// <c>Filter.*</c> changes are known to add/remove elements (plan §10.3 pre-warn uses
+        /// the in-memory <see cref="OptionsHasher.Diff"/> shape, which the UI can compute with
+        /// full option data before the run). Nulls are treated as empty.
+        /// </summary>
+        public static OptionsDelta ComputeOptionsDelta(SnapshotOptions baseOptions, OptionsSnapshot newOptions)
+        {
+            var delta = new OptionsDelta();
+            SnapshotOptions b = baseOptions ?? new SnapshotOptions();
+            OptionsSnapshot c = newOptions ?? new OptionsSnapshot();
+
+            Dictionary<string, bool> bSettings = b.Settings ?? new Dictionary<string, bool>();
+            Dictionary<string, bool> cSettings = c.Settings ?? new Dictionary<string, bool>();
+
+            var keys = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (string key in bSettings.Keys)
+            {
+                keys.Add(key);
+            }
+
+            foreach (string key in cSettings.Keys)
+            {
+                keys.Add(key);
+            }
+
+            bool anySettingChange = false;
+            foreach (string key in keys)
+            {
+                bool bHas = bSettings.TryGetValue(key, out bool bValue);
+                bool cHas = cSettings.TryGetValue(key, out bool cValue);
+                if (bHas && cHas && bValue == cValue)
+                {
+                    continue;
+                }
+
+                anySettingChange = true;
+                delta.Changes.Add(new OptionChange
+                {
+                    Name = key,
+                    Previous = bHas ? (object)bValue : null,
+                    Current = cHas ? (object)cValue : null,
+                    AffectsElementCount = false,
+                });
+            }
+
+            string bHash = (b.Sha256 ?? "").Trim();
+            string cHash = (c.Sha256 ?? "").Trim();
+            bool hashDiffers = bHash.Length > 0 && cHash.Length > 0
+                && !string.Equals(bHash, cHash, StringComparison.OrdinalIgnoreCase);
+
+            if (hashDiffers && !anySettingChange)
+            {
+                delta.Changes.Add(new OptionChange
+                {
+                    Name = OptionsHashChangeName,
+                    Previous = bHash,
+                    Current = cHash,
+                    AffectsElementCount = false,
+                });
+            }
+
+            return delta;
+        }
+
+        static ElementDiff MakePairEntry(
+            AlignedChunkPair pair,
+            Dictionary<string, ImportChunk> oursById,
+            Dictionary<string, SnapshotElement> snapshotElById,
+            Dictionary<string, SnapshotElement> snapshotElBySrc,
+            bool optionsChanged)
+        {
+            ImportChunk b = pair.Base;
+            ImportChunk t = pair.Theirs;
+            string bo = b?.XenonCode ?? "";
+            string to = t?.XenonCode ?? "";
+
+            bool hasOurs = TryGetOurs(oursById, b?.Id, t?.Id, out ImportChunk o);
+            string oo = hasOurs ? o.XenonCode ?? "" : null;
+
+            // Plan §D5 over (B, O, T); O absent = the user deleted the chunk (class doc).
+            ChunkClassification cls;
+            if (hasOurs)
+            {
+                if (bo == oo)
+                {
+                    cls = bo == to ? ChunkClassification.UNCHANGED : ChunkClassification.GENERATED_UPDATED;
+                }
+                else if (to == bo)
+                {
+                    cls = ChunkClassification.USER_EDITED;
+                }
+                else
+                {
+                    cls = oo == to ? ChunkClassification.GENERATED_UPDATED : ChunkClassification.CONFLICT;
+                }
+            }
+            else
+            {
+                cls = to == bo ? ChunkClassification.USER_EDITED : ChunkClassification.CONFLICT;
+            }
+
+            ChunkDecision decision = DefaultDecision(cls);
+            if ((b?.Malformed == true || t?.Malformed == true) && decision == ChunkDecision.AdoptNew)
+            {
+                decision = ChunkDecision.KeepCurrent; // never auto-merge malformed (plan §6.1 / §7 R2)
+            }
+
+            b.Classification = cls;
+            t.Classification = cls;
+            if (hasOurs)
+            {
+                o.Classification = cls;
+            }
+
+            return new ElementDiff
+            {
+                Chunk = t,
+                Classification = cls,
+                IdentityGuess = !pair.ExactMatch,
+                BaseText = bo,
+                CurrentText = hasOurs ? oo : "",
+                NewText = to,
+                Hunks = (cls == ChunkClassification.CONFLICT || cls == ChunkClassification.GENERATED_UPDATED)
+                    ? LineDiff.Diff(hasOurs ? oo : "", to)
+                    : new List<Hunk>(),
+                ChangeReason = ComputeReason(cls, b, t, snapshotElById, snapshotElBySrc, optionsChanged),
+                Decision = decision,
+            };
+        }
+
+        static ElementDiff MakeAddedEntry(
+            ImportChunk t,
+            Dictionary<string, SnapshotElement> snapshotElById,
+            Dictionary<string, SnapshotElement> snapshotElBySrc,
+            bool optionsChanged)
+        {
+            ChunkDecision decision = ChunkDecision.AdoptNew;
+            if (t.Malformed)
+            {
+                decision = ChunkDecision.KeepCurrent; // never auto-merge malformed (plan §6.1 / §7 R2)
+            }
+
+            t.Classification = ChunkClassification.ADDED;
+
+            return new ElementDiff
+            {
+                Chunk = t,
+                Classification = ChunkClassification.ADDED,
+                BaseText = "",
+                CurrentText = "",
+                NewText = t.XenonCode ?? "",
+                ChangeReason = ComputeReason(ChunkClassification.ADDED, null, t, snapshotElById, snapshotElBySrc, optionsChanged),
+                Decision = decision,
+            };
+        }
+
+        static ElementDiff MakeRemovedEntry(
+            ImportChunk b,
+            Dictionary<string, ImportChunk> oursById,
+            Dictionary<string, SnapshotElement> snapshotElById,
+            Dictionary<string, SnapshotElement> snapshotElBySrc,
+            bool optionsChanged)
+        {
+            bool hasOurs = TryGetOurs(oursById, b.Id, null, out ImportChunk o);
+            b.Classification = ChunkClassification.REMOVED;
+            if (hasOurs)
+            {
+                o.Classification = ChunkClassification.REMOVED;
+            }
+
+            return new ElementDiff
+            {
+                Chunk = b,
+                Classification = ChunkClassification.REMOVED,
+                BaseText = b.XenonCode ?? "",
+                CurrentText = hasOurs ? o.XenonCode ?? "" : "",
+                NewText = "",
+                ChangeReason = ComputeReason(ChunkClassification.REMOVED, b, null, snapshotElById, snapshotElBySrc, optionsChanged),
+                Decision = ChunkDecision.KeepCurrent,
+            };
+        }
+
+        /// <summary>
+        /// The plan §D5 default action per classification (plan §5.2: the decision controls are
+        /// pre-set per the default action). UNCHANGED and USER_OWNED keep
+        /// <see cref="ChunkDecision.Default"/> — they are no-ops in the merge.
+        /// </summary>
+        static ChunkDecision DefaultDecision(ChunkClassification cls)
+        {
+            switch (cls)
+            {
+                case ChunkClassification.GENERATED_UPDATED:
+                case ChunkClassification.ADDED:
+                    return ChunkDecision.AdoptNew;
+
+                case ChunkClassification.USER_EDITED:
+                case ChunkClassification.CONFLICT:
+                case ChunkClassification.REMOVED:
+                    return ChunkDecision.KeepCurrent;
+
+                default:
+                    return ChunkDecision.Default;
+            }
+        }
+
+        static string ComputeReason(
+            ChunkClassification cls,
+            ImportChunk baseChunk,
+            ImportChunk theirsChunk,
+            Dictionary<string, SnapshotElement> snapshotElById,
+            Dictionary<string, SnapshotElement> snapshotElBySrc,
+            bool optionsChanged)
+        {
+            if (cls == ChunkClassification.UNCHANGED)
+            {
+                return "";
+            }
+
+            // System regions are generator/options-driven boilerplate, not source-driven content.
+            if (IsRegion(baseChunk))
+            {
+                return ReasonNoSourceChange;
+            }
+
+            SnapshotElement se = LookupSnapshotElement(baseChunk, snapshotElById, snapshotElBySrc);
+            string basePreview = se != null
+                ? se.SourceHtml?.PreviewHtml ?? ""
+                : baseChunk?.SourceHtmlPreview ?? "";
+            string newPreview = theirsChunk?.SourceHtmlPreview ?? "";
+
+            // Compare only when both sides actually carry a preview; otherwise fall back to the
+            // options heuristic (a missing new-side preview must not read as "source changed").
+            if (basePreview.Length > 0 && newPreview.Length > 0)
+            {
+                return string.Equals(basePreview, newPreview, StringComparison.Ordinal)
+                    ? ReasonNoSourceChange
+                    : ReasonSourceChanged;
+            }
+
+            return optionsChanged ? ReasonNoSourceChange : ReasonSourceChanged;
+        }
+
+        static bool IsRegion(ImportChunk chunk)
+        {
+            return chunk != null && (chunk.Id ?? "").StartsWith("sys:", StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Locates the OURS-side copy of a chunk. Tries the BASE id first — the markers in the
+        /// current project text were written by the last applied import, so they carry the BASE
+        /// text's ids — then the THEIRS id (identical when the fingerprint did not change).
+        /// </summary>
+        static bool TryGetOurs(Dictionary<string, ImportChunk> oursById, string baseId, string theirsId, out ImportChunk chunk)
+        {
+            chunk = null;
+            if (baseId != null && oursById.TryGetValue(baseId, out chunk))
+            {
+                return true;
+            }
+
+            if (theirsId != null && theirsId != baseId && oursById.TryGetValue(theirsId, out chunk))
+            {
+                return true;
+            }
+
+            chunk = null;
+            return false;
+        }
+
+        static SnapshotElement LookupSnapshotElement(
+            ImportChunk chunk,
+            Dictionary<string, SnapshotElement> byId,
+            Dictionary<string, SnapshotElement> bySrc)
+        {
+            if (chunk == null)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrEmpty(chunk.Id) && byId.TryGetValue(chunk.Id, out SnapshotElement byIdHit))
+            {
+                return byIdHit;
+            }
+
+            string src = SrcPrefix(chunk.Fingerprint);
+            if (src.Length == 0)
+            {
+                src = SrcPrefix(chunk.SourceFingerprint);
+            }
+
+            if (src.Length > 0 && bySrc.TryGetValue(src, out SnapshotElement bySrcHit))
+            {
+                return bySrcHit;
+            }
+
+            return null;
+        }
+
+        /// <summary>The marker <c>src</c> attribute — first 16 chars of the fingerprint ("" when absent/short).</summary>
+        static string SrcPrefix(string fingerprint)
+        {
+            if (string.IsNullOrEmpty(fingerprint))
+            {
+                return "";
+            }
+
+            return fingerprint.Substring(0, Math.Min(16, fingerprint.Length));
+        }
+    }
+}

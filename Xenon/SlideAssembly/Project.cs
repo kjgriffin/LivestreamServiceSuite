@@ -35,6 +35,16 @@ namespace Xenon.SlideAssembly
 
         public Dictionary<string, string> ExtraSourceFiles { get; set; } = new Dictionary<string, string>();
 
+        /// <summary>
+        /// Reserved in-zip <c>xtra/*</c> entries that <c>TrustySave</c> round-trips explicitly
+        /// (feature-implementation-plan §D3, mechanism A). Keys are namespaced ("xtra/…"); values
+        /// are base64-encoded byte strings. SlideCreater owns "xtra/lsbimport.json" and
+        /// "xtra/lsbimport-base.xenon"; other future consumers may add their own namespaced keys
+        /// without collision. Old app builds that don't know about <c>xtra/*</c> drop the entries
+        /// on save and degrade safely (re-import blocked, not corruption — plan §10.5).
+        /// </summary>
+        public Dictionary<string, string> ExtraMetadata { get; set; } = new Dictionary<string, string>();
+
         public string SourceCCPUConfigFull { get; set; } = string.Empty;
         public CCPUConfig_Extended CCPUConfig { get; set; } = new CCPUConfig_Extended();
 
@@ -176,6 +186,14 @@ namespace Xenon.SlideAssembly
 
         public void CreateImageAsset(Bitmap b, string sourceurl, string name, string group = "default")
         {
+            // A null bitmap (image failed to load) or empty sourceurl (no url to derive the
+            // asset file name from) would throw inside the catch below and be silently
+            // swallowed — fail fast and clearly instead (no asset created).
+            if (b == null || string.IsNullOrWhiteSpace(sourceurl))
+            {
+                return;
+            }
+
             string tmpassetpath = System.IO.Path.Combine(LoadTmpPath, "assets", sourceurl.Split("/").Last());
             try
             {

@@ -4,6 +4,7 @@ using LutheRun.Elements.LSB;
 using LutheRun.Parsers;
 using LutheRun.Parsers.DataModel;
 using LutheRun.Pilot;
+using LutheRun.ReImport;
 
 using System;
 using System.Collections.Generic;
@@ -197,140 +198,254 @@ namespace LutheRun.Generators
                 }
             }
 
-            CompileToXenonMappedToSource(ServiceFileName, options, fullservice, extraFileContents);
-            // extract all the source code
+            List<EmissionChunk> chunks = CompileToXenonMappedToSource(ServiceFileName, options, fullservice, extraFileContents);
+            // Assemble the final Xenon text from the emission chunks. With provenance markers enabled
+            // (default), every chunk is wrapped in a /// @lsb-import v1 marker pair so a later
+            // re-import can diff and merge against the user's edits (plan §D1, W1.1). With markers
+            // disabled, the chunk bodies are concatenated verbatim, reproducing the legacy unmarked
+            // byte sequence exactly (plan: "EmitProvenance=false must reproduce legacy bytes exactly").
             StringBuilder sb = new StringBuilder();
-            foreach (var elem in fullservice)
+            foreach (var chunk in chunks)
             {
-                sb.Append(elem.XenonCode);
+                if (options.EmitProvenance)
+                {
+                    sb.Append(XenonMarkerWriter.WrapChunk(chunk.Id, chunk.Content, chunk.Type, chunk.Block, chunk.Order, chunk.Inferred, chunk.Src, chunk.Gen));
+                }
+                else
+                {
+                    sb.Append(chunk.Content);
+                }
             }
             return sb.ToString();
         }
 
         public const string PEW_DEF = "PEW-BIBLES";
         public const string GRAND_PIANO_COMMUNION = "GRAND_PIANO_COMMUNION";
-        internal static void CompileToXenonMappedToSource(string serviceFileName, LSBImportOptions options, List<ParsedLSBElement> fullservice, Dictionary<string, string> extraFileContents)
+        internal static List<EmissionChunk> CompileToXenonMappedToSource(string serviceFileName, LSBImportOptions options, List<ParsedLSBElement> fullservice, Dictionary<string, string> extraFileContents)
         {
-            StringBuilder sb = new StringBuilder();
+            // The ordered list of emission chunks is the single source of truth for the emitted
+            // text (plan §D1, W1.1). Each chunk carries a stable provenance-marker id and an exact
+            // byte body. When EmitProvenance is on, CompileToXenon wraps each chunk in a
+            /// @lsb-import v1 marker pair; when off, it concatenates the bodies verbatim — which is
+            // byte-for-byte identical to the legacy unmarked output.
+            List<EmissionChunk> chunks = new List<EmissionChunk>();
 
             int indentDepth = 0;
             int indentSpace = 4;
 
+            bool themed = options.UseThemedHymns || options.UseThemedCreeds;
 
-            sb.Append($"\r\n////////////////////////////////////\r\n// XENON AUTO GEN: From Service File '{System.IO.Path.GetFileName(serviceFileName)}'\r\n////////////////////////////////////\r\n\r\n");
+            // ---- sys:header (always present) — the banner + #DEFINE lines ----
+            StringBuilder headerSb = new StringBuilder();
+            headerSb.Append($"\r\n////////////////////////////////////\r\n// XENON AUTO GEN: From Service File '{System.IO.Path.GetFileName(serviceFileName)}'\r\n////////////////////////////////////\r\n\r\n");
 
-            sb.AppendLine($"{(options.ReadingTextNIVOverride ? "" : "// ")}#DEFINE {PEW_DEF}");
+            headerSb.AppendLine($"{(options.ReadingTextNIVOverride ? "" : "// ")}#DEFINE {PEW_DEF}");
             if (options.FasterCommunionHymnIntros)
             {
-                sb.AppendLine($"// #DEFINE {GRAND_PIANO_COMMUNION}");
+                headerSb.AppendLine($"// #DEFINE {GRAND_PIANO_COMMUNION}");
             }
 
-            if (options.UseThemedHymns || options.UseThemedCreeds)
+            // ---- sys:open + sys:seasonal (themed services only) ----
+            StringBuilder openSb = null;
+            StringBuilder seasonalSb = null;
+            if (themed)
             {
-                sb.AppendLine();
-                sb.AppendLine("#scope(LSBService)".Indent(indentDepth, indentSpace));
-                sb.AppendLine("{".Indent(indentDepth, indentSpace));
+                openSb = new StringBuilder();
+                openSb.AppendLine();
+                openSb.AppendLine("#scope(LSBService)".Indent(indentDepth, indentSpace));
+                openSb.AppendLine("{".Indent(indentDepth, indentSpace));
                 indentDepth++;
-                sb.AppendLine();
-                sb.AppendLine($"#var(\"stitchedimage.Layout\", \"{options.ServiceThemeLib}::SideBar\")".Indent(indentDepth, indentSpace));
-                sb.AppendLine($"#var(\"texthymn.Layout\", \"{options.ServiceThemeLib}::SideBar\")".Indent(indentDepth, indentSpace));
-                sb.AppendLine();
+                openSb.AppendLine();
+                openSb.AppendLine($"#var(\"stitchedimage.Layout\", \"{options.ServiceThemeLib}::SideBar\")".Indent(indentDepth, indentSpace));
+                openSb.AppendLine($"#var(\"texthymn.Layout\", \"{options.ServiceThemeLib}::SideBar\")".Indent(indentDepth, indentSpace));
+                openSb.AppendLine();
 
                 Dictionary<string, string> macros = options.Macros;
                 var smreq = XenonGenerator.ApplySeasonalMacroText(fullservice);
 
-                sb.AppendLine($"// See: https://github.com/kjgriffin/LivestreamServiceSuite/wiki/Themes".Indent(indentDepth, indentSpace));
+                seasonalSb = new StringBuilder();
+                seasonalSb.AppendLine($"// See: https://github.com/kjgriffin/LivestreamServiceSuite/wiki/Themes".Indent(indentDepth, indentSpace));
                 if (!smreq.success)
                 {
-                    sb.AppendLine($"/// </MANUAL_UPDATE name='Theme Colors'>".Indent(indentDepth, indentSpace));
+                    seasonalSb.AppendLine($"/// </MANUAL_UPDATE name='Theme Colors'>".Indent(indentDepth, indentSpace));
                 }
 
                 if (options.InferSeason)
                 {
                     macros = smreq.macros;
-                    sb.AppendLine($"// Seasonal Extraction {(smreq.success ? "succeded" : "failed")} finding date [{(smreq.success ? smreq.extractedDate.ToShortDateString() : "")}] with theme for season: [{smreq.season}]".Indent(indentDepth, indentSpace));
+                    seasonalSb.AppendLine($"// Seasonal Extraction {(smreq.success ? "succeded" : "failed")} finding date [{(smreq.success ? smreq.extractedDate.ToShortDateString() : "")}] with theme for season: [{smreq.season}]".Indent(indentDepth, indentSpace));
                 }
 
                 // macros!
                 foreach (var macro in macros)
                 {
-                    sb.AppendLine($"#var(\"{options.ServiceThemeLib}@{macro.Key}\", ```{macro.Value}```)".Indent(indentDepth, indentSpace));
+                    seasonalSb.AppendLine($"#var(\"{options.ServiceThemeLib}@{macro.Key}\", ```{macro.Value}```)".Indent(indentDepth, indentSpace));
                 }
 
                 // supply all the extra macros
                 foreach (var macro in smreq.extras)
                 {
-                    sb.AppendLine($"#var(\"{macro.Key}\", ```{macro.Value}```)".Indent(indentDepth, indentSpace));
+                    seasonalSb.AppendLine($"#var(\"{macro.Key}\", ```{macro.Value}```)".Indent(indentDepth, indentSpace));
                 }
 
-                // eeeewwww! but I've been backed into a corner here, since the html layout's can't handle the '"' characters in colors
-                // so I guess we just dump out any macros here???
-
-                // dump all macros in?
-                /*
-                foreach (var macro in macros)
-                {
-                    // check if it's a color
-                    var match = Regex.Match(macro.Value, "\"(?<hex>#[\\dabcdefABCDEF]{6,8})\"");
-                    if (match.Success)
-                    {
-                        string hex = match.Groups["hex"].Value;
-                        hex = hex.Remove(0, 1); // trim #
-                        while (hex.Length > 6)
-                        {
-                            hex = hex.Remove(0, 1);
-                        }
-                        sb.AppendLine($"#var(\"{options.ServiceThemeLib_Anthems}@{macro.Key}\", \"#{hex}\")".Indent(indentDepth, indentSpace));
-                    }
-                }
-                */
-
-
-                sb.AppendLine();
-
+                seasonalSb.AppendLine();
             }
 
+            // Header pseudo-element — the report structure keeps the whole header blob as one element,
+            // exactly as the legacy code did, so the HTML report is unchanged. The legacy loop ran the
+            // header pseudo-element through sb.AppendLine(headerBlob), so its stored XenonCode carried
+            // one extra trailing newline (H + NL); we reproduce that so the report is byte-identical.
+            string headerBlob = headerSb.ToString() + (openSb != null ? openSb.ToString() : "") + (seasonalSb != null ? seasonalSb.ToString() : "");
             fullservice.Insert(0, new ParsedLSBElement
             {
                 Generator = "XenonAutoGen",
                 AddedByInference = true,
-                XenonCode = sb.ToString(),
+                XenonCode = headerBlob + Environment.NewLine,
                 FilterFromOutput = false,
             });
-            sb.Clear();
 
-            foreach (var se in fullservice)
+            // Fine-grained header-region chunks (the source of truth for the output). The legacy
+            // code emitted the header blob as a single pseudo-element via sb.AppendLine(headerBlob),
+            // so exactly one newline separated the header region from the first element chunk. We
+            // attach that newline to the last header chunk to preserve the legacy byte sequence.
+            EmissionChunk lastHeaderChunk = new EmissionChunk { Id = "sys:header", Content = headerSb.ToString() };
+            chunks.Add(lastHeaderChunk);
+            if (openSb != null)
             {
-                if (!se.FilterFromOutput)
+                lastHeaderChunk = new EmissionChunk { Id = "sys:open", Content = openSb.ToString() };
+                chunks.Add(lastHeaderChunk);
+            }
+            if (seasonalSb != null)
+            {
+                lastHeaderChunk = new EmissionChunk { Id = "sys:seasonal", Content = seasonalSb.ToString() };
+                chunks.Add(lastHeaderChunk);
+            }
+            lastHeaderChunk.Content += Environment.NewLine;
+
+            // ---- Element loop — each element is an el- chunk, and any pilot is a sys:pilot- chunk ----
+            int pilotOrdinal = 0;
+            // §D2 intra-type index: 0-based count of same-type elements emitted so far (document order).
+            Dictionary<string, int> intraTypeCounters = new Dictionary<string, int>();
+            for (int i = 1; i < fullservice.Count; i++)
+            {
+                ParsedLSBElement se = fullservice[i];
+                if (se.FilterFromOutput)
                 {
-                    sb.AppendLine(se.LSBElement?.XenonAutoGen(options, ref indentDepth, indentSpace, se, extraFileContents) ?? se.XenonCode ?? "");
-
-                    // here we can attach pilot
-                    GeneratePilotCommand(sb, ref indentDepth, indentSpace, options, se);
-
-                    se.XenonCode = sb.ToString();
+                    continue;
                 }
 
-                sb.Clear();
+                // The legacy code did sb.AppendLine(elementContent), so the element body carries a
+                // trailing newline (StringBuilder.AppendLine → Environment.NewLine).
+                string elementBody = (se.LSBElement?.XenonAutoGen(options, ref indentDepth, indentSpace, se, extraFileContents) ?? se.XenonCode ?? "") + Environment.NewLine;
+
+                // here we can attach pilot
+                string pilotBody = GeneratePilotCommand(indentDepth, indentSpace, options, se);
+
+                // Reproduce the legacy trim: the legacy GeneratePilotCommand trimmed the element
+                // body's trailing whitespace (AngleSharp WHATWG white-space set) before appending the
+                // pilot, and only when a pilot was emitted. The element chunk keeps the one newline
+                // separator that the legacy output had between the element and its pilot
+                // (keeps EmitProvenance=false byte-exact).
+                if (pilotBody.Length > 0)
+                {
+                    elementBody = TrimTrailingWhiteSpace(elementBody) + Environment.NewLine;
+                }
+
+                se.XenonCode = elementBody + pilotBody;
+
+                // Element identity (plan §D2, W2.1): a deterministic fingerprint over the element
+                // type + canonical caption/subcaption/reference + its 0-based index among same-type
+                // elements in document order. The marker id is the first 4 hex of the fingerprint
+                // (ABNF el-XXXX, plan §6.1) and src the first 16 (plan §D1).
+                string typeName = ElementFingerprinter.TypeNameOf(se.LSBElement);
+                int intraTypeIndex;
+                intraTypeCounters.TryGetValue(typeName, out intraTypeIndex);
+                intraTypeCounters[typeName] = intraTypeIndex + 1;
+                string fingerprint = ElementFingerprinter.Fingerprint(se.LSBElement, intraTypeIndex);
+
+                chunks.Add(new EmissionChunk
+                {
+                    Id = ElementFingerprinter.ShortId(fingerprint),
+                    Content = elementBody,
+                    Type = se.LSBElement != null ? se.LSBElement.GetType().Name : null,
+                    Block = se.BlockType.ToString(),
+                    Order = se.ElementOrder,
+                    Inferred = se.AddedByInference,
+                    Src = ElementFingerprinter.ShortSrc(fingerprint),
+                    Gen = se.Generator,
+                });
+
+                if (pilotBody.Length > 0)
+                {
+                    chunks.Add(new EmissionChunk { Id = "sys:pilot-" + PilotOrdinal(pilotOrdinal++), Content = pilotBody });
+                }
             }
 
-            if (options.UseThemedHymns || options.UseThemedCreeds)
+            // ---- sys:close (themed services only) — the matching closing brace ----
+            if (themed)
             {
                 indentDepth--;
-                sb.AppendLine("}");
+                StringBuilder closeSb = new StringBuilder();
+                closeSb.AppendLine("}");
 
                 fullservice.Add(new ParsedLSBElement
                 {
                     Generator = "XenonAutoGen",
                     AddedByInference = true,
-                    XenonCode = sb.ToString(),
+                    XenonCode = closeSb.ToString(),
                 });
+
+                chunks.Add(new EmissionChunk { Id = "sys:close", Content = closeSb.ToString() });
             }
-            sb.Clear();
+
+            return chunks;
         }
 
-        private static void GeneratePilotCommand(StringBuilder sb, ref int indentDepth, int indentSpace, LSBImportOptions options, ParsedLSBElement se)
+        /// <summary>
+        /// One unit of generated Xenon output — a contiguous region with a stable provenance-marker
+        /// id and an exact byte body. The ordered list of chunks is the single source of truth for the
+        /// emitted text (plan §D1, W1.1).
+        /// </summary>
+        internal class EmissionChunk
         {
+            public string Id;
+            public string Content;
+            public string Type;
+            public string Block;
+            public int? Order;
+            public bool? Inferred;
+            // Element fingerprint, first 16 hex (ElementFingerprinter, plan §D2/§D1). Null for sys: chunks.
+            public string Src = null;
+            public string Gen;
+        }
+
+        /// <summary>
+        /// Maps a 0-based pilot ordinal to its within-file letter id: 0→"a", 1→"b", …, 25→"z",
+        /// 26→"aa", 27→"ab", … (plan §D1 / user-confirmed chunk model: sys:pilot-a, sys:pilot-b, …;
+        /// letters only, since the ABNF forbids digits in the id-value).
+        /// </summary>
+        private static string PilotOrdinal(int ordinal)
+        {
+            int n = ordinal + 1; // 1-based
+            string s = "";
+            while (n > 0)
+            {
+                int rem = (n - 1) % 26;
+                s = (char)('a' + rem) + s;
+                n = (n - 1) / 26;
+            }
+            return s;
+        }
+
+        /// <summary>
+        /// Builds the <c>&gt;&gt;pilot{…}</c> block for an element, or an empty string when the
+        /// element has no planned-camera actions. The caller trims the element body's trailing
+        /// whitespace first (W1.1: the pilot is a separate emission chunk, sys:pilot-&lt;ordinal&gt;).
+        /// </summary>
+        private static string GeneratePilotCommand(int indentDepth, int indentSpace, LSBImportOptions options, ParsedLSBElement se)
+        {
+            StringBuilder sb = new StringBuilder();
+
             HashSet<CameraID> plannedCameras = new HashSet<CameraID>();
             foreach (var pcopt in options.PlannedCameras.GetType().GetProperties().Where(x => Attribute.IsDefined(x, typeof(PilotEnumMap)) && Attribute.IsDefined(x, typeof(BoolSettingAttribute))))
             {
@@ -344,22 +459,9 @@ namespace LutheRun.Generators
 
             if (se.CameraUse.SafeActions.Any(x => plannedCameras.Contains(x.Key)) || se.CameraUse.RiskyActions.Any(x => plannedCameras.Contains(x.Key)))
             {
-                int i = sb.Length - 1;
-                while (i >= 0)
-                {
-                    if (sb[i].IsWhiteSpaceCharacter())
-                    {
-                        i--;
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-                sb.Length = i + 1;
-
-                sb.AppendLine();
-
+                // NOTE: the blank line that separated an element from its pilot in the legacy output
+                // is now carried by the element chunk's trailing newline (see the element loop); the
+                // concatenation of chunk bodies is byte-identical to the legacy sequence.
                 sb.AppendLine(">>pilot{".Indent(indentDepth, indentSpace));
                 indentDepth++;
                 sb.AppendLine("<0>{".Indent(indentDepth, indentSpace));
@@ -420,6 +522,24 @@ namespace LutheRun.Generators
                 sb.AppendLine("}".Indent(indentDepth, indentSpace));
                 sb.AppendLine();
             }
+
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Trims trailing white-space characters using the same predicate the legacy
+        /// GeneratePilotCommand used (AngleSharp WHATWG white-space set: tab, LF, FF, CR, space).
+        /// This is intentionally not string.TrimEnd(), which would also strip characters the legacy
+        /// code preserved (e.g. 0x85, 0xA0), and EmitProvenance=false must reproduce legacy bytes.
+        /// </summary>
+        private static string TrimTrailingWhiteSpace(string s)
+        {
+            int i = s.Length - 1;
+            while (i >= 0 && s[i].IsWhiteSpaceCharacter())
+            {
+                i--;
+            }
+            return s.Substring(0, i + 1);
         }
     }
 }

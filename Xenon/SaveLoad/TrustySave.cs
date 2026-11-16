@@ -90,6 +90,22 @@ namespace Xenon.SaveLoad
                 }
 
 
+                // get reserved xtra/* entries (feature-implementation-plan §D3, mechanism A)
+                // values are base64-encoded byte strings; decoded by the consuming feature
+                // NOTE: match on FullName (ZipArchiveEntry.Name is the leaf name only)
+                proj.ExtraMetadata = new Dictionary<string, string>();
+                foreach (var xtraentry in archive.Entries)
+                {
+                    if (!xtraentry.FullName.StartsWith("xtra/", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    using (StreamReader sr = new StreamReader(xtraentry.Open()))
+                    {
+                        proj.ExtraMetadata[xtraentry.FullName] = await sr.ReadToEndAsync();
+                    }
+                }
+
                 // get configuration
                 if (originalVersion.ExceedsMinimumVersion(1, 7, 2, 26))
                 {
@@ -602,6 +618,18 @@ namespace Xenon.SaveLoad
             }
 
 
+
+            // reserved xtra/* entries (feature-implementation-plan §D3, mechanism A): write every
+            // Project.ExtraMetadata entry back into the fresh archive so the snapshot survives save
+            // (SaveTrustily creates a new archive — entries not written here would be dropped, plan R6)
+            foreach (var xtra in proj.ExtraMetadata)
+            {
+                ZipArchiveEntry xtraentry = archive.CreateEntry(xtra.Key);
+                using (StreamWriter writer = new StreamWriter(xtraentry.Open()))
+                {
+                    await writer.WriteAsync(xtra.Value);
+                }
+            }
 
             progress?.Report(100);
 

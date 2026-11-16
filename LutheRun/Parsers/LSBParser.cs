@@ -652,7 +652,14 @@ namespace LutheRun.Parsers
                 await s.GetResourcesFromLocalOrWeb(Path.GetDirectoryName(ServiceFileName));
                 foreach (var image in s.Images)
                 {
-                    addImageAsAsset(image.Bitmap, image.RetinaScreenURL, image.InferedName, "LSB");
+                    // Deliver every image line — null-bitmap lines included (the
+                    // re-import staging contract records them as name-only soft-fails).
+                    // But the source url must be non-empty: CreateImageAsset derives
+                    // the asset file name from it (sourceurl.Split("/").Last()).
+                    string sourceurl = image.RetinaScreenURL.Length > 0 ? image.RetinaScreenURL
+                                       : image.ScreenURL.Length > 0 ? image.ScreenURL
+                                       : image.LocalPath;
+                    addImageAsAsset(image.Bitmap, sourceurl, image.InferedName, "LSB");
                 }
             });
             return Task.WhenAll(tasks);
@@ -666,7 +673,14 @@ namespace LutheRun.Parsers
                 await s.GetResourcesFromLocalOrWeb(Path.GetDirectoryName(ServiceFileName));
                 foreach (var image in s.Images)
                 {
-                    addImageAsAsset(image.Bitmap, image.RetinaScreenURL, image.InferedName, "LSB");
+                    // Deliver every image line — null-bitmap lines included (the
+                    // re-import staging contract records them as name-only soft-fails).
+                    // But the source url must be non-empty: CreateImageAsset derives
+                    // the asset file name from it (sourceurl.Split("/").Last()).
+                    string sourceurl = image.RetinaScreenURL.Length > 0 ? image.RetinaScreenURL
+                                       : image.ScreenURL.Length > 0 ? image.ScreenURL
+                                       : image.LocalPath;
+                    addImageAsAsset(image.Bitmap, sourceurl, image.InferedName, "LSB");
                 }
             });
             return Task.WhenAll(tasks);

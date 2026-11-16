@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Grace Community - LSB Bulletin</title>
+</head>
+<body>
+  <div id="bulletin_surface">
+    <div>
+      <div>
+        <div>
+
+          <!-- 1: title caption (eaten by CopyTitle) -->
+          <lsb-service-element class="caption">
+            <div class="caption-text">Grace Community Worship</div>
+          </lsb-service-element>
+
+          <!-- 2: date caption (eaten by CopyTitle) -->
+          <lsb-service-element class="caption">
+            <div class="caption-text">November 15, 2026</div>
+          </lsb-service-element>
+
+          <!-- 3: opening hymn (text-only, body path) -->
+          <lsb-service-element class="hymn">
+            <div class="caption-text">Great Is Thy Faithfulness</div>
+            <div class="subcaption-text">Choir and Congregation</div>
+            <lsb-content>
+              <p class="body">When I survey the wondrous cross</p>
+              <p class="body">On which the Prince of glory died</p>
+              <p class="body"></p>
+              <p class="body">My ransomer his blood has shed</p>
+              <p class="body">Tis all the price I paid for sin</p>
+            </lsb-content>
+          </lsb-service-element>
+
+          <!-- 4: reading (CHANGED from fixture1: different reference and text) -->
+          <lsb-service-element class="reading">
+            <div class="lsb-caption">
+              <div class="caption-text">The Word of God</div>
+              <div class="subcaption-text">Isaiah 55:6-9</div>
+            </div>
+            <lsb-content>
+              <div class="lsb-responsorial">All: Seek the Lord while he may be found.</div>
+              <div>Call upon him while he is near. Let the wicked forsake his way, and the unrighteous man his thoughts.</div>
+            </lsb-content>
+          </lsb-service-element>
+
+          <!-- 5: creed (prefab) -->
+          <lsb-service-element class="prayer">
+            <div class="caption-text">Nicene Creed</div>
+          </lsb-service-element>
+
+          <!-- 6: NEW hymn (ADDED vs fixture1: drives LCS insert alignment) -->
+          <lsb-service-element class="hymn">
+            <div class="caption-text">Be Thou My Vision</div>
+            <div class="subcaption-text">Congregation</div>
+            <lsb-content>
+              <p class="body">Be thou my vision, O Lord of my heart</p>
+              <p class="body">Naught be all else to me, save that thou art</p>
+              <p class="body"></p>
+              <p class="body">Thou my best thought, by day or by night</p>
+              <p class="body">Waking or sleeping, thy presence my light</p>
+            </lsb-content>
+          </lsb-service-element>
+
+          <!-- 7: sermon caption -->
+          <lsb-service-element class="caption">
+            <div class="caption-text">Sermon</div>
+            <div class="subcaption-text">Seek the Lord</div>
+          </lsb-service-element>
+
+          <!-- 8: closing hymn (text-only, body path) -->
+          <lsb-service-element class="hymn">
+            <div class="caption-text">A Mighty Fortress Is Our God</div>
+            <div class="subcaption-text">Congregation</div>
+            <lsb-content>
+              <p class="body">A mighty fortress is our God</p>
+              <p class="body">A bulwark never failing</p>
+              <p class="body"></p>
+              <p class="body">He holds our fortress firm and true</p>
+              <p class="body">Against the storm of battle</p>
+            </lsb-content>
+          </lsb-service-element>
+
+          <acknowledgments>
+            <p>Music copyright placeholder text for the import smoke test.</p>
+          </acknowledgments>
+
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

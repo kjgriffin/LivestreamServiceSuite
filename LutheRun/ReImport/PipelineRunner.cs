@@ -1,0 +1,331 @@
+using LutheRun.Parsers;
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace LutheRun.ReImport
+{
+    /// <summary>
+    /// The re-import pipeline runner (feature-implementation-plan.md §D4; work item W3.4).
+    /// <para>
+    /// Executes one re-import run: guard (valid snapshot for the target file, §D4.1 / §10.5) →
+    /// materialize an immutable options instance from the captured <see cref="OptionsSnapshot"/>
+    /// (R10) → fresh <see cref="LSBParser"/> under the R7 static lock (<c>ParseHTML</c> →
+    /// <c>Serviceify</c> → <c>CompileToXenon</c> → <c>LoadWebAssets</c>) with the R8 in-memory
+    /// asset staging callback (no project mutation) → state-based verification (the parser
+    /// swallows exceptions, so the run is judged by its state, not by throws) → the mandatory
+    /// compile gate (marker parse warning-free, no <c>Malformed</c> chunks) → a fully populated
+    /// <see cref="ReImportResult"/> (<c>CurrentText</c> is filled by the caller — it belongs to
+    /// the project, not the pipeline).
+    /// </para>
+    /// <para>
+    /// UI-free (plan §3): no WPF, no project access — the SlideCreater <c>ReImportController</c>
+    /// (W5.1) orchestrates and the merge runner (W4.x) consumes the result. This class never
+    /// throws on bad input; failures surface in <see cref="ReImportResult.Errors"/>
+    /// (<see cref="ReImportResult.Succeeded"/> is <c>false</c>).
+    /// </para>
+    /// </summary>
+    public class PipelineRunner
+    {
+        /// <summary>
+        /// R7 — the pipeline must run under the <c>LSBParser</c> static lock:
+        /// <see cref="LSBParser.elementID"/> is a process-wide counter that <c>ParseHTML</c>
+        /// resets, so two concurrent runs would interleave and corrupt element IDs.
+        /// A <see cref="SemaphoreSlim"/> (rather than a synchronous <c>lock</c>) because the
+        /// pipeline spans <c>await</c> points (<c>ParseHTML</c>, <c>LoadWebAssets</c>).
+        /// </summary>
+        static readonly SemaphoreSlim s_pipelineLock = new SemaphoreSlim(1, 1);
+
+        /// <summary>
+        /// Runs one re-import pipeline (§D4.3) over <paramref name="sourceHtmlPath"/> using the
+        /// options captured in <paramref name="options"/> (R10: the shared, mutable options object
+        /// is never read after capture) and returns the <see cref="ReImportResult"/> whose
+        /// <see cref="ReImportResult.BaseText"/> came from <paramref name="snapshot"/> (§D4.4).
+        /// <para>
+        /// <paramref name="macros"/> is the macro map for the run (decision D6: the snapshot stores
+        /// only the count + sha256 of the macros, so the live map must be injected — LutheRun has no
+        /// project-layout library manager reference). <paramref name="progress"/> (optional) receives
+        /// the phase labels <c>Parsing / Serviceifying / Compiling / LoadingAssets</c> (§D4.3).
+        /// </para>
+        /// </summary>
+        public async Task<ReImportResult> RunAsync(
+            string sourceHtmlPath,
+            OptionsSnapshot options,
+            ImportSnapshot snapshot = null,
+            Dictionary<string, string> macros = null,
+            IProgress<string> progress = null)
+        {
+            var result = new ReImportResult
+            {
+                BaseText = snapshot?.BaseText ?? "",
+                OptionsSnapshot = options,
+            };
+
+            // --- Guard (§D4.1, §10.5): a valid snapshot for the target file is required — no re-baseline path. ---
+            string guardError = GuardError(sourceHtmlPath, snapshot);
+            if (guardError != null)
+            {
+                result.Errors.Add(guardError);
+                return result;
+            }
+
+            // --- Source HTML identity (§D4.4; the differ reports "source HTML: changed|identical (sha)"). ---
+            byte[] htmlBytes;
+            try
+            {
+                htmlBytes = File.ReadAllBytes(sourceHtmlPath);
+            }
+            catch (Exception ex)
+            {
+                result.Errors.Add("unable to read source HTML: " + ex.Message);
+                return result;
+            }
+
+            result.SourceHtmlFileName = Path.GetFileName(sourceHtmlPath);
+            result.SourceHtmlSha256 = Sha256HexBytes(htmlBytes);
+            result.SourceHtmlSizeBytes = htmlBytes.Length;
+
+            // --- BASE-side chunks: the differ aligns BaseElements x NewElements (§D4.4). ---
+            result.BaseElements = ParseChunks(result.BaseText);
+
+            LSBImportOptions materialized = MaterializeOptions(options, macros);
+            Action<Bitmap, string, string, string> staging = CreateStagingCallback(result.StagedAssets);
+
+            // --- Pipeline run (§D4.3) under the R7 lock: fresh parser, immutable options. ---
+            LSBParser parser = new LSBParser();
+            parser.LSBImportOptions = materialized; // set before ParseHTML (production order, MainWindow.cs:1305)
+            try
+            {
+                await s_pipelineLock.WaitAsync();
+                try
+                {
+                    progress?.Report("Parsing");
+                    await parser.ParseHTML(sourceHtmlPath);
+
+                    progress?.Report("Serviceifying");
+                    parser.Serviceify(materialized);
+
+                    progress?.Report("Compiling");
+                    parser.CompileToXenon();
+
+                    progress?.Report("LoadingAssets");
+                    await parser.LoadWebAssets(staging);
+                }
+                finally
+                {
+                    s_pipelineLock.Release();
+                }
+            }
+            catch (Exception ex)
+            {
+                result.Errors.Add("pipeline run failed: " + ex.Message);
+                return result;
+            }
+
+            // --- State-based verification: ParseHTML swallows exceptions (LSBParser.cs:101),
+            //     so a failed parse is judged by state, not by a throw. ---
+            if (parser.ServiceElements == null || parser.ServiceElements.Count == 0)
+            {
+                result.Errors.Add("pipeline produced no service elements (source HTML may not be a valid LSB service)");
+                return result;
+            }
+
+            string newText = parser.XenonText ?? "";
+            if (newText.Length == 0)
+            {
+                result.Errors.Add("pipeline produced no Xenon text");
+                return result;
+            }
+
+            // --- Compile gate (W3.4): the new text must parse warning-free with no malformed
+            //     chunks before the result is accepted — the merge never auto-applies otherwise (R2). ---
+            XenonMarkerParseResult markerParse = XenonMarkerParser.Parse(newText);
+            if (markerParse.Warnings.Count > 0 || markerParse.AnyMalformed)
+            {
+                foreach (string warning in markerParse.Warnings)
+                {
+                    result.Errors.Add("marker parse: " + warning);
+                }
+
+                if (markerParse.AnyMalformed)
+                {
+                    result.Errors.Add("marker parse: malformed chunks present — the new text is not mergeable");
+                }
+
+                return result;
+            }
+
+            result.NewText = newText;
+            result.NewElements = markerParse.Chunks;
+            return result;
+        }
+
+        /// <summary>
+        /// The guard (§D4.1, §10.5): re-import is available only when the source HTML is present
+        /// and a valid snapshot (current <see cref="ImportSnapshot.FormatVersion"/>, with its BASE
+        /// text paired) is stored for the target file. Returns a failure message, or <c>null</c>
+        /// when the guard passes.
+        /// </summary>
+        internal static string GuardError(string sourceHtmlPath, ImportSnapshot snapshot)
+        {
+            if (string.IsNullOrWhiteSpace(sourceHtmlPath))
+            {
+                return "no source HTML path — re-import requires a service HTML file";
+            }
+
+            if (!File.Exists(sourceHtmlPath))
+            {
+                return "source HTML not found: " + sourceHtmlPath;
+            }
+
+            if (snapshot == null)
+            {
+                return "no import snapshot stored — re-import is unavailable (plan §10.5: no re-baseline)";
+            }
+
+            if (snapshot.FormatVersion != ImportSnapshot.CurrentFormatVersion)
+            {
+                return "unsupported snapshot formatVersion " + snapshot.FormatVersion
+                    + " (expected " + ImportSnapshot.CurrentFormatVersion + ")";
+            }
+
+            if (string.IsNullOrEmpty(snapshot.BaseText))
+            {
+                return "snapshot is missing its base text — re-import is unavailable";
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Materializes a fresh <see cref="LSBImportOptions"/> from an immutable
+        /// <see cref="OptionsSnapshot"/> — the mirror of <see cref="OptionsSnapshot.Capture"/>:
+        /// the same <c>[BoolSetting]</c> set, theme libs, <c>Filter</c> and <c>PlannedCameras</c>.
+        /// <para>
+        /// The macro map is deliberately NOT recoverable from the snapshot (D6: only count + sha256
+        /// are stored), so it is injected as a parameter. The <c>Pilot*Map</c> dictionaries are not
+        /// captured and not materialized (operational, not generation-affecting — plan §D3).
+        /// Unknown setting keys are skipped, so a snapshot built by a different app version degrades
+        /// to defaults for the unknown keys rather than failing.
+        /// </para>
+        /// </summary>
+        internal static LSBImportOptions MaterializeOptions(OptionsSnapshot snapshot, Dictionary<string, string> macros)
+        {
+            var options = new LSBImportOptions();
+
+            if (snapshot != null)
+            {
+                ApplyBoolSettings(typeof(LSBImportOptions), options, snapshot.Settings);
+
+                if (!string.IsNullOrEmpty(snapshot.ServiceThemeLib))
+                {
+                    options.ServiceThemeLib = snapshot.ServiceThemeLib;
+                }
+
+                if (!string.IsNullOrEmpty(snapshot.ServiceThemeLibAnthems))
+                {
+                    options.ServiceThemeLib_Anthems = snapshot.ServiceThemeLibAnthems;
+                }
+
+                if (snapshot.Filter != null && snapshot.Filter.Count > 0)
+                {
+                    var filter = new LSBElementFilter();
+                    ApplyBoolSettings(typeof(LSBElementFilter), filter, snapshot.Filter);
+                    options.Filter = filter;
+                }
+
+                if (snapshot.PlannedCameras != null && snapshot.PlannedCameras.Count > 0)
+                {
+                    var cameras = new FlightPlanCameras();
+                    ApplyBoolSettings(typeof(FlightPlanCameras), cameras, snapshot.PlannedCameras);
+                    options.PlannedCameras = cameras;
+                }
+            }
+
+            // The generator enumerates options.Macros (XenonGenerator.cs:263) — it must never be null.
+            options.Macros = macros != null
+                ? new Dictionary<string, string>(macros)
+                : new Dictionary<string, string>();
+
+            return options;
+        }
+
+        /// <summary>
+        /// The R8 staging callback (§D4.3): records every asset the pipeline stages in memory, keyed
+        /// by asset name — no project mutation. Soft-fail: a null <c>Bitmap</c> (a download that did
+        /// not land) records the name with no bytes; a blank name is dropped. Never throws.
+        /// </summary>
+        internal static Action<Bitmap, string, string, string> CreateStagingCallback(Dictionary<string, StagedAsset> target)
+        {
+            return (bitmap, url, name, group) =>
+            {
+                if (target == null || string.IsNullOrWhiteSpace(name))
+                {
+                    return;
+                }
+
+                target[name] = new StagedAsset
+                {
+                    Bitmap = bitmap,
+                    Url = url ?? "",
+                    Group = string.IsNullOrEmpty(group) ? "LSB" : group,
+                };
+            };
+        }
+
+        /// <summary>
+        /// Parses <paramref name="text"/> into its ordered chunk list (element + region chunks;
+        /// null/empty text → empty list, no throw).
+        /// </summary>
+        internal static List<ImportChunk> ParseChunks(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return new List<ImportChunk>();
+            }
+
+            return XenonMarkerParser.Parse(text).Chunks ?? new List<ImportChunk>();
+        }
+
+        /// <summary>Applies captured <c>[BoolSetting]</c> values to a fresh instance by property name (mirror of <see cref="OptionsHasher.CaptureBoolSettings"/>).</summary>
+        static void ApplyBoolSettings(Type type, object target, Dictionary<string, bool> values)
+        {
+            if (values == null)
+            {
+                return;
+            }
+
+            foreach (var kv in values)
+            {
+                if (string.IsNullOrEmpty(kv.Key))
+                {
+                    continue;
+                }
+
+                PropertyInfo prop = type.GetProperty(kv.Key, BindingFlags.Public | BindingFlags.Instance);
+                if (prop == null || prop.PropertyType != typeof(bool) || !prop.CanWrite)
+                {
+                    continue;
+                }
+
+                prop.SetValue(target, kv.Value);
+            }
+        }
+
+        /// <summary>SHA-256 hex (lowercase) of a byte array (plan §6.2 hash rule; same convention as the snapshot's <c>sourceHtml.sha256</c>).</summary>
+        static string Sha256HexBytes(byte[] bytes)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] digest = sha.ComputeHash(bytes ?? new byte[0]);
+                return BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+            }
+        }
+    }
+}

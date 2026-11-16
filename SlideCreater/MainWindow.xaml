@@ -162,6 +162,7 @@
                         <Image Source="/ViewControls/Images/CloudDL.png"></Image>
                     </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem  Foreground="Black" Name="miimport_reimport" Click="ClickReImportLSBService" Header="Re-Import LSB Service…"></MenuItem>
                 <Separator></Separator>
                 <MenuItem  Foreground="Black" Name="mi_importoptions_chooseelements" Header="Filter Elements..." Click="mi_importoptions_chooseelements_Click"></MenuItem>
                 <MenuItem  Foreground="Black" Name="mi_importoptions_choosebehaviour" Header="Import Options..." Click="mi_importoptions_choosebehaviour_Click"></MenuItem>

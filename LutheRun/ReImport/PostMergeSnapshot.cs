@@ -1,0 +1,380 @@
+using System;
+using System.Collections.Generic;
+
+using Xenon.SlideAssembly;
+
+namespace LutheRun.ReImport
+{
+    /// <summary>
+    /// The outcome of one <see cref="PostMergeSnapshot.Write"/> (plan §D6.5 step 5, work item
+    /// row :476). This class is never the source of an exception: every failure mode is a
+    /// populated <see cref="Errors"/> list with <see cref="Succeeded"/> = false — the apply flow
+    /// (W5.5) reads <c>Succeeded</c> and the lists, not exceptions (house style — cf.
+    /// <see cref="AssetApplyResult"/> and <see cref="ProjectWriteResult"/>).
+    /// </summary>
+    public class PostMergeSnapshotResult
+    {
+        /// <summary>True when the snapshot was written to the project (<see cref="Errors"/> is empty).</summary>
+        public bool Succeeded { get; set; }
+
+        /// <summary>Failures (surface, never throw).</summary>
+        public List<string> Errors { get; set; } = new List<string>();
+
+        /// <summary>Non-fatal notes the UI may surface (e.g. the degraded header when the run is absent).</summary>
+        public List<string> Warnings { get; set; } = new List<string>();
+    }
+
+    /// <summary>
+    /// The post-merge snapshot rewrite (feature-implementation-plan.md §D6.5 step 5, work item
+    /// row :476) — the UI-free function that, after a merge has been applied, overwrites the
+    /// project's <see cref="ImportSnapshot"/> so the NEXT re-import diffs against THIS merge:
+    /// <c>BASE = last merge</c> (plan §10 decision 1 — the snapshot is overwritten each merge,
+    /// no multi-generation history, NG1).
+    /// <para>
+    /// The merged text is the source of truth for the new index, exactly as it was for the
+    /// original import (plan §D1): <c>elements[]</c> is the <c>el-*</c> chunks of the merged text
+    /// in document order and <c>regions[]</c> the <c>sys:*</c> chunks — the same mapping
+    /// <see cref="ImportSnapshotBuilder.Build"/> performs for a fresh import. The difference is
+    /// what each entry carries:
+    /// <list type="bullet">
+    /// <item><b>Fingerprint</b> — the marker's <c>src</c> attribute (first 16 hex) stored
+    /// verbatim. The post-merge text is a MIXED-marker composition (W4.1: adopted chunks keep
+    /// their fresh THEIRS ids, kept chunks keep their BASE ids), and the engine has no
+    /// <c>ParsedLSBElement</c> list to re-fingerprint — W4.6 must not re-run the pipeline or
+    /// fingerprint service elements. The 16-hex value is exactly the key the next run's
+    /// consumers look up on: <see cref="ThreeWayChunkDiffer"/> indexes the snapshot's
+    /// <c>fingerprint</c> by its first 16 chars (<c>OrdinalIgnoreCase</c>) against the chunk's
+    /// marker <c>src</c>, and the aligner matches chunks on <c>SourceFingerprint</c> (16 hex) —
+    /// so the stored value resolves on both paths.</item>
+    /// <item><b>SourceHtml previews</b> — empty (the element-only data is not recoverable from
+    /// the merged text). Accepted degradation (G4): the next run's
+    /// <see cref="ThreeWayChunkDiffer"/> compares base vs. new previews only when BOTH sides
+    /// carry one, otherwise it falls back to the options heuristic.</item>
+    /// <item><b>Assets</b> — the corresponding chunk's <see cref="ImportChunk.AssetNames"/>
+    /// from the run's <c>NewElements</c>/<c>BaseElements</c> when that chunk is resolvable
+    /// by id (then by 16-hex <c>src</c>), else empty. Informational for the UI: neither the
+    /// aligner nor the differ reads <c>elements[].assets</c>.</item>
+    /// <item><b>Header</b> — the run's <see cref="ReImportResult.SourceHtmlFileName"/>/
+    /// <see cref="ReImportResult.SourceHtmlSha256"/>/<see cref="ReImportResult.SourceHtmlSizeBytes"/>
+    /// and <see cref="OptionsSnapshot"/> (sha + settings) when the run is available; empty
+    /// <c>sourceHtml</c>/<c>options</c> plus a <see cref="PostMergeSnapshotResult.Warnings"/>
+    /// entry when it is not (the snapshot is still written — a degraded header degrades the
+    /// next run's summary lines, not the merge).</item>
+    /// </list>
+    /// </para>
+    /// <para>
+    /// Pure apart from the one write it exists to make: <see cref="ImportSnapshotCodec.WriteToProject"/>
+    /// (mechanism A, plan §D3 / §10 decision 7) into the two reserved
+    /// <see cref="Project.ExtraMetadata"/> entries — <c>xtra/lsbimport.json</c> (the index) and
+    /// <c>xtra/lsbimport-base.xenon</c> (the merged text, verbatim). No I/O beyond that, no UI.
+    /// </para>
+    /// <para>
+    /// Never throws: every failure mode (null project, a null or failed
+    /// <see cref="MergeResult"/>, an empty merged text, an unexpected parse failure, a write
+    /// failure) degrades to a populated <see cref="Errors"/> entry and
+    /// <see cref="PostMergeSnapshotResult.Succeeded"/> = false, and the project is left
+    /// untouched — the apply flow (W5.5) surfaces the error and its backup (W4.3) remains the
+    /// recovery path.
+    /// </para>
+    /// </summary>
+    public static class PostMergeSnapshot
+    {
+        /// <summary>
+        /// Builds the post-merge snapshot from <paramref name="mergeResult"/> (W4.1 output) and
+        /// writes it into <paramref name="project"/> via
+        /// <see cref="ImportSnapshotCodec.WriteToProject"/>. Never throws — see
+        /// <see cref="PostMergeSnapshotResult"/>.
+        /// </summary>
+        /// <param name="project">The live project to store the snapshot in. Must not be null.</param>
+        /// <param name="mergeResult">The W4.1 merge output — its <see cref="MergeResult.MergedText"/>
+        /// becomes the new BASE text and its markers the new index. Must be non-null and succeeded.</param>
+        /// <param name="run">The run's <see cref="ReImportResult"/> (header source: source-HTML
+        /// identity + options snapshot, and the asset-name source for <c>elements[].assets</c>).
+        /// May be null — the snapshot is still written with an empty header (warning).</param>
+        /// <param name="targetFile">The target Xenon file this snapshot applies to
+        /// (e.g. "LSBImport.xenon" or "main.xenon").</param>
+        /// <param name="appVersion">The app version that produced the merge
+        /// (e.g. <c>Xenon.Versioning.Versioning.Version.ToString()</c>).</param>
+        /// <param name="importedAtUtc">The merge timestamp (defaults to <c>DateTimeOffset.UtcNow</c>).</param>
+        public static PostMergeSnapshotResult Write(
+            Project project,
+            MergeResult mergeResult,
+            ReImportResult run,
+            string targetFile,
+            string appVersion,
+            DateTimeOffset? importedAtUtc = null)
+        {
+            var result = new PostMergeSnapshotResult();
+
+            // --- Input guards (never throw — the apply flow reads Succeeded, not exceptions). ---
+            if (project == null)
+            {
+                result.Errors.Add(
+                    "no project to write the post-merge snapshot to — the live project is missing (plan §D6.5 step 5); nothing was written");
+                return result;
+            }
+
+            if (mergeResult == null)
+            {
+                result.Errors.Add(
+                    "no merge result to snapshot — the merge was not run (plan §D6.5 step 5); nothing was written");
+                return result;
+            }
+
+            if (!mergeResult.Succeeded)
+            {
+                result.Errors.Add(
+                    "the merge did not succeed — the snapshot must not be rewritten against a failed merge " +
+                    "(the previous snapshot stays the BASE; plan §D6.5 step 5); nothing was written");
+                foreach (string mergeError in mergeResult.Errors ?? new List<string>())
+                {
+                    result.Errors.Add("merge error: " + mergeError);
+                }
+                return result;
+            }
+
+            if (string.IsNullOrEmpty(mergeResult.MergedText))
+            {
+                result.Errors.Add(
+                    "the merge succeeded but produced no text — there is no new BASE to snapshot (plan §D6.5 step 5); nothing was written");
+                return result;
+            }
+
+            if (run == null)
+            {
+                result.Warnings.Add(
+                    "no run result was supplied — the snapshot header (sourceHtml, options) is written empty; " +
+                    "the next run's diff will fall back to its defaults (plan §D6.5 step 5)");
+            }
+
+            // --- Parse the merged text into its chunk index (the source of truth, plan §D1). ---
+            XenonMarkerParseResult parse;
+            try
+            {
+                parse = XenonMarkerParser.Parse(mergeResult.MergedText);
+            }
+            catch (Exception ex)
+            {
+                // The parser documents never-throw on non-null input — this is the belt-and-braces
+                // guard for the never-throw contract, not an expected path.
+                result.Errors.Add(
+                    "the merged text could not be parsed for the snapshot index — " +
+                    ex.GetType().Name + ": " + ex.Message + "; nothing was written");
+                return result;
+            }
+
+            // --- Build the snapshot (elements[]/regions[] from the merged text's markers). ---
+            ImportSnapshot snapshot = BuildSnapshot(parse.Chunks, run, targetFile, appVersion, importedAtUtc, result);
+
+            // --- Write it (mechanism A: the two reserved xtra/* entries, plan §D3 / §10.7). ---
+            try
+            {
+                ImportSnapshotCodec.WriteToProject(project, snapshot, mergeResult.MergedText);
+            }
+            catch (Exception ex)
+            {
+                result.Errors.Add(
+                    "the snapshot could not be written to the project — " +
+                    ex.GetType().Name + ": " + ex.Message + "; nothing was written");
+                return result;
+            }
+
+            result.Succeeded = result.Errors.Count == 0;
+            return result;
+        }
+
+        /// <summary>
+        /// Assembles the <see cref="ImportSnapshot"/> from the merged text's chunks (index) plus
+        /// the run's header fields (source-HTML identity, options) — the post-merge twin of
+        /// <see cref="ImportSnapshotBuilder.Build"/>. The <c>BaseText</c> itself is NOT set here:
+        /// <see cref="ImportSnapshotCodec.WriteToProject"/> takes it as its own parameter and the
+        /// reader repopulates it when it pairs the two zip entries (plan §D3).
+        /// </summary>
+        static ImportSnapshot BuildSnapshot(
+            List<ImportChunk> chunks,
+            ReImportResult run,
+            string targetFile,
+            string appVersion,
+            DateTimeOffset? importedAtUtc,
+            PostMergeSnapshotResult result)
+        {
+            var snapshot = new ImportSnapshot
+            {
+                Schema = ImportSnapshot.SchemaId,
+                FormatVersion = ImportSnapshot.CurrentFormatVersion,
+                ImportedAtUtc = importedAtUtc ?? DateTimeOffset.UtcNow,
+                AppVersion = appVersion ?? "",
+                TargetFile = targetFile ?? "",
+                SourceHtml = new SnapshotSourceHtml
+                {
+                    FileName = run?.SourceHtmlFileName ?? "",
+                    Sha256 = run?.SourceHtmlSha256 ?? "",
+                    SizeBytes = run?.SourceHtmlSizeBytes ?? 0,
+                },
+                Options = new SnapshotOptions
+                {
+                    Sha256 = run?.OptionsSnapshot?.Sha256 ?? "",
+                    Settings = run?.OptionsSnapshot?.Settings != null
+                        ? new Dictionary<string, bool>(run.OptionsSnapshot.Settings)
+                        : new Dictionary<string, bool>(),
+                },
+            };
+
+            Dictionary<string, List<string>> assetNamesById = AssetNamesById(run);
+
+            foreach (ImportChunk chunk in chunks ?? new List<ImportChunk>())
+            {
+                if (chunk == null)
+                {
+                    continue;
+                }
+
+                if ((chunk.Id ?? "").StartsWith("el-", StringComparison.Ordinal))
+                {
+                    snapshot.Elements.Add(ToSnapshotElement(chunk, assetNamesById, result));
+                }
+                else if ((chunk.Id ?? "").StartsWith("sys:", StringComparison.Ordinal))
+                {
+                    snapshot.Regions.Add(new SnapshotRegion
+                    {
+                        Id = chunk.Id,
+                        StartLine = chunk.LineStart,
+                        EndLine = chunk.LineEnd,
+                        Sha256 = OptionsHasher.Sha256Hex(chunk.XenonCode),
+                    });
+                }
+            }
+
+            return snapshot;
+        }
+
+        /// <summary>
+        /// One <c>elements[]</c> entry from its merged-text marker chunk (identity, order,
+        /// baseChunk) — the G4-degraded twin of
+        /// <see cref="ImportSnapshotBuilder.ToSnapshotElement"/> (empty <c>sourceHtml</c>,
+        /// marker <c>src</c> as the stored fingerprint).
+        /// </summary>
+        static SnapshotElement ToSnapshotElement(
+            ImportChunk chunk,
+            Dictionary<string, List<string>> assetNamesById,
+            PostMergeSnapshotResult result)
+        {
+            string id = chunk.Id ?? "";
+            string src = chunk.SourceFingerprint ?? "";
+
+            var element = new SnapshotElement
+            {
+                Id = id,
+                // The marker's src (first 16 hex) verbatim: the exact key the next run's
+                // ThreeWayChunkDiffer (first 16 chars of the stored fingerprint, OrdinalIgnoreCase)
+                // and the ChunkAligner (chunk SourceFingerprint) look up.
+                Fingerprint = src,
+                Type = chunk.Type ?? "",
+                BlockType = chunk.BlockType ?? "",
+                ElementOrder = chunk.ElementOrder,
+                AddedByInference = chunk.Inferred,
+                FilteredFromOutput = false, // el- chunks are by definition emitted
+                Generator = chunk.Generator ?? "",
+                // G4 degradation: the element-only preview data is not recoverable from the merged
+                // text — the next run's differ falls back to its options heuristic when the base
+                // side carries no preview (ThreeWayChunkDiffer.ComputeReason).
+                SourceHtml = new SnapshotElementSourceHtml(),
+                BaseChunk = new SnapshotElementBaseChunk
+                {
+                    LineCount = CountLines(chunk.XenonCode),
+                    Sha256 = OptionsHasher.Sha256Hex(chunk.XenonCode),
+                },
+            };
+
+            // Informational assets[] (UI only — the aligner and the differ never read it): the
+            // run's chunk asset names when the chunk resolves there by id, then by its 16-hex src
+            // (stable across runs — the alignment key), else empty.
+            if (assetNamesById != null)
+            {
+                List<string> names = null;
+                bool hit = id.Length > 0 && assetNamesById.TryGetValue(id, out names);
+                if (!hit && src.Length > 0)
+                {
+                    hit = assetNamesById.TryGetValue(src, out names);
+                }
+
+                if (hit && names != null && names.Count > 0)
+                {
+                    element.Assets = new List<string>(names);
+                }
+            }
+
+            if (src.Length == 0)
+            {
+                // The chunk lost its src (hand-built or corrupted marker) — the entry is still
+                // valid (the id key resolves), but the fingerprint key cannot. Note it so the UI
+                // can show why the element's identity is id-only for the next run.
+                result.Warnings.Add(
+                    id + ": the marker carries no src — the snapshot entry is keyed by id only " +
+                    "(its fingerprint key is empty; the next run's fingerprint lookup falls back to the id)");
+            }
+
+            return element;
+        }
+
+        /// <summary>
+        /// The run's chunk asset names, indexed for lookup by the merged text's chunks.
+        /// Keyed by the chunk id (the merged text's ids are the BASE ids for kept chunks and the
+        /// THEIRS ids for adopted ones — the run's chunk lists carry both) and, for chunks whose
+        /// id differs, by their 16-hex <c>src</c> (stable across runs — the alignment key).
+        /// </summary>
+        static Dictionary<string, List<string>> AssetNamesById(ReImportResult run)
+        {
+            var byKey = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            if (run == null)
+            {
+                return byKey;
+            }
+
+            foreach (List<ImportChunk> list in new[] { run.NewElements, run.BaseElements })
+            {
+                foreach (ImportChunk chunk in list ?? new List<ImportChunk>())
+                {
+                    if (chunk == null || chunk.AssetNames == null || chunk.AssetNames.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    string id = chunk.Id ?? "";
+                    if (id.Length > 0 && !byKey.ContainsKey(id))
+                    {
+                        byKey.Add(id, chunk.AssetNames);
+                    }
+
+                    string src = chunk.SourceFingerprint ?? "";
+                    if (src.Length > 0 && !byKey.ContainsKey(src))
+                    {
+                        byKey.Add(src, chunk.AssetNames);
+                    }
+                }
+            }
+
+            return byKey;
+        }
+
+        /// <summary>The line count of a chunk body (a trailing newline does not add an extra line) — the <see cref="ImportSnapshotBuilder.CountLines"/> convention.</summary>
+        static int CountLines(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return 0;
+            }
+
+            int count = 1;
+            foreach (char c in text)
+            {
+                if (c == '\n')
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+    }
+}

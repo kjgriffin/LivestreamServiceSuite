@@ -167,18 +167,16 @@ namespace LutheRun.Elements.LSB
                             var urls = src.Split(", ");
                             foreach (var url in urls)
                             {
+                                // A srcset entry is "<url> [descriptor]" — strip any size
+                                // descriptor (e.g. " 2x", " 1x") so the URL stays fetchable.
+                                string clean = url.Trim().Split(' ').First();
                                 if (url.Contains("retina"))
                                 {
-                                    string s = url.Trim();
-                                    if (s.EndsWith(" 2x"))
-                                    {
-                                        s = s.Substring(0, s.Length - 3);
-                                    }
-                                    imageline.RetinaScreenURL = s.Trim();
+                                    imageline.RetinaScreenURL = clean;
                                 }
                                 else
                                 {
-                                    imageline.ScreenURL = url.Trim();
+                                    imageline.ScreenURL = clean;
                                 }
                             }
                         }
@@ -444,6 +442,48 @@ namespace LutheRun.Elements.LSB
             return sb.ToString();
         }
 
+        /// <summary>
+        /// Resolves an image path from a saved HTML file (a <c>src</c>/<c>srcset</c> value,
+        /// relative to the HTML file) to an existing file on disk. Returns <c>null</c> when
+        /// the file is not found locally.
+        /// </summary>
+        /// <remarks>
+        /// HTML saved from a browser percent-encodes spaces in folder/file names ("%20"),
+        /// while the name on disk has real spaces — so the unescaped form is tried as well
+        /// ("My%20Service_files/a.png" → "My Service_files/a.png").
+        /// Absolute http(s) URLs are not local files; the caller should download those.
+        /// </remarks>
+        internal static string ResolveLocalImageFile(string localpath, string relativePath)
+        {
+            if (string.IsNullOrWhiteSpace(relativePath))
+            {
+                return null;
+            }
+            if (Uri.TryCreate(relativePath, UriKind.Absolute, out Uri uri) &&
+                (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+            {
+                return null;
+            }
+
+            string candidate = Path.GetFullPath(Path.Combine(localpath, relativePath));
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+
+            string unescaped = Uri.UnescapeDataString(relativePath);
+            if (unescaped != relativePath)
+            {
+                candidate = Path.GetFullPath(Path.Combine(localpath, unescaped));
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
+        }
+
         public Task GetResourcesFromLocalOrWeb(string localpath = "")
         {
             var tasks = ImageUrls.Select(async imageurls =>
@@ -492,18 +532,16 @@ namespace LutheRun.Elements.LSB
                         var urls = src.Split(", ");
                         foreach (var url in urls)
                         {
+                            // A srcset entry is "<url> [descriptor]" — strip any size
+                            // descriptor (e.g. " 2x", " 1x") so the URL stays fetchable.
+                            string clean = url.Trim().Split(' ').First();
                             if (url.Contains("retina"))
                             {
-                                string s = url.Trim();
-                                if (s.EndsWith(" 2x"))
-                                {
-                                    s = s.Substring(0, s.Length - 3);
-                                }
-                                imageline.RetinaScreenURL = s.Trim();
+                                imageline.RetinaScreenURL = clean;
                             }
                             else
                             {
-                                imageline.ScreenURL = url.Trim();
+                                imageline.ScreenURL = clean;
                             }
                         }
                     }
@@ -519,25 +557,25 @@ namespace LutheRun.Elements.LSB
                            {
                                Bitmap b = null;
                                // try loading locally
-                               string path = Path.Combine(localpath, LocalPath);
-                               string file = Path.GetFullPath(path);
+                               // (path resolution moved into ResolveLocalImageFile, which also matches percent-encoded names)
+                               string file = ResolveLocalImageFile(localpath, LocalPath);
                                bool foundlocal = false;
-                               if (File.Exists(file))
+                               if (file != null)
                                {
                                    try
                                    {
-                                       Debug.WriteLine($"Loading image from local file {path}.");
+                                       Debug.WriteLine($"Loading image from local file {file}.");
                                        b = new Bitmap(file);
                                        foundlocal = true;
                                    }
                                    catch (Exception ex)
                                    {
-                                       Debug.WriteLine($"Failed to load local file {path} because {ex}. Falling back to web.");
+                                       Debug.WriteLine($"Failed to load local file {file} because {ex}. Falling back to web.");
                                    }
                                }
                                if (!foundlocal)
                                {
-                                   Debug.WriteLine($"Failed to load local file {path} since it does not exist. Falling back to web.");
+                                   Debug.WriteLine($"Failed to load local file {LocalPath} since it does not exist next to the HTML file. Falling back to web.");
                                    // use screenurls
                                    try
                                    {
@@ -563,7 +601,7 @@ namespace LutheRun.Elements.LSB
                                }
                                catch (Exception ex)
                                {
-                                   Debug.WriteLine($"Failed setting image for: {file}\r\n{ex}");
+                                   Debug.WriteLine($"Failed setting image for: {LocalPath}\r\n{ex}");
                                }
                            });
 

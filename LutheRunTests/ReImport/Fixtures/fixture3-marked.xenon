@@ -1,0 +1,158 @@
+/// @lsb-import v1 id="sys:header"
+
+////////////////////////////////////
+// XENON AUTO GEN: From Service File 'fixture3-minimal-service.html'
+////////////////////////////////////
+
+// #DEFINE PEW-BIBLES
+// #DEFINE GRAND_PIANO_COMMUNION
+/// @lsb-import /v1 id="sys:header"
+/// @lsb-import v1 id="el-3d47" type="ExternalPrefab" block="TITLEPAGE" order="0" inf="true" src="3d472d23fd74709d" gen="Converted into CopyTilte [Flags=UseCopyTitle]"
+#scripted
+{
+
+    first=#callscript{scriptname(load-master-panel)}
+
+    #scope(copytitle)
+    {
+        #var("html.Layout", "Xenon.Titles::CopyTitle")
+    
+        /// </MANUAL_UPDATE name='TitlePage Details'>
+        #html
+        {
+            text[service-name]{Grace Community Worship}
+            text[service-type]{Worship Service}
+            text[service-date]{November 22, 2026}
+            /// </MANUAL_UPDATE name='Service Time'>
+            text[service-time]{11:00 a.m.}
+            text[ack-lsb]{Minimal service acknowledgment line.<br>}
+            text[ack-bible]
+            {
+    #IF PEW-BIBLES
+            Scripture quotations marked(NIV) are taken from the Holy Bible, New International Version®, NIV®. Copyright © 1973, 1978, 1984, 2011 by Biblica, Inc.™ Used by permission of Zondervan.All rights reserved worldwide. www.zondervan.comThe “NIV” and “New International Version” are trademarks registered in the United States Patent and Trademark Office by Biblica, Inc.™
+    #ENDIF
+            }
+            text[ack-ccli]{CCLI License # 524846; CSPL127841}
+            img[hc-logo](HCLogo-white)
+            img[church-img](HCChurch-cartoon)
+        }::postset(last=5)
+    }
+    
+
+}
+/// @lsb-import /v1 id="el-3d47"
+/// @lsb-import v1 id="el-14c2" type="ExternalPrefab" block="HYMN_INTRO" order="3" inf="true" src="14c271d66933121f" gen="Next element is [hymn]"
+#scope(upnext-hymn)
+{
+    #var("html.Layout", "Xenon.HymnTitles::UpNext")
+    #scripted
+    {
+        first=#callscript{scriptname(upnext-first)}
+        duplast=#callscript{scriptname(upnext-last)}
+
+        #html
+        {
+            text[annotation]{Come Thou Fount}
+            text[hymn]{}
+        }
+    }
+}
+/// @lsb-import /v1 id="el-14c2"
+/// @lsb-import v1 id="el-bda9" type="LSBElementHymn" block="HYMN" order="4" inf="false" src="bda9949556b90d82" gen="[Top LSB Element]; (E) => E.C:hymn"
+#texthymn("Hymn", "Come Thou Fount", "", "", "")
+{
+    #verse(Verse 1)
+    {
+        Come thou fount of every blessing
+        Tune my heart to sing thy grace
+    }
+    #verse(Verse 2)
+    {
+        Flows thy bounty to my soul
+        And of life still richer grows
+    }
+}::postset(last=6)
+/// @lsb-import /v1 id="el-bda9"
+/// @lsb-import v1 id="sys:pilot-a"
+>>pilot{
+    <0>{
+        run[lectern](READING)@15:READING;
+    }
+}
+/// @lsb-import /v1 id="sys:pilot-a"
+/// @lsb-import v1 id="el-411e" type="LSBElementReading" block="READING" order="5" inf="false" src="411e645ac64764be" gen="[Top LSB Element]; (E) => E.C:reading"
+#liturgy{
+ All: The Lord is my shepherd.
+}::postset(first=7)
+#reading("The Word of God", "Psalm 23:1-3")::postset(last=7)
+/// @lsb-import /v1 id="el-411e"
+/// @lsb-import v1 id="sys:pilot-b"
+>>pilot{
+    <0>{
+        run[pulpit](JESUS)@15:JESUS;
+        run[center](SERMON)@15:SERMON;
+        /// </MANUAL_UPDATE name='Flight Planner Stalled'>
+        // Flight planner: Camera movement required to resolve a future slide dependancy,
+        // but it conflicts with an expectation for the camera to be actively in use- preventing safe motion.
+        //> run[lectern](SERMON)@15:SERMON;
+    }
+}
+/// @lsb-import /v1 id="sys:pilot-b"
+/// @lsb-import v1 id="el-45bd" type="LSBElementCaption" block="SERMON" order="6" inf="false" src="45bd8a9c1e357ab2" gen="[Top LSB Element]; (E) => E.C:caption; ===> INCLUDED [servicifier known caption]"
+#scope(Sermon)
+{
+    #var("html.Layout", "Xenon.Sermons::html.SermonTitleBar")
+
+    #scripted
+    {
+
+        first=#callscript{scriptname(sermon)}
+
+        #html
+        {
+            /// </MANUAL_UPDATE name='preacher'>
+            text[preacher]{PREACHER}
+            /// </MANUAL_UPDATE name='sermon title'>
+            text[title]{SERMON_TITLE}
+            /// </MANUAL_UPDATE name='sermon text'>
+            text[reference]{REFERENCE}
+        }
+    }
+}
+/// @lsb-import /v1 id="el-45bd"
+/// @lsb-import v1 id="el-0b71" type="ExternalPrefab" block="TITLEPAGE" order="8" inf="true" src="0b71924261f226d2" gen="Generate Copy Title [Flags=UseCopyTitle]"
+#scripted
+{
+    first=#callscript{scriptname(pip-postlude)}
+    last=#callscript{scriptname(end-fade)}
+
+    #scope(endpage-live)
+    {
+        #var("html.Layout", "Xenon.Titles::EndPageLive")
+
+        #html
+        {
+            /// </MANUAL_UPDATE name='EndPage Service Title'>
+            text[title]{Grace Community Worship}
+            /// </MANUAL_UPDATE name='EndPage Postlude Title'>
+            text[postlude]{Postlude}
+            /// </MANUAL_UPDATE name='EndPage Postlude Musician/Composer'>
+            text[credit]{Credits}
+        }
+    }
+
+    #scope(endpage-static)
+    {
+        #var("html.Layout", "Xenon.Titles::EndPage")
+        #html
+        {
+            /// </MANUAL_UPDATE name='EndPage Service Title'>
+            text[title]{Grace Community Worship}
+        }
+    }
+
+}
+/// @lsb-import /v1 id="el-0b71"
+/// @lsb-import v1 id="el-0b76" type="ExternalPrefab" block="IGNORED" order="9" inf="true" src="0b76ac261a1f0aaf" gen="PostInference-AddElements:: PANEL DEFS"
+
+/// @lsb-import /v1 id="el-0b76"

@@ -12,6 +12,7 @@ using ICSharpCode.AvalonEdit.CodeCompletion;
 using ICSharpCode.AvalonEdit.Search;
 
 using LutheRun.Parsers;
+using LutheRun.ReImport;
 
 using Microsoft.Web.WebView2.Wpf;
 using Microsoft.Win32;
@@ -24,6 +25,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -570,6 +572,21 @@ namespace SlideCreater
         }
 
         Project _proj;
+
+        /// <summary>
+        /// W5.5 UI glue (feature-implementation-plan.md §D6.5 step 4, work item row :486): the
+        /// on-disk path of the project currently loaded/saved (a <c>.trusty.zip</c>), or
+        /// <c>null</c>/blank when the project has never been saved to a file this session. Set by
+        /// <see cref="TrustySave"/> (on a successful save) and <see cref="TrustyOpen"/> (on a
+        /// successful open), cleared by <see cref="NewProject"/>. Consumed only to derive the
+        /// pre-merge backup-zip path for <c>ReImportApply.ApplyAsync</c> (plan §10 decision 4:
+        /// <c>&lt;project&gt;.prereimport-backup.zip</c> is the only copy of the replaced asset
+        /// BYTES in v1) — the engine treats a blank path as "unsaved" and degrades to the
+        /// in-memory backup. MainWindow previously had no such field (the save/open dialogs
+        /// owned the path locally); this is the minimal glue that makes the zip reachable.
+        /// </summary>
+        string _currentProjectFilePath;
+
         //List<SlideContentPresenter> slidepreviews = new List<SlideContentPresenter>();
         List<MegaSlidePreviewer> previews = new List<MegaSlidePreviewer>();
 
@@ -973,6 +990,7 @@ namespace SlideCreater
                 }
             }
             dirty = false;
+            _currentProjectFilePath = null;
             slidelist.Items.Clear();
             //slidepreviews.Clear();
             previews.Clear();
@@ -1327,12 +1345,14 @@ namespace SlideCreater
                 if (options.ImportToNewFile)
                 {
                     AddXenonFileToProj("LSBImport.xenon", parser.XenonText);
+                    WriteImportSnapshot(parser, ofd.FileName, "LSBImport.xenon");
                 }
                 else
                 {
                     _proj.SourceCode = parser.XenonText;
                     _editorTabManager.RefreshAllTextViews();
                     _editorTabManager.OpenEditorWindowForFile("main.xenon", SourceEditorTabManager.SourceFileType.XENON);
+                    WriteImportSnapshot(parser, ofd.FileName, "main.xenon");
                 }
 
                 // either way, add all 'extra' files
@@ -1341,6 +1361,532 @@ namespace SlideCreater
                     AddXenonFileToProj(extrafile.Key, extrafile.Value);
                 }
             }
+        }
+
+        /// <summary>
+        /// W2.4 (feature-implementation-plan.md §6.2, mechanism A): persist the import snapshot onto
+        /// the project so a later re-import can three-way diff/merge onto the user's edits (plan
+        /// §D1/§D5). Never breaks the import itself — on failure the import stays delivered and the
+        /// project degrades to re-import-blocked (plan §10.5 safe degradation).
+        /// </summary>
+        private void WriteImportSnapshot(LSBParser parser, string sourceHtmlPath, string targetFile)
+        {
+            try
+            {
+                byte[] htmlBytes = File.ReadAllBytes(sourceHtmlPath);
+                string sha256;
+                using (SHA256 sha = SHA256.Create())
+                {
+                    byte[] digest = sha.ComputeHash(htmlBytes);
+                    sha256 = BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+                }
+
+                ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
+                    parser.ServiceElements,
+                    parser.XenonText,
+                    OptionsSnapshot.Capture(options),
+                    Path.GetFileName(sourceHtmlPath),
+                    sha256,
+                    htmlBytes.Length,
+                    targetFile,
+                    Xenon.Versioning.Versioning.Version?.ToString() ?? "");
+
+                ImportSnapshotCodec.WriteToProject(_proj, snapshot, parser.XenonText);
+            }
+            catch (Exception ex)
+            {
+                alllogs.Add(new XenonCompilerMessage
+                {
+                    ErrorMessage = "Failed to store the import snapshot. The import itself succeeded, but an edit-preserving re-import of this project will be blocked (plan §10.5) until a new import stores one.",
+                    ErrorName = "Import Snapshot Failure",
+                    Generator = "Import",
+                    Inner = ex.ToString(),
+                    Level = XenonCompilerMessageType.Error,
+                    SrcFile = sourceHtmlPath,
+                });
+                UpdateErrorReport(alllogs);
+            }
+        }
+
+        /// <summary>
+        /// W4.2 (feature-implementation-plan.md §D6.5 step 5, work item row :472): apply a
+        /// re-import merge to the project — the engine's replace-semantics write
+        /// (<c>ProjectWriter</c>, plan §D6.5: the new write path REPLACES the target entry, do
+        /// NOT reuse the skip-if-exists <c>AddXenonFileToProj</c>) plus the app bookkeeping the
+        /// engine must not own: <c>MarkDirty()</c> (MainWindow:1030) and
+        /// <c>RefreshAllTextViews()</c> (SourceEditorTabManager:100) so open editor tabs show
+        /// the merged text. Returns the engine's write result — <c>Succeeded</c> and
+        /// <c>PreviousText</c> (the input to W4.3's pre-merge backup) — and the caller decides
+        /// what a failure means; on failure nothing was mutated, so no dirty-mark either.
+        /// <para>
+        /// Deliberately does NOT open the target's editor tab or refresh the source tree
+        /// (contrast <c>AddXenonFileToProj</c>): the re-import apply flow (W5.5) surfaces the
+        /// result in its own post-merge report window, and the tree/asset panel updates belong
+        /// to the asset-apply work (W4.5). W4.3's "Restore pre-reimport state" and W5.5's apply
+        /// both consume this helper.
+        /// </para>
+        /// </summary>
+        private ProjectWriteResult ApplyReImportToProject(string targetFile, string mergedText)
+        {
+            ProjectWriteResult write = ProjectWriter.Write(_proj, targetFile, mergedText);
+            if (write.Succeeded)
+            {
+                MarkDirty();
+                _editorTabManager.RefreshAllTextViews();
+            }
+            return write;
+        }
+
+        /// <summary>
+        /// W4.3 (feature-implementation-plan.md §D6.5 step 4, work item row :473) — the
+        /// session-scoped pre-merge backup (plan §10 decision 1: the backup is always the
+        /// LATEST pre-merge state; no history). <c>null</c> until the re-import apply flow
+        /// (W5.5) calls <see cref="CapturePreImportBackup"/>; <see cref="RestorePreImportState"/>
+        /// re-applies it and fails clean when it is null.
+        /// </summary>
+        private PreImportBackup _lastPreImportBackup;
+
+        /// <summary>
+        /// W4.3 (feature-implementation-plan.md §D6.5 step 4, work item row :473): capture the
+        /// pre-merge backup — the target file's pre-merge text, a full <c>ExtraSourceFiles</c>
+        /// snapshot, the asset name→path list, and the main file's <c>SourceCode</c> (always) —
+        /// to memory (the restore input) AND to <c>&lt;project&gt;.prereimport-backup.zip</c>
+        /// (plan §10 decision 4: the zip carries the replaced asset BYTES — the only copy in
+        /// v1). The engine owns the capture and the zip layout; this glue owns the path —
+        /// MainWindow has no persistent project-file-path field, so the caller passes it
+        /// (the save/open flow knows it). Call this BEFORE <see cref="ApplyReImportToProject"/>.
+        /// <para>
+        /// An unsaved project (blank <paramref name="projectFilePath"/>) still gets the
+        /// in-memory capture (the session restore works); only the zip is skipped, surfaced as
+        /// a warning. Never throws — see the result DTO.
+        /// </para>
+        /// </summary>
+        private PreImportBackupWriteResult CapturePreImportBackup(string projectFilePath, string targetFile)
+        {
+            // Codec tier: _proj is the live project (non-null invariant of this window) and the
+            // target is validated by ReImportTargets — a throw here would be a real invariant
+            // breach, not a user error.
+            _lastPreImportBackup = PreImportBackupCodec.Capture(_proj, targetFile);
+
+            if (string.IsNullOrWhiteSpace(projectFilePath))
+            {
+                var result = new PreImportBackupWriteResult
+                {
+                    Succeeded = true,
+                    Path = "",
+                };
+                result.Warnings.Add(
+                    "the project has no file path yet (unsaved) — the in-memory backup is captured, but " +
+                    "<project>.prereimport-backup.zip was not written (plan §10 decision 4)");
+                return result;
+            }
+
+            string zipPath = PreImportBackupCodec.BackupPathFor(projectFilePath);
+            return PreImportBackupCodec.WriteToZip(_lastPreImportBackup, zipPath);
+        }
+
+        /// <summary>
+        /// W4.3 (feature-implementation-plan.md §D6.5 step 4, work item row :473): "Restore
+        /// pre-reimport state" — re-applies <see cref="_lastPreImportBackup"/> (plan §D6.5 step 4:
+        /// re-applies backup, then the glue does the app bookkeeping the engine must not own):
+        /// <c>MarkDirty()</c> (MainWindow:1030) and <c>RefreshAllTextViews()</c>
+        /// (SourceEditorTabManager:100) so open editor tabs show the restored text. Returns the
+        /// engine's restore result — the caller decides what a failure means (e.g. no backup
+        /// was captured this session); on failure nothing was mutated, so no dirty-mark either.
+        /// Asset BYTES are not restored (plan §10 decision 4: the zip is the manual-recovery
+        /// copy of a replaced image).
+        /// </summary>
+        private PreImportBackupRestoreResult RestorePreImportState()
+        {
+            PreImportBackupRestoreResult restore = PreImportBackupCodec.Restore(_proj, _lastPreImportBackup);
+            if (restore.Succeeded)
+            {
+                MarkDirty();
+                _editorTabManager.RefreshAllTextViews();
+            }
+            return restore;
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // W5.5 + W5.2 (feature-implementation-plan.md §D6.5 step 6 / work item row :486;
+        // diff-window spec §5.2 row :483) — the UI half: the full apply flow the menu entry
+        // (MainWindow.xaml miimport_reimport) calls. The engine calls are UI-free and
+        // never-throw (LSBReImportEngine / ReImportApply); this glue owns the UX: the
+        // snapshot guard (§10.5), the file picker, the diff window (W5.2 shell), the
+        // two-step confirm (both BEFORE the only mutation point), the post-merge report
+        // window, and the Undo. Every cancel path leaves the project byte-identical to the
+        // state before the click.
+        // ─────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// W5.5 + W5.2 (plan §D6.5 step 6 / §5.2): "Re-Import LSB Service…" menu click — the
+        /// full apply flow: snapshot guard (plan §10.5) → file picker → engine run (never
+        /// mutates the project) → the diff window (<see cref="LSBReImportDiffUI"/>, W5.2
+        /// shell — non-modal) → two-step confirm from <see cref="ReImportApplyFlow"/> →
+        /// <see cref="ReImportApply.ApplyAsync"/> (the ONLY mutation point) → app bookkeeping
+        /// → the post-merge report window whose Undo is <see cref="OnUndoReImport"/>. A
+        /// failed run or any cancel (the diff window, either confirm) leaves the project
+        /// untouched (plan §D4.5: surface the errors, offer a retry).
+        /// </summary>
+        private async void ClickReImportLSBService(object sender, RoutedEventArgs e)
+        {
+            // §10.5 guard: no readable snapshot → re-import is blocked (safe degradation).
+            ImportSnapshot snapshot;
+            if (!ImportSnapshotCodec.TryReadFromProject(_proj, out snapshot, out string snapshotError))
+            {
+                MessageBox.Show(
+                    snapshotError,
+                    "Re-Import LSB Service — Blocked",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
+            // The target the merge writes: the import knows which file it wrote
+            // (the orchestrator treats a blank target as a blocking guard failure).
+            string targetFile = snapshot.TargetFile;
+            if (string.IsNullOrWhiteSpace(targetFile))
+            {
+                MessageBox.Show(
+                    "The stored import snapshot has no target file recorded — re-import is blocked (plan §10.5). " +
+                    "Run a new import to record one.",
+                    "Re-Import LSB Service — Blocked",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
+            // File picker (mirrors ClickImportService).
+            OpenFileDialog ofd = new OpenFileDialog();
+            ofd.Title = "Import from save of Lutheran Service Bulletin";
+            ofd.Filter = "LSB Service (*.html,*.htm)|*.html;*.htm";
+            if (ofd.ShowDialog() != true)
+            {
+                return;
+            }
+
+            // Macros (mirrors ClickImportService): set BEFORE OptionsSnapshot.Capture so the
+            // run's options delta is computed against the live map (R10).
+            if (options.UseThemedCreeds || options.UseThemedHymns)
+            {
+                options.Macros = IProjectLayoutLibraryManager.GetDefaultBundledLibraries()
+                    .FirstOrDefault(x => x.LibName == options.ServiceThemeLib)?.Macros ?? new Dictionary<string, string>();
+            }
+
+            // ── Engine run (plan §D4: never mutates the project). ──
+            ReImportDiffReport report;
+            ActionState = ActionState.Building;
+            try
+            {
+                report = await new LSBReImportEngine().RunAsync(
+                    ofd.FileName,
+                    ResolveTargetText(targetFile),
+                    _proj.Assets,
+                    OptionsSnapshot.Capture(options),
+                    snapshot,
+                    options.Macros);
+            }
+            catch (Exception ex)
+            {
+                // Contractually never-throw — a throw is an invariant breach, not a user error.
+                ActionState = ActionState.Ready;
+                MessageBox.Show(
+                    "The re-import engine breached its never-throw contract — this is a bug.\r\n\r\n" + ex,
+                    "Re-Import LSB Service — Run Failed",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+                return;
+            }
+            ActionState = ActionState.Ready;
+
+            if (report == null || report.Result == null || !report.Result.Succeeded)
+            {
+                string errors = report != null && report.Result != null
+                    ? string.Join("\r\n", report.Result.Errors)
+                    : "the run failed without details";
+                MessageBox.Show(
+                    errors + "\r\n\r\nThe project was NOT modified. You may retry.",
+                    "Re-Import LSB Service — Run Failed",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+                return;
+            }
+
+            // ── Review (W5.2, plan §5.2/§5.3) — the diff window opens non-modal. ──
+            // "Apply defaults…" hands back to ReImportApplyFlow, which runs the two-step
+            // confirm and then the only mutation point. Every exit path here (Cancel, the
+            // window's close button, Esc) applies nothing → byte-identical project.
+            new LSBReImportDiffUI(report, () => ReImportApplyFlow(report, targetFile))
+            {
+                Owner = this,
+            }.Show();
+        }
+
+        /// <summary>
+        /// W5.5 + W5.3 flow (plan §5.3): the two-step confirm — <b>both</b> BEFORE
+        /// <see cref="ReImportApply.ApplyAsync"/>, the only mutation point — then the apply,
+        /// the app bookkeeping, and the post-merge report window whose Undo is
+        /// <see cref="OnUndoReImport"/>. Reached from <see cref="LSBReImportDiffUI"/>'s
+        /// <c>Apply defaults…</c> button (and nowhere else) — the window has already closed.
+        /// Any "No" at either confirm leaves the project byte-identical. If the compile gate
+        /// blocks, <see cref="ConfirmGateOverride"/> offers the user the chance to force the
+        /// apply anyway (the captured backup remains the undo path).
+        /// </summary>
+        private async void ReImportApplyFlow(ReImportDiffReport report, string targetFile)
+        {
+            // ── Two-step confirm — BOTH before ApplyAsync → any cancel = byte-identical. ──
+            if (MessageBox.Show(
+                    BuildApplySummary(report),
+                    "Re-Import LSB Service — Apply…",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question) != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            if (MessageBox.Show(
+                    BuildConfirmSummary(report),
+                    "Re-Import LSB Service — Confirm merge",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            // ── Apply (the only mutation point of the flow). ──
+            ReImportApplyResult result;
+            ActionState = ActionState.Building;
+            try
+            {
+                result = await ReImportApply.ApplyAsync(
+                    _proj,
+                    report,
+                    targetFile,
+                    Xenon.Versioning.Versioning.Version?.ToString() ?? "",
+                    _currentProjectFilePath,
+                    null,
+                    ConfirmGateOverride);
+            }
+            catch (Exception ex)
+            {
+                // Contractually never-throw — a throw is an invariant breach, not a user error.
+                ActionState = ActionState.Ready;
+                MessageBox.Show(
+                    "The re-import apply breached its never-throw contract — this is a bug.\r\n\r\n" + ex,
+                    "Re-Import LSB Service — Apply Failed",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+                return;
+            }
+            ActionState = ActionState.Ready;
+
+            // The undo path: the backup the orchestrator captured (null only when no backup
+            // was captured — AbortedMerge/AbortedBackup — in which case nothing was mutated).
+            if (result.Backup != null)
+            {
+                _lastPreImportBackup = result.Backup;
+            }
+
+            ReImportApplyBookkeeping(result);
+
+            // Post-merge report window (non-modal; owner = this window).
+            new ReImportResultWindow(result, report, OnUndoReImport) { Owner = this }.Show();
+        }
+
+        /// <summary>
+        /// W5.5 gate override: the orchestrator's <c>confirmOverride</c> callback (plan §D6.3) —
+        /// consulted ONLY when the compile gate blocked. The gate runs on a thread-pool
+        /// continuation (the engine uses ConfigureAwait(false)), so this marshals to the UI
+        /// thread before showing the dialog. Yes → the SAME run continues to the write step
+        /// (<c>AppliedGateOverridden</c> — the user fixes the blocking diagnostics manually);
+        /// No → <c>AbortedCompileGate</c> exactly as before (the captured backup is the undo
+        /// path, so nothing was lost).
+        /// </summary>
+        private bool ConfirmGateOverride(CompileGateResult gate)
+        {
+            bool yes = false;
+            Dispatcher.Invoke(() =>
+            {
+                var sb = new System.Text.StringBuilder();
+                sb.Append("The compile gate found blocking errors:\r\n\r\n");
+                foreach (CompileGateMessage m in gate.Blocking ?? new List<CompileGateMessage>())
+                {
+                    if (m == null)
+                    {
+                        continue;
+                    }
+                    sb.Append("  • ").Append(m.Name);
+                    if (!string.IsNullOrWhiteSpace(m.Message))
+                    {
+                        sb.Append(" — ").Append(m.Message);
+                    }
+                    if (!string.IsNullOrWhiteSpace(m.Detail))
+                    {
+                        sb.Append(" (").Append(m.Detail).Append(")");
+                    }
+                    sb.Append("\r\n");
+                }
+                sb.Append("\r\nApply the re-import anyway and fix the remaining issues manually?");
+                yes = MessageBox.Show(
+                    sb.ToString(),
+                    "Re-Import LSB Service — Compile gate blocked",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning) == MessageBoxResult.Yes;
+            });
+            return yes;
+        }
+
+        /// <summary>
+        /// W5.5: the target file's current project text (the OURS side of the diff) — the main
+        /// file's <c>SourceCode</c> or the extra file keyed by <paramref name="targetFile"/>
+        /// (the same main/extra split the engine's <see cref="ReImportTargets"/> applies).
+        /// </summary>
+        private string ResolveTargetText(string targetFile)
+        {
+            if (ReImportTargets.IsMain(targetFile))
+            {
+                return _proj.SourceCode ?? "";
+            }
+
+            string extra = "";
+            if (_proj.ExtraSourceFiles != null && _proj.ExtraSourceFiles.TryGetValue(targetFile, out string text))
+            {
+                extra = text ?? "";
+            }
+            return extra;
+        }
+
+        /// <summary>
+        /// W5.5 step-1 confirm message: the element counts, the options delta (with the
+        /// element-count-affecting settings pre-warned, plan §10.3), and the source-HTML
+        /// changed/identical flag (plan §5.2 summary bar).
+        /// </summary>
+        private string BuildApplySummary(ReImportDiffReport report)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.Append("Elements: ").Append(report.UnchangedCount).Append(" unchanged · ")
+              .Append(report.GeneratedUpdatedCount).Append(" updated · ")
+              .Append(report.UserEditedCount).Append(" edited · ")
+              .Append(report.ConflictCount).Append(" conflicts · ")
+              .Append(report.AddedCount).Append(" added · ")
+              .Append(report.RemovedCount).Append(" removed");
+            if (report.UserOwnedCount > 0)
+            {
+                sb.Append(" · ").Append(report.UserOwnedCount).Append(" user-owned");
+            }
+            sb.Append("\r\n");
+
+            if (report.OptionsChangedCount == 0)
+            {
+                sb.Append("Options: no changes\r\n");
+            }
+            else
+            {
+                sb.Append("Options: ").Append(report.OptionsChangedCount).Append(" changed");
+                List<string> countAffecting = new List<string>();
+                foreach (OptionChange change in report.OptionChanges)
+                {
+                    if (change != null && change.AffectsElementCount && !string.IsNullOrEmpty(change.Name))
+                    {
+                        countAffecting.Add(change.Name);
+                    }
+                }
+                if (countAffecting.Count > 0)
+                {
+                    sb.Append(" — these change the element count: ").Append(string.Join(", ", countAffecting));
+                }
+                sb.Append("\r\n");
+            }
+
+            sb.Append("Source HTML: ").Append(report.SourceHtmlChanged ? "changed since the import" : "identical to the import");
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// W5.5 step-2 confirm message: the compile-gate note (plan §D6.3: the gate blocks
+        /// BEFORE the write), the asset delta (plan §D6.2), and the backup note (plan §D6.5
+        /// step 4 — the Undo path; the zip is the only copy of a replaced image in v1).
+        /// </summary>
+        private string BuildConfirmSummary(ReImportDiffReport report)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.Append("The merge is written only after a mandatory compile check; if that check blocks, nothing is written and the project is left as-is.\r\n\r\n");
+
+            if (report.Assets != null)
+            {
+                sb.Append("Assets: ").Append(report.Assets.Added.Count).Append(" added · ")
+                  .Append(report.Assets.Replaced.Count).Append(" replaced");
+                if (report.Assets.Orphans.Count > 0)
+                {
+                    sb.Append(" · ").Append(report.Assets.Orphans.Count).Append(" orphaned (reported only — not deleted)");
+                }
+                sb.Append("\r\n\r\n");
+            }
+
+            sb.Append("A pre-merge backup is captured before the merge. ");
+            if (string.IsNullOrWhiteSpace(_currentProjectFilePath))
+            {
+                sb.Append("The project is unsaved, so the backup is in-memory only (Undo still works this session).");
+            }
+            else
+            {
+                sb.Append("Replaced image bytes are saved in ").Append(PreImportBackupCodec.BackupPathFor(_currentProjectFilePath))
+                  .Append(" (the only copy in v1).");
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// W5.5: the app bookkeeping the orchestrator must not own (the engine is UI-free) —
+        /// after <see cref="ReImportApply.ApplyAsync"/> returns:
+        /// <list type="bullet">
+        /// <item>Success → <c>MarkDirty()</c> + the open editor tabs refresh (the merged text)
+        /// + the asset panel (the applied assets).</item>
+        /// <item>Gate/write abort → if the asset-apply step already mutated <c>project.Assets</c>
+        /// (R8 degradation), surface that state; the text was untouched, so no text refresh.</item>
+        /// </list>
+        /// </summary>
+        private void ReImportApplyBookkeeping(ReImportApplyResult result)
+        {
+            if (result.Succeeded)
+            {
+                MarkDirty();
+                _editorTabManager.RefreshAllTextViews();
+                ShowProjectAssets();
+                return;
+            }
+
+            if (result.Assets != null && (result.Assets.AddedApplied > 0 || result.Assets.ReplacedApplied > 0))
+            {
+                MarkDirty();
+                ShowProjectAssets();
+            }
+        }
+
+        /// <summary>
+        /// W5.5: Undo from the post-merge report window — re-applies the captured pre-merge
+        /// backup (<see cref="RestorePreImportState"/>, which already does <c>MarkDirty()</c> +
+        /// the editor-tab refresh on success) and refreshes the asset panel (Undo can also roll
+        /// back the asset-apply state). On failure the errors surface verbatim and the project
+        /// is left as-is.
+        /// </summary>
+        private void OnUndoReImport()
+        {
+            PreImportBackupRestoreResult restore = RestorePreImportState();
+            if (restore.Succeeded)
+            {
+                ShowProjectAssets();
+                return;
+            }
+
+            string errors = restore.Errors != null && restore.Errors.Count > 0
+                ? string.Join("\r\n", restore.Errors)
+                : "the restore failed without details";
+            MessageBox.Show(
+                errors + "\r\n\r\nThe project was left as-is.",
+                "Re-Import LSB Service — Undo Failed",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
         }
 
         private string GetUserSelectedThemeForImport()
@@ -1461,6 +2007,7 @@ namespace SlideCreater
                 //_proj.SourceCode = TbInput.Text;
                 //_proj.SourceConfig = TbConfig.Text;
                 await Xenon.SaveLoad.TrustySave.SaveTrustily(_proj, sfd.FileName, saveprogress, VersionInfo.ToString());
+                _currentProjectFilePath = sfd.FileName;
                 Dispatcher.Invoke(() =>
                 {
                     dirty = false;
@@ -1508,6 +2055,7 @@ namespace SlideCreater
             // screw responsiveness, just load all text when whole project is loaded
             var opened = await Xenon.SaveLoad.TrustySave.OpenTrustily(VersionInfo, filename, null, null);
             _proj = opened.project;
+            _currentProjectFilePath = filename;
 
             // add assets
             Dispatcher.Invoke(() =>

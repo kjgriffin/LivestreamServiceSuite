@@ -4,6 +4,15 @@
 * text=auto
 
 ###############################################################################
+# W1.3 re-import goldens: byte-exact comparison targets (LSBImportSmokeTests).
+# The pipeline emits CRLF (Environment.NewLine on Windows) and the smoke test
+# compares output to these goldens byte-for-byte (feature-implementation-plan.md :427).
+# Mark them non-text so git never rewrites their line endings on commit/checkout,
+# keeping them immune to core.autocrlf / text=auto.
+###############################################################################
+LutheRunTests/ReImport/Fixtures/*.xenon -text
+
+###############################################################################
 # Set default behavior for command prompt diff.
 #
 # This is need for earlier builds of msysgit that does not have it on by

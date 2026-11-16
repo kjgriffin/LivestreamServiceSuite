@@ -100,4 +100,8 @@
     <ProjectReference Include="..\Xenon\Xenon.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="LutheRunTests" />
+  </ItemGroup>
+
 </Project>

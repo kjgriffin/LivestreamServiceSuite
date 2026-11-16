@@ -112,6 +112,15 @@ namespace LutheRun.Parsers
         [BoolSetting]
         public bool CallCommonScripts { get; internal set; } = true;
 
+        /// <summary>
+        /// When true (default), the generator wraps every element and system region in
+        /// <c>/// @lsb-import v1</c> provenance markers so a later re-import can diff and merge
+        /// against the user's edits (feature-implementation-plan.md §D1, W1.1).
+        /// When false, the generator emits the legacy unmarked byte sequence exactly.
+        /// </summary>
+        [BoolSetting]
+        public bool EmitProvenance { get; set; } = true;
+
         public string ServiceThemeLib { get; set; } = "Xenon.CommonColored";
         public string ServiceThemeLib_Anthems { get; set; } = "Xenon.Anthems";
 

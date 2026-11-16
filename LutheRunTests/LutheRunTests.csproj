@@ -26,4 +26,13 @@
     <ProjectReference Include="..\LutheRun\LutheRun.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="ReImport\Fixtures\*.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="ReImport\Fixtures\*.xenon">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
 </Project>
