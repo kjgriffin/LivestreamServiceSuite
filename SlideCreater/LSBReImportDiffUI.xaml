@@ -4,13 +4,13 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         mc:Ignorable="d"
-        Title="Re-Import LSB Service — Diff" Height="640" Width="980" MinHeight="420" MinWidth="760"
+        Title="Re-Import LSB Service — Diff" Height="720" Width="1160" MinHeight="480" MinWidth="880"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
     <DockPanel Margin="12">
-        <!-- Zone 3 (plan §5.2): the detail pane — the W5.2 shell shows the selected element's
-             identity + classification; the 3-pane synced diff and the asset panel arrive with
-             W5.3 / W5.4. -->
-        <ScrollViewer DockPanel.Dock="Right" Width="380" MinWidth="280" Margin="12,0,0,0"
+        <!-- Zone 3 (plan §5.2): the detail pane — the selected element's identity +
+             classification, the 3-pane diff (W5.3), the hunk/decision controls (W5.3), the
+             asset thumbnails (W5.4) and the source-preview HTML (W5.4). -->
+        <ScrollViewer DockPanel.Dock="Right" Width="520" MinWidth="380" Margin="12,0,0,0"
                       VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel x:Name="detailPanel" />
         </ScrollViewer>
@@ -22,7 +22,7 @@
             <Button x:Name="ApplyDefaultsButton" Content="Apply defaults…" MinWidth="130" Margin="0,0,8,0"
                     Padding="10,4" Click="ApplyDefaultsButton_Click" />
             <Button x:Name="ApplySelectionButton" Content="Apply selection…" MinWidth="130" Margin="0,0,8,0"
-                    Padding="10,4" />
+                    Padding="10,4" Click="ApplySelectionButton_Click" />
             <Button x:Name="ExportReportButton" Content="Export report (HTML)" MinWidth="150" Margin="0,0,8,0"
                     Padding="10,4" Click="ExportReportButton_Click" />
             <Button x:Name="CancelButton" Content="Cancel" MinWidth="90"

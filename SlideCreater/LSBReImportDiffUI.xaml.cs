@@ -1,26 +1,34 @@
 using LutheRun.ReImport;
 
+using Microsoft.Web.WebView2.Wpf;
+
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+using Xenon.AssetManagment;
 
 namespace SlideCreater
 {
     /// <summary>
-    /// W5.2 (feature-implementation-plan.md :483, spec §5.2) — the re-import diff window
-    /// shell: the summary bar (element counts + options delta + source-HTML identity), the
+    /// W5.2–W5.4 (feature-implementation-plan.md :483–485, spec §5.2) — the re-import diff
+    /// window: the summary bar (element counts + options delta + source-HTML identity), the
     /// element list (one row per aligned element/region in new order — status badge,
     /// caption, source-change indicator ✎/⚙/✓ — with the plan's filter set), the
     /// four-button row (<c>Apply defaults…</c> · <c>Apply selection…</c> ·
-    /// <c>Export report (HTML)</c> · <c>Cancel</c>), and the detail zone as a
-    /// read-only placeholder (the 3-pane synced diff + hunk decisions are W5.3, the
-    /// asset panel is W5.4).
+    /// <c>Export report (HTML)</c> · <c>Cancel</c>), and the detail pane: the 3-pane
+    /// BASE | CURRENT | NEW diff + the per-hunk / global adopt-keep-hand-merge decisions
+    /// (W5.3), and the per-element asset thumbnails + source-HTML preview with an
+    /// in-browser view (W5.4).
     /// </summary>
     /// <remarks>
     /// Flow (plan §5.3): the engine run succeeds → this window opens non-modal
@@ -40,20 +48,95 @@ namespace SlideCreater
 
         private readonly ReImportDiffReport _report;
         private readonly Action _onApplyDefaults;
+        private readonly ImportSnapshot _snapshot;
+        private readonly List<ProjectAsset> _currentAssets;
         private bool _applyInvoked;
         private bool _suppressFilterEvent;
 
         private readonly List<ElementDiff> _allEntries = new List<ElementDiff>();
         private List<ElementDiff> _visibleEntries = new List<ElementDiff>();
 
+        // Per-element UI state (W5.3) — keyed by the ElementDiff reference, so the decisions
+        // survive re-selecting a row (the detail pane rebuilds from (entry, state); the state
+        // does not).
+        private readonly Dictionary<ElementDiff, ElementUiState> _uiState =
+            new Dictionary<ElementDiff, ElementUiState>();
+
+        // The live parts of the current detail pane (reassigned on every BuildDetail).
+        private TextBlock _decisionLabel;
+        private Border _handMergePanel;
+        private TextBox _handMergeEditor;
+        private List<CheckBox> _hunkCheckboxes = new List<CheckBox>();
+        private bool _suppressHunkEvents;
+
+        /// <summary>The decision mode for one element (W5.3).</summary>
+        private enum DecisionMode
+        {
+            /// <summary>No override — the classification default applies.</summary>
+            Auto,
+            AdoptNew,
+            KeepCurrent,
+            HandMerged,
+        }
+
+        /// <summary>
+        /// The user's per-element UI state (W5.3). <see cref="HandEdit"/> is <c>null</c> until
+        /// the user first produces a hand-merge (the prefill is stored there the moment the
+        /// editor is filled — so an empty string is a deliberate, legal merge);
+        /// <see cref="HunkAdopt"/> mirrors the hunk checkboxes (index = position in
+        /// <see cref="EffectiveHunks"/>).
+        /// </summary>
+        private class ElementUiState
+        {
+            public DecisionMode Mode = DecisionMode.Auto;
+            public bool[] HunkAdopt;
+            public string HandEdit;
+            public bool RemoveFromProject;
+            public bool AddToProject = true;
+        }
+
+        /// <summary>One diff pane (title + text) in the 3-pane view (W5.3).</summary>
+        private class PaneSpec
+        {
+            public PaneSpec(string title, string text)
+            {
+                Title = title;
+                Text = text;
+            }
+
+            public string Title { get; }
+            public string Text { get; }
+        }
+
+        /// <summary>One asset row in the per-element asset panel (W5.4).</summary>
+        private class AssetRowInfo
+        {
+            public AssetRowInfo(string name, string status)
+            {
+                Name = name;
+                Status = status;
+            }
+
+            public string Name { get; }
+            public string Status { get; }
+        }
+
         /// <summary>
         /// Presents one diff report for review. <paramref name="report"/> is the
         /// engine's assembled three-way diff (never null); <paramref name="onApplyDefaults"/>
         /// is the caller's apply flow (the two-step confirm + <see cref="ReImportApply.ApplyAsync"/>
-        /// + bookkeeping + result window) — invoked at most once, from
-        /// <see cref="ApplyDefaultsButton"/>, and this window closes right after.
+        /// + bookkeeping + result window) — invoked at most once, from either Apply button
+        /// (both materialize the per-element decisions into <see cref="ElementDiff.Decision"/>
+        /// first), and this window closes right after. <paramref name="snapshot"/> (optional)
+        /// is the import snapshot — the BASE-side source-HTML previews (W5.4);
+        /// <paramref name="currentAssets"/> (optional) is the project's asset list — the
+        /// thumbnails for unchanged/dropped assets (W5.4).
         /// </summary>
-        public LSBReImportDiffUI(ReImportDiffReport report, Action onApplyDefaults)
+        public LSBReImportDiffUI(
+            ReImportDiffReport report,
+            Action onApplyDefaults,
+            ImportSnapshot snapshot = null,
+            IEnumerable<ProjectAsset> currentAssets = null)
         {
             if (report == null)
             {
@@ -62,6 +145,20 @@ namespace SlideCreater
 
             _report = report;
             _onApplyDefaults = onApplyDefaults;
+            _snapshot = snapshot;
+
+            if (currentAssets != null)
+            {
+                _currentAssets = new List<ProjectAsset>();
+                foreach (ProjectAsset asset in currentAssets)
+                {
+                    _currentAssets.Add(asset);
+                }
+            }
+            else
+            {
+                _currentAssets = null;
+            }
 
             InitializeComponent();
             BuildContent();
@@ -78,9 +175,6 @@ namespace SlideCreater
                 _allEntries.AddRange(_report.Elements);
             }
 
-            ApplySelectionButton.IsEnabled = false;
-            ApplySelectionButton.ToolTip =
-                "Per-element decisions arrive with W5.3 — v1 applies the classification defaults for every element";
             filterBox.Items.Add("All");
             filterBox.Items.Add("Conflicts");
             filterBox.Items.Add("Updated");
@@ -338,25 +432,42 @@ namespace SlideCreater
             return row;
         }
 
-        // ── Zone 3: detail placeholder (W5.3 / W5.4 arrive later) ──────────────
+        // ── Zone 3: detail pane (W5.3 3-pane diff + decisions, W5.4 assets + source HTML) ──
 
         private void BuildDetail(ElementDiff entry)
         {
             detailPanel.Children.Clear();
 
+            // Rebind the live references (they belong to the pane we are about to build).
+            _decisionLabel = null;
+            _handMergePanel = null;
+            _handMergeEditor = null;
+            _hunkCheckboxes = new List<CheckBox>();
+            _suppressHunkEvents = true;
+
             if (entry == null)
             {
                 AddDetailLine("No element selected — choose a row from the list.", bold: true);
-                AddDetailNote("The per-element diff (3-pane BASE | CURRENT | NEW with synced scroll and " +
-                             "hunk adopt/keep decisions) arrives with W5.3; the asset delta panel with W5.4 " +
-                             "(plan §5.2 zone 3). v1 (W5.2) reviews the list and applies the classification " +
-                             "defaults.");
+                AddDetailNote("Select a row to review its three-way diff (BASE | CURRENT | NEW), the " +
+                             "per-hunk decisions (conflicts), the asset changes and the source-HTML " +
+                             "preview (W5.3 / W5.4, plan §5.2 zone 3).");
                 return;
             }
 
             AddDetailLine(entry.Classification.ToString(), bold: true);
 
             ImportChunk chunk = entry.Chunk;
+            if (chunk != null && chunk.Malformed)
+            {
+                AddDetailChip("⚠ MALFORMED — never auto-merged (plan §7 R2); if you choose Adopt NEW, " +
+                              "the engine forces Keep Current");
+            }
+
+            if (entry.IdentityGuess)
+            {
+                AddDetailChip("identity resolved by the fallback alignment (a guess — verify this is the right element)");
+            }
+
             if (chunk != null)
             {
                 AddDetailMeta("id", chunk.Id);
@@ -370,15 +481,6 @@ namespace SlideCreater
                 AddDetailMeta("fingerprint", chunk.Fingerprint);
                 AddDetailMeta("lines", chunk.LineStart.ToString(CultureInfo.InvariantCulture)
                              + "–" + chunk.LineEnd.ToString(CultureInfo.InvariantCulture));
-                if (chunk.SourceHtmlPreview != "")
-                {
-                    AddDetailMeta("source HTML preview", chunk.SourceHtmlPreview);
-                }
-            }
-
-            if (entry.IdentityGuess)
-            {
-                AddDetailMeta("identity", "resolved by the fallback alignment (identity guess)");
             }
 
             if (entry.ChangeReason != "")
@@ -386,12 +488,1311 @@ namespace SlideCreater
                 AddDetailMeta("change reason", entry.ChangeReason);
             }
 
-            AddDetailMeta("hunks", entry.Hunks != null ? entry.Hunks.Count.ToString(CultureInfo.InvariantCulture) : "0");
-            AddDetailMeta("decision (v1 default)", entry.Decision.ToString());
+            ElementUiState s = StateFor(entry);
 
-            AddDetailNote("This is the W5.2 review shell — the 3-pane diff view, hunk-level decisions " +
-                         "and the asset thumbnails for this element arrive with W5.3 / W5.4 (plan §5.2 zone 3). " +
-                         "Until then, v1 applies the classification defaults for every element.");
+            _decisionLabel = new TextBlock
+            {
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x10, 0x40, 0x80)),
+                Margin = new Thickness(0, 8, 0, 2),
+                TextWrapping = TextWrapping.Wrap,
+            };
+            detailPanel.Children.Add(_decisionLabel);
+            UpdateDecisionLabel(entry, s);
+
+            BuildPanes(entry);
+
+            switch (entry.Classification)
+            {
+                case ChunkClassification.CONFLICT:
+                    BuildConflictControls(entry, s);
+                    break;
+
+                case ChunkClassification.GENERATED_UPDATED:
+                    BuildGeneratedControls(entry, s);
+                    break;
+
+                case ChunkClassification.ADDED:
+                    BuildAddedControl(entry, s);
+                    break;
+
+                case ChunkClassification.REMOVED:
+                    BuildRemovedControl(entry, s);
+                    break;
+
+                default:
+                    AddDetailNote(DisplayOnlyNoteFor(entry.Classification));
+                    break;
+            }
+
+            BuildAssetPanel(entry);
+            BuildSourceHtmlPanel(entry);
+
+            _suppressHunkEvents = false;
+        }
+
+        private static string DisplayOnlyNoteFor(ChunkClassification cls)
+        {
+            switch (cls)
+            {
+                case ChunkClassification.UNCHANGED:
+                    return "No decision needed — NEW is identical to BASE and CURRENT; the new run " +
+                           "reproduced this element exactly.";
+
+                case ChunkClassification.USER_EDITED:
+                    return "Display only — NEW equals BASE (the new run reproduced the original exactly) " +
+                           "and your edit is the only difference. The default keeps your edit (Keep Current).";
+
+                case ChunkClassification.USER_OWNED:
+                    return "Display only — this element is not part of the generated content (user-owned); " +
+                           "a re-import never changes it.";
+
+                default:
+                    return "";
+            }
+        }
+
+        // ── W5.3: panes ───────────────────────────────────────────────────────
+
+        private void BuildPanes(ElementDiff entry)
+        {
+            List<PaneSpec> panes = PanesFor(entry);
+            if (panes.Count == 0)
+            {
+                AddDetailNote("No text to display for this element.");
+                return;
+            }
+
+            var grid = new UniformGrid
+            {
+                Rows = 1,
+                Columns = panes.Count,
+                Margin = new Thickness(0, 4, 0, 8),
+            };
+            foreach (PaneSpec pane in panes)
+            {
+                grid.Children.Add(MakePaneBox(pane.Title, pane.Text));
+            }
+            detailPanel.Children.Add(grid);
+
+            if (entry.Classification == ChunkClassification.UNCHANGED)
+            {
+                AddDetailNote("NEW is identical to both panes.");
+            }
+            else if (entry.Classification == ChunkClassification.USER_EDITED)
+            {
+                AddDetailNote("NEW equals BASE — the only difference is your edit (CURRENT).");
+            }
+        }
+
+        private static List<PaneSpec> PanesFor(ElementDiff entry)
+        {
+            switch (entry.Classification)
+            {
+                case ChunkClassification.UNCHANGED:
+                    return new List<PaneSpec>
+                    {
+                        new PaneSpec("BASE (snapshot)", entry.BaseText),
+                        new PaneSpec("CURRENT (project)", entry.CurrentText),
+                    };
+
+                case ChunkClassification.USER_EDITED:
+                    return new List<PaneSpec>
+                    {
+                        new PaneSpec("BASE (snapshot)", entry.BaseText),
+                        new PaneSpec("CURRENT (your edit)", entry.CurrentText),
+                    };
+
+                case ChunkClassification.GENERATED_UPDATED:
+                case ChunkClassification.CONFLICT:
+                    return new List<PaneSpec>
+                    {
+                        new PaneSpec("BASE (snapshot)", entry.BaseText),
+                        new PaneSpec("CURRENT (project)", entry.CurrentText),
+                        new PaneSpec("NEW (new run)", entry.NewText),
+                    };
+
+                case ChunkClassification.ADDED:
+                    return new List<PaneSpec> { new PaneSpec("NEW (added by the new run)", entry.NewText) };
+
+                case ChunkClassification.REMOVED:
+                    return new List<PaneSpec>
+                    {
+                        new PaneSpec("BASE (snapshot)", entry.BaseText),
+                        new PaneSpec("CURRENT (project)", entry.CurrentText),
+                    };
+
+                case ChunkClassification.USER_OWNED:
+                    return new List<PaneSpec> { new PaneSpec("CURRENT (user-owned)", entry.CurrentText) };
+
+                default:
+                    return new List<PaneSpec>();
+            }
+        }
+
+        private FrameworkElement MakePaneBox(string title, string text)
+        {
+            var stack = new StackPanel { Margin = new Thickness(2) };
+            stack.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 11,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 0, 0, 2),
+            });
+            stack.Children.Add(MakeReadOnlyPane(text, 220));
+            return stack;
+        }
+
+        private static TextBox MakeReadOnlyPane(string text, double height)
+        {
+            return new TextBox
+            {
+                Text = text ?? "",
+                Height = height,
+                IsReadOnly = true,
+                IsReadOnlyCaretVisible = false,
+                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                FontSize = 11,
+                BorderThickness = new Thickness(1),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xD0, 0xD0, 0xD0)),
+                Background = Brushes.White,
+                AcceptsReturn = true,
+                AcceptsTab = true,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            };
+        }
+
+        // ── W5.3: CONFLICT — per-hunk decisions + global controls ─────────────
+
+        private void BuildConflictControls(ElementDiff entry, ElementUiState s)
+        {
+            List<Hunk> hunks = EffectiveHunks(entry);
+
+            if (hunks.Count > 0)
+            {
+                AddDetailSection(
+                    "Per-hunk decisions",
+                    "Tick \"adopt NEW\" on each hunk you want to take from the new run. " +
+                    "All on → Adopt NEW · all off → Keep Current · mixed → Hand-merge (pre-filled below).");
+
+                foreach (Hunk hunk in hunks)
+                {
+                    _hunkCheckboxes.Add(MakeHunkCard(entry, s, hunk));
+                }
+
+                // Reflect the stored state (the checkboxes were just built with their defaults).
+                _suppressHunkEvents = true;
+                for (int i = 0; i < _hunkCheckboxes.Count && i < s.HunkAdopt.Length; i++)
+                {
+                    _hunkCheckboxes[i].IsChecked = s.HunkAdopt[i];
+                }
+                _suppressHunkEvents = false;
+            }
+            else
+            {
+                AddDetailSection(
+                    "Per-hunk decisions",
+                    "No hunk data for this element — choose a whole-body decision below.");
+            }
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+            row.Children.Add(MakeDecisionButton("Adopt all (NEW)", delegate { SetMode(entry, s, DecisionMode.AdoptNew); }));
+            row.Children.Add(MakeDecisionButton("Keep all (current)", delegate { SetMode(entry, s, DecisionMode.KeepCurrent); }));
+            row.Children.Add(MakeDecisionButton("Hand-merge…", delegate { SetMode(entry, s, DecisionMode.HandMerged); }));
+            detailPanel.Children.Add(row);
+
+            _handMergePanel = BuildHandMergePanel(entry, s);
+            UpdateDecisionLabel(entry, s);
+            _handMergePanel.Visibility = s.Mode == DecisionMode.HandMerged ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private CheckBox MakeHunkCard(ElementDiff entry, ElementUiState s, Hunk hunk)
+        {
+            var card = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(0xFB, 0xFB, 0xFB)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xC8, 0xC8, 0xC8)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(3),
+                Padding = new Thickness(8),
+                Margin = new Thickness(0, 0, 0, 6),
+            };
+
+            var cb = new CheckBox
+            {
+                Content = "adopt NEW",
+                IsChecked = false,
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0),
+            };
+            cb.Checked += delegate { OnHunkToggled(entry, s); };
+            cb.Unchecked += delegate { OnHunkToggled(entry, s); };
+
+            var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
+            header.Children.Add(cb);
+            header.Children.Add(new TextBlock
+            {
+                Text = HunkRangeLabel(hunk),
+                FontSize = 11,
+                FontWeight = FontWeights.Bold,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+            });
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var left = new StackPanel();
+            left.Children.Add(MakeReadOnlyPane(hunk.CurrentText, 120));
+            Grid.SetColumn(left, 0);
+            grid.Children.Add(left);
+
+            var right = new StackPanel { Margin = new Thickness(6, 0, 0, 0) };
+            right.Children.Add(MakeReadOnlyPane(hunk.NewText, 120));
+            Grid.SetColumn(right, 1);
+            grid.Children.Add(right);
+
+            var stack = new StackPanel();
+            stack.Children.Add(header);
+            stack.Children.Add(grid);
+            card.Child = stack;
+            detailPanel.Children.Add(card);
+
+            return cb;
+        }
+
+        private static string HunkRangeLabel(Hunk hunk)
+        {
+            string cur = hunk.CurrentStartLine == 0
+                ? "CURRENT: (insertion — not present)"
+                : "CURRENT lines " + hunk.CurrentStartLine + "–" + (hunk.CurrentStartLine + hunk.CurrentLineCount - 1);
+            string nev = hunk.NewStartLine == 0
+                ? "NEW: (deletion — not present)"
+                : "NEW lines " + hunk.NewStartLine + "–" + (hunk.NewStartLine + hunk.NewLineCount - 1);
+            return cur + "   ·   " + nev;
+        }
+
+        private void OnHunkToggled(ElementDiff entry, ElementUiState s)
+        {
+            if (_suppressHunkEvents || _hunkCheckboxes.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < _hunkCheckboxes.Count; i++)
+            {
+                s.HunkAdopt[i] = _hunkCheckboxes[i].IsChecked == true;
+            }
+
+            bool allAdopt = true;
+            bool anyAdopt = false;
+            foreach (bool b in s.HunkAdopt)
+            {
+                if (b)
+                {
+                    anyAdopt = true;
+                }
+                else
+                {
+                    allAdopt = false;
+                }
+            }
+
+            DecisionMode mode = allAdopt
+                ? DecisionMode.AdoptNew
+                : anyAdopt ? DecisionMode.HandMerged : DecisionMode.KeepCurrent;
+            SetMode(entry, s, mode, prefillHandEdit: mode == DecisionMode.HandMerged);
+        }
+
+        // ── W5.3: GENERATED_UPDATED controls ──────────────────────────────────
+
+        private void BuildGeneratedControls(ElementDiff entry, ElementUiState s)
+        {
+            AddDetailSection(
+                "Decision",
+                "The generator changed this element (source or options). Adopt the NEW text, keep the " +
+                "CURRENT one, or hand-merge (the editor below pre-fills with the NEW text).");
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+            row.Children.Add(MakeDecisionButton("Adopt NEW", delegate { SetMode(entry, s, DecisionMode.AdoptNew); }));
+            row.Children.Add(MakeDecisionButton("Keep current", delegate { SetMode(entry, s, DecisionMode.KeepCurrent); }));
+            row.Children.Add(MakeDecisionButton("Hand-merge…", delegate { SetMode(entry, s, DecisionMode.HandMerged); }));
+            detailPanel.Children.Add(row);
+
+            _handMergePanel = BuildHandMergePanel(entry, s);
+            UpdateDecisionLabel(entry, s);
+            _handMergePanel.Visibility = s.Mode == DecisionMode.HandMerged ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // ── W5.3: hand-merge editor ───────────────────────────────────────────
+
+        private Border BuildHandMergePanel(ElementDiff entry, ElementUiState s)
+        {
+            var border = new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(0xF4, 0xF9, 0xF4)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xB0, 0xD0, 0xB0)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(3),
+                Padding = new Thickness(8),
+                Margin = new Thickness(0, 8, 0, 0),
+            };
+
+            var stack = new StackPanel();
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Hand-merged text — used verbatim. An empty box is a legal merge (the engine keeps the CURRENT body and warns).",
+                FontSize = 11,
+                Margin = new Thickness(0, 0, 0, 4),
+                TextWrapping = TextWrapping.Wrap,
+            });
+
+            var box = new TextBox
+            {
+                Text = s.HandEdit ?? "",
+                AcceptsReturn = true,
+                AcceptsTab = true,
+                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                FontSize = 11,
+                Height = 160,
+                BorderThickness = new Thickness(1),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xC0, 0xC0, 0xC0)),
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            };
+            box.TextChanged += delegate { s.HandEdit = box.Text; };
+            _handMergeEditor = box;
+            stack.Children.Add(box);
+
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
+            btnRow.Children.Add(MakeDecisionButton("Paste CURRENT", delegate { InsertAtCaret(box, entry.CurrentText); }));
+            btnRow.Children.Add(MakeDecisionButton("Paste NEW", delegate { InsertAtCaret(box, entry.NewText); }));
+            stack.Children.Add(btnRow);
+
+            border.Child = stack;
+            return border;
+        }
+
+        private static void InsertAtCaret(TextBox box, string text)
+        {
+            int start = box.SelectionStart;
+            int length = box.SelectionLength;
+            string before = box.Text.Substring(0, start);
+            string after = box.Text.Substring(start + length);
+            box.Text = before + text + after;
+            box.SelectionStart = before.Length + text.Length;
+            box.SelectionLength = 0;
+            box.Focus();
+        }
+
+        // ── W5.3: ADDED / REMOVED controls ────────────────────────────────────
+
+        private void BuildAddedControl(ElementDiff entry, ElementUiState s)
+        {
+            AddDetailSection(
+                "Decision",
+                "This element is new in the source. Add it to the project, or exclude it (it will not " +
+                "appear in the merged output).");
+
+            var cb = new CheckBox
+            {
+                Content = "Add to project",
+                IsChecked = s.AddToProject,
+                Margin = new Thickness(0, 4, 0, 4),
+                FontSize = 12,
+            };
+            cb.Checked += delegate { s.AddToProject = true; UpdateDecisionLabel(entry, s); };
+            cb.Unchecked += delegate { s.AddToProject = false; UpdateDecisionLabel(entry, s); };
+            detailPanel.Children.Add(cb);
+        }
+
+        private void BuildRemovedControl(ElementDiff entry, ElementUiState s)
+        {
+            AddDetailSection(
+                "Decision",
+                "This element was removed from the source. Keep it in the project as-is, or remove it.");
+
+            var cb = new CheckBox
+            {
+                Content = "Remove from project",
+                IsChecked = s.RemoveFromProject,
+                Margin = new Thickness(0, 4, 0, 4),
+                FontSize = 12,
+            };
+            cb.Checked += delegate { s.RemoveFromProject = true; UpdateDecisionLabel(entry, s); };
+            cb.Unchecked += delegate { s.RemoveFromProject = false; UpdateDecisionLabel(entry, s); };
+            detailPanel.Children.Add(cb);
+        }
+
+        // ── W5.3: shared decision plumbing ────────────────────────────────────
+
+        private void SetMode(ElementDiff entry, ElementUiState s, DecisionMode mode, bool prefillHandEdit = false)
+        {
+            s.Mode = mode;
+
+            if (mode == DecisionMode.HandMerged)
+            {
+                if (prefillHandEdit && s.HandEdit == null)
+                {
+                    s.HandEdit = PrefillHandMerge(entry, s);
+                }
+
+                if (_handMergeEditor != null && _handMergeEditor.Text != (s.HandEdit ?? ""))
+                {
+                    _handMergeEditor.Text = s.HandEdit ?? "";
+                }
+
+                if (_handMergePanel != null)
+                {
+                    _handMergePanel.Visibility = Visibility.Visible;
+                }
+            }
+            else
+            {
+                bool allAdopt = mode == DecisionMode.AdoptNew;
+                _suppressHunkEvents = true;
+                for (int i = 0; i < _hunkCheckboxes.Count; i++)
+                {
+                    _hunkCheckboxes[i].IsChecked = allAdopt;
+                }
+                for (int i = 0; i < s.HunkAdopt.Length; i++)
+                {
+                    s.HunkAdopt[i] = allAdopt;
+                }
+                _suppressHunkEvents = false;
+
+                if (_handMergePanel != null)
+                {
+                    _handMergePanel.Visibility = Visibility.Collapsed;
+                }
+            }
+
+            UpdateDecisionLabel(entry, s);
+        }
+
+        private void UpdateDecisionLabel(ElementDiff entry, ElementUiState s)
+        {
+            if (_decisionLabel == null)
+            {
+                return;
+            }
+
+            ChunkClassification cls = entry.Classification;
+            string text;
+            if (cls == ChunkClassification.ADDED)
+            {
+                text = s.AddToProject
+                    ? "Decision: ADD to project (the new element is adopted)"
+                    : "Decision: EXCLUDE — the new element will not be added";
+            }
+            else if (cls == ChunkClassification.REMOVED)
+            {
+                text = s.RemoveFromProject
+                    ? "Decision: REMOVE from project"
+                    : "Decision: KEEP in project (the element stays as-is)";
+            }
+            else if (cls == ChunkClassification.UNCHANGED || cls == ChunkClassification.USER_OWNED)
+            {
+                text = "Decision: none — display only";
+            }
+            else if (cls == ChunkClassification.USER_EDITED)
+            {
+                text = "Decision: keep your edit (the new run made no change here) — display only";
+            }
+            else
+            {
+                switch (s.Mode)
+                {
+                    case DecisionMode.AdoptNew:
+                        text = "Decision: ADOPT NEW — the new text replaces this element";
+                        break;
+
+                    case DecisionMode.KeepCurrent:
+                        text = "Decision: KEEP CURRENT — your version stays";
+                        break;
+
+                    case DecisionMode.HandMerged:
+                        text = "Decision: HAND-MERGED — the text you edited is used verbatim";
+                        break;
+
+                    default:
+                        text = "Decision: " + DefaultDecisionFor(cls)
+                             + " (classification default — change it with the controls below)";
+                        break;
+                }
+            }
+
+            _decisionLabel.Text = text;
+        }
+
+        private static string PrefillHandMerge(ElementDiff entry, ElementUiState s)
+        {
+            switch (entry.Classification)
+            {
+                case ChunkClassification.CONFLICT:
+                    return ComposeHandMerged(entry, s);
+
+                case ChunkClassification.GENERATED_UPDATED:
+                    return entry.NewText ?? "";
+
+                default:
+                    return entry.CurrentText ?? "";
+            }
+        }
+
+        private static Button MakeDecisionButton(string text, Action onClick)
+        {
+            var b = new Button
+            {
+                Content = text,
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(0, 0, 6, 0),
+                FontSize = 11,
+            };
+            b.Click += delegate { onClick(); };
+            return b;
+        }
+
+        private void AddDetailSection(string title, string note)
+        {
+            detailPanel.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 10, 0, 2),
+            });
+            if (note != null && note != "")
+            {
+                detailPanel.Children.Add(new TextBlock
+                {
+                    Text = note,
+                    FontSize = 11,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60)),
+                    Margin = new Thickness(0, 0, 0, 4),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
+        }
+
+        private void AddDetailChip(string text)
+        {
+            detailPanel.Children.Add(new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(0xFF, 0xF3, 0xE0)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xE0, 0xC0, 0x80)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(3),
+                Padding = new Thickness(8, 4, 8, 4),
+                Margin = new Thickness(0, 0, 0, 4),
+                Child = new TextBlock
+                {
+                    Text = text,
+                    FontSize = 11,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0x70, 0x50, 0x00)),
+                    TextWrapping = TextWrapping.Wrap,
+                },
+            });
+        }
+
+        // ── W5.4: per-element asset panel ─────────────────────────────────────
+
+        private void BuildAssetPanel(ElementDiff entry)
+        {
+            var newNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            AddAssetNames(newNames, entry.NewText);
+
+            var oldNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            AddAssetNames(oldNames, entry.BaseText);
+            AddAssetNames(oldNames, entry.CurrentText);
+
+            var rows = new List<AssetRowInfo>();
+
+            foreach (string name in oldNames)
+            {
+                rows.Add(newNames.Contains(name)
+                    ? new AssetRowInfo(name, AssetStatusFor(name))
+                    : new AssetRowInfo(name, "dropped — no longer referenced"));
+            }
+
+            foreach (string name in newNames)
+            {
+                if (!oldNames.Contains(name))
+                {
+                    rows.Add(new AssetRowInfo(name, "added — new asset"));
+                }
+            }
+
+            rows.Sort(delegate (AssetRowInfo a, AssetRowInfo b)
+            {
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+
+            if (rows.Count == 0)
+            {
+                AddDetailSection("Assets", "This element references no image assets.");
+                return;
+            }
+
+            AddDetailSection(
+                "Assets",
+                rows.Count + (rows.Count == 1 ? " asset" : " assets") + " referenced by this element:");
+
+            foreach (AssetRowInfo row in rows)
+            {
+                detailPanel.Children.Add(MakeAssetRow(row));
+            }
+        }
+
+        private static void AddAssetNames(HashSet<string> set, string text)
+        {
+            // Same extractor the engine's asset delta uses (AssetDeltaResolver) — pure, never throws.
+            foreach (string name in AssetDeltaResolver.ExtractAssetNames(text))
+            {
+                set.Add(name);
+            }
+        }
+
+        private string AssetStatusFor(string name)
+        {
+            if (InReplaced(name))
+            {
+                return "replaced — content changed";
+            }
+
+            if (InAdded(name))
+            {
+                return "added — new asset";
+            }
+
+            return "unchanged";
+        }
+
+        private bool InAdded(string name)
+        {
+            if (_report.Assets != null)
+            {
+                foreach (string n in _report.Assets.Added)
+                {
+                    if (string.Equals(n, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private bool InReplaced(string name)
+        {
+            if (_report.Assets != null)
+            {
+                foreach (AssetReplace r in _report.Assets.Replaced)
+                {
+                    if (r != null && string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private FrameworkElement MakeAssetRow(AssetRowInfo info)
+        {
+            var grid = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var thumb = new Border
+            {
+                Width = 28,
+                Height = 28,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xC0, 0xC0, 0xC0)),
+                BorderThickness = new Thickness(1),
+                Background = new SolidColorBrush(Color.FromRgb(0xF0, 0xF0, 0xF0)),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            ImageSource src = ThumbImageFor(info.Name, info.Status);
+            if (src != null)
+            {
+                thumb.Child = new Image { Source = src, Stretch = Stretch.Uniform };
+            }
+            else
+            {
+                thumb.Child = new TextBlock
+                {
+                    Text = "?",
+                    FontSize = 14,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0x90, 0x90, 0x90)),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+            }
+            Grid.SetColumn(thumb, 0);
+            grid.Children.Add(thumb);
+
+            var name = new TextBlock
+            {
+                Text = info.Name,
+                FontSize = 12,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextWrapping = TextWrapping.NoWrap,
+            };
+            Grid.SetColumn(name, 1);
+            grid.Children.Add(name);
+
+            var status = new TextBlock
+            {
+                Text = info.Status,
+                FontSize = 11,
+                Foreground = StatusBrush(info.Status),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(status, 2);
+            grid.Children.Add(status);
+
+            return grid;
+        }
+
+        private ImageSource ThumbImageFor(string name, string status)
+        {
+            // Added / replaced assets: the staged bitmap from this run (System.Drawing.Bitmap →
+            // WPF BitmapImage via the house GraphicsHelper converter — fully qualified so the
+            // System.Windows.Media.Color import stays unambiguous).
+            if ((status == "added — new asset" || status == "replaced — content changed")
+                && _report.Result != null && _report.Result.StagedAssets != null)
+            {
+                StagedAsset staged;
+                if (_report.Result.StagedAssets.TryGetValue(name, out staged)
+                    && staged != null && staged.Bitmap != null)
+                {
+                    try
+                    {
+                        return Xenon.Helpers.GraphicsHelper.ConvertToBitmapImage(staged.Bitmap);
+                    }
+                    catch
+                    {
+                        // Fall through to the project asset (a replaced asset has one).
+                    }
+                }
+            }
+
+            // Unchanged / dropped: the project's current file (or the replaced asset's old file).
+            ProjectAsset asset = CurrentAssetByName(name);
+            if (asset != null && !string.IsNullOrEmpty(asset.CurrentPath))
+            {
+                try
+                {
+                    if (System.IO.File.Exists(asset.CurrentPath))
+                    {
+                        var bmp = new BitmapImage();
+                        bmp.BeginInit();
+                        bmp.UriSource = new Uri(asset.CurrentPath, UriKind.Absolute);
+                        bmp.CacheOption = BitmapCacheOption.OnLoad;
+                        bmp.EndInit();
+                        return bmp;
+                    }
+                }
+                catch
+                {
+                    // Fall through to the "?" placeholder.
+                }
+            }
+
+            return null;
+        }
+
+        private ProjectAsset CurrentAssetByName(string name)
+        {
+            if (_currentAssets == null)
+            {
+                return null;
+            }
+
+            foreach (ProjectAsset a in _currentAssets)
+            {
+                if (a != null && string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return a;
+                }
+            }
+
+            return null;
+        }
+
+        private static Brush StatusBrush(string status)
+        {
+            if (status.StartsWith("dropped", StringComparison.Ordinal))
+            {
+                return new SolidColorBrush(Color.FromRgb(0xC0, 0x30, 0x30));
+            }
+
+            if (status.StartsWith("replaced", StringComparison.Ordinal))
+            {
+                return new SolidColorBrush(Color.FromRgb(0xB0, 0x60, 0x00));
+            }
+
+            if (status.StartsWith("added", StringComparison.Ordinal))
+            {
+                return new SolidColorBrush(Color.FromRgb(0x20, 0x70, 0x20));
+            }
+
+            return new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60));
+        }
+
+        // ── W5.4: source-HTML preview ─────────────────────────────────────────
+
+        private void BuildSourceHtmlPanel(ElementDiff entry)
+        {
+            ImportChunk chunk = entry.Chunk;
+            if (chunk == null)
+            {
+                return;
+            }
+
+            string newPreview = chunk.SourceHtmlPreview ?? "";
+            string basePreview = LookupBasePreview(chunk);
+
+            if (newPreview == "" && basePreview == "")
+            {
+                return;
+            }
+
+            AddDetailSection(
+                "Source HTML",
+                "The HTML the source page contained for this element (the truncated previews the " +
+                "parser stored) — shown as raw markup.");
+
+            var grid = new Grid { Margin = new Thickness(0, 2, 0, 6) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var left = new StackPanel();
+            left.Children.Add(new TextBlock
+            {
+                Text = "NEW (this run)",
+                FontSize = 10,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 0, 0, 2),
+            });
+            left.Children.Add(MakeReadOnlyPane(newPreview == "" ? "(no preview stored by the parser)" : newPreview, 100));
+            Grid.SetColumn(left, 0);
+            grid.Children.Add(left);
+
+            var right = new StackPanel { Margin = new Thickness(6, 0, 0, 0) };
+            right.Children.Add(new TextBlock
+            {
+                Text = "BASE (snapshot)",
+                FontSize = 10,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 0, 0, 2),
+            });
+            right.Children.Add(MakeReadOnlyPane(basePreview == "" ? "(no preview stored by the parser)" : basePreview, 100));
+            Grid.SetColumn(right, 1);
+            grid.Children.Add(right);
+
+            detailPanel.Children.Add(grid);
+
+            detailPanel.Children.Add(
+                MakeDecisionButton("Open in browser…", delegate { ShowHtmlInBrowser(newPreview, basePreview); }));
+        }
+
+        private string LookupBasePreview(ImportChunk chunk)
+        {
+            if (_snapshot == null || _snapshot.Elements == null)
+            {
+                return "";
+            }
+
+            // Id first (exact), then fingerprint (the deterministic cross-run identity).
+            SnapshotElement match = null;
+            if (chunk.Id != null)
+            {
+                foreach (SnapshotElement se in _snapshot.Elements)
+                {
+                    if (se != null && string.Equals(se.Id, chunk.Id, StringComparison.Ordinal))
+                    {
+                        match = se;
+                        break;
+                    }
+                }
+            }
+
+            if (match == null && chunk.Fingerprint != null)
+            {
+                foreach (SnapshotElement se in _snapshot.Elements)
+                {
+                    if (se != null && string.Equals(se.Fingerprint, chunk.Fingerprint, StringComparison.Ordinal))
+                    {
+                        match = se;
+                        break;
+                    }
+                }
+            }
+
+            if (match == null || match.SourceHtml == null)
+            {
+                return "";
+            }
+
+            return match.SourceHtml.PreviewHtml ?? "";
+        }
+
+        private void ShowHtmlInBrowser(string newPreview, string basePreview)
+        {
+            string page = BuildPreviewPage(newPreview, basePreview);
+
+            var w = new Window
+            {
+                Title = "Source HTML — diff preview",
+                Width = 900,
+                Height = 700,
+                Owner = this,
+                ShowInTaskbar = false,
+            };
+
+            var view = new WebView2();
+            w.Content = view;
+
+            bool disposed = false;
+            w.Closed += delegate
+            {
+                if (!disposed)
+                {
+                    disposed = true;
+                    try
+                    {
+                        view.Dispose();
+                    }
+                    catch
+                    {
+                        // Already gone.
+                    }
+                }
+            };
+
+            w.Show();
+
+            // WebView2 init is async and must complete on the UI thread; awaiting the dispatcher
+            // lambda keeps this fully awaited (no fire-and-forget Task, no CS4014).
+            Task.Run(async delegate
+            {
+                try
+                {
+                    await Dispatcher.InvokeAsync(async delegate
+                    {
+                        await view.EnsureCoreWebView2Async();
+                        view.NavigateToString(page);
+                    });
+                }
+                catch
+                {
+                    // WebView2 runtime unavailable — fall back to a plain read-only view.
+                    await Dispatcher.InvokeAsync(delegate
+                    {
+                        w.Content = new TextBox
+                        {
+                            Text = "WebView2 is unavailable on this machine — raw HTML below.\n\n" + page,
+                            IsReadOnly = true,
+                            AcceptsReturn = true,
+                            FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                            FontSize = 11,
+                            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                        };
+                    });
+                }
+            });
+        }
+
+        private static string BuildPreviewPage(string newPreview, string basePreview)
+        {
+            // The previews are untrusted web-page HTML — escape and display as raw markup, never
+            // render them live (they could carry scripts).
+            var sb = new StringBuilder();
+            sb.AppendLine("<!DOCTYPE html>");
+            sb.AppendLine("<html><head><meta charset=\"utf-8\">");
+            sb.AppendLine("<title>Source HTML — diff preview</title>");
+            sb.AppendLine("<style>");
+            sb.AppendLine("body { font-family: system-ui, sans-serif; margin: 16px; }");
+            sb.AppendLine("h2 { font-size: 16px; margin: 18px 0 6px 0; }");
+            sb.AppendLine("pre { white-space: pre-wrap; word-break: break-word; background: #f6f6f6;");
+            sb.AppendLine("     border: 1px solid #ddd; border-radius: 4px; padding: 10px;");
+            sb.AppendLine("     font-family: Consolas, monospace; font-size: 12px; }");
+            sb.AppendLine(".none { color: #888; }");
+            sb.AppendLine("</style></head><body>");
+            sb.AppendLine("<h2>NEW (this run)</h2>");
+            if (newPreview == "")
+            {
+                sb.AppendLine("<p class=\"none\">(no preview stored by the parser)</p>");
+            }
+            else
+            {
+                sb.AppendLine("<pre>" + System.Net.WebUtility.HtmlEncode(newPreview) + "</pre>");
+            }
+            sb.AppendLine("<h2>BASE (snapshot)</h2>");
+            if (basePreview == "")
+            {
+                sb.AppendLine("<p class=\"none\">(no preview stored by the parser)</p>");
+            }
+            else
+            {
+                sb.AppendLine("<pre>" + System.Net.WebUtility.HtmlEncode(basePreview) + "</pre>");
+            }
+            sb.AppendLine("</body></html>");
+            return sb.ToString();
+        }
+
+        // ── W5.3: state + decision materialization ────────────────────────────
+
+        private ElementUiState StateFor(ElementDiff entry)
+        {
+            ElementUiState s;
+            if (_uiState.TryGetValue(entry, out s))
+            {
+                return s;
+            }
+
+            s = new ElementUiState();
+            s.HunkAdopt = new bool[EffectiveHunks(entry).Count];
+            _uiState[entry] = s;
+            return s;
+        }
+
+        private static List<Hunk> EffectiveHunks(ElementDiff entry)
+        {
+            if (entry.Hunks != null && entry.Hunks.Count > 0)
+            {
+                return entry.Hunks;
+            }
+
+            // No hunk data (only CONFLICT / GENERATED_UPDATED carry real hunks) — treat the whole
+            // body as one pseudo-hunk when the texts actually differ.
+            if (entry.BaseText != entry.CurrentText
+                || entry.CurrentText != entry.NewText
+                || entry.BaseText != entry.NewText)
+            {
+                var hunk = new Hunk
+                {
+                    IsChange = true,
+                    CurrentStartLine = 1,
+                    CurrentLineCount = CountLines(entry.CurrentText),
+                    NewStartLine = 1,
+                    NewLineCount = CountLines(entry.NewText),
+                    CurrentText = entry.CurrentText,
+                    NewText = entry.NewText,
+                };
+                return new List<Hunk> { hunk };
+            }
+
+            return new List<Hunk>();
+        }
+
+        private static int CountLines(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return 0;
+            }
+
+            int count = 1;
+            foreach (char c in text)
+            {
+                if (c == '\n')
+                {
+                    count++;
+                }
+            }
+
+            // A trailing terminator does not start a new (empty) line.
+            if (text.EndsWith("\n", StringComparison.Ordinal))
+            {
+                count--;
+            }
+
+            return count;
+        }
+
+        private static string ComposeHandMerged(ElementDiff entry, ElementUiState s)
+        {
+            List<Hunk> hunks = EffectiveHunks(entry);
+            if (hunks.Count == 0)
+            {
+                return entry.CurrentText ?? "";
+            }
+
+            // Walk the hunks in order over the CURRENT text: gap lines are kept verbatim from
+            // CURRENT, and each hunk contributes its NEW text when adopted, its CURRENT text
+            // otherwise. Positions are monotone (hunks are disjoint and ordered).
+            string current = entry.CurrentText ?? "";
+            var sb = new StringBuilder();
+            int pos = 0;
+
+            for (int i = 0; i < hunks.Count; i++)
+            {
+                Hunk hunk = hunks[i];
+                if (hunk == null)
+                {
+                    continue;
+                }
+
+                int start = LineStartOffset(current, hunk.CurrentStartLine);
+                if (start < pos)
+                {
+                    start = pos;
+                }
+
+                sb.Append(current.Substring(pos, start - pos));
+
+                bool adopted = i < s.HunkAdopt.Length && s.HunkAdopt[i];
+                sb.Append(adopted ? (hunk.NewText ?? "") : (hunk.CurrentText ?? ""));
+
+                // Advance past this hunk's CURRENT-side span (the next gap starts after it).
+                int end = LineStartOffset(current, hunk.CurrentStartLine + hunk.CurrentLineCount);
+                if (end < start)
+                {
+                    end = start;
+                }
+                pos = end;
+            }
+
+            if (pos < current.Length)
+            {
+                sb.Append(current.Substring(pos));
+            }
+
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// The character offset where 1-based line <paramref name="line"/> begins (a <c>\n</c>
+        /// starts the next line; CRLF counts once). Line ≤ 1 → 0 (also the opposite-side-insertion
+        /// case); past the end → <c>text.Length</c>.
+        /// </summary>
+        private static int LineStartOffset(string text, int line)
+        {
+            if (string.IsNullOrEmpty(text) || line <= 1)
+            {
+                return 0;
+            }
+
+            int seen = 1; // the first line
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (text[i] == '\n')
+                {
+                    seen++;
+                    if (seen >= line)
+                    {
+                        return i + 1;
+                    }
+                }
+            }
+
+            return text.Length;
+        }
+
+        /// <summary>
+        /// Mirror of the differ's <c>DefaultDecision</c> (ThreeWayChunkDiffer) — the classification
+        /// default the engine applies when <see cref="ChunkDecision.Default"/> is left in place.
+        /// </summary>
+        private static ChunkDecision DefaultDecisionFor(ChunkClassification cls)
+        {
+            switch (cls)
+            {
+                case ChunkClassification.GENERATED_UPDATED:
+                case ChunkClassification.ADDED:
+                    return ChunkDecision.AdoptNew;
+
+                case ChunkClassification.USER_EDITED:
+                case ChunkClassification.CONFLICT:
+                case ChunkClassification.REMOVED:
+                    return ChunkDecision.KeepCurrent;
+
+                default:
+                    return ChunkDecision.Default;
+            }
+        }
+
+        private void ResetToDefaults()
+        {
+            _uiState.Clear();
+        }
+
+        private void MaterializeDecisions()
+        {
+            foreach (ElementDiff entry in _allEntries)
+            {
+                if (entry == null)
+                {
+                    continue;
+                }
+
+                ElementUiState s = null;
+                _uiState.TryGetValue(entry, out s);
+
+                switch (entry.Classification)
+                {
+                    case ChunkClassification.ADDED:
+                        // Default on ADDED would resolve to AdoptNew — an unchecked "Add to
+                        // project" must EXCLUDE the element, not adopt it.
+                        entry.Decision = s == null || s.AddToProject
+                            ? ChunkDecision.AdoptNew
+                            : ChunkDecision.Delete;
+                        entry.HandMergedText = "";
+                        break;
+
+                    case ChunkClassification.REMOVED:
+                        entry.Decision = s != null && s.RemoveFromProject
+                            ? ChunkDecision.Delete
+                            : ChunkDecision.KeepCurrent;
+                        entry.HandMergedText = "";
+                        break;
+
+                    case ChunkClassification.CONFLICT:
+                    case ChunkClassification.GENERATED_UPDATED:
+                        if (s == null || s.Mode == DecisionMode.Auto)
+                        {
+                            entry.Decision = DefaultDecisionFor(entry.Classification);
+                        }
+                        else if (s.Mode == DecisionMode.HandMerged)
+                        {
+                            entry.Decision = ChunkDecision.HandMerged;
+                            // HandEdit != null wins (an empty string is a deliberate merge — the
+                            // engine keeps the CURRENT body and warns); null → prefill.
+                            entry.HandMergedText = s.HandEdit ?? PrefillHandMerge(entry, s);
+                        }
+                        else
+                        {
+                            entry.Decision = s.Mode == DecisionMode.AdoptNew
+                                ? ChunkDecision.AdoptNew
+                                : ChunkDecision.KeepCurrent;
+                        }
+
+                        if (entry.Decision != ChunkDecision.HandMerged)
+                        {
+                            entry.HandMergedText = "";
+                        }
+                        break;
+
+                    default:
+                        entry.Decision = ChunkDecision.Default;
+                        entry.HandMergedText = "";
+                        break;
+                }
+            }
         }
 
         private void AddDetailLine(string text, bool bold)
@@ -551,8 +1952,31 @@ namespace SlideCreater
 
             _applyInvoked = true;
 
-            // Hand back to the caller's two-step confirm + apply flow (plan §5.3: Apply is
-            // two-step; this window closes first, then the caller's dialogs run).
+            // "Apply defaults…" = the classification defaults for every element (the W5.1
+            // behavior): discard any per-element choices made in the detail pane, materialize
+            // the defaults, then hand back to the caller's two-step confirm + apply flow
+            // (plan §5.3: Apply is two-step; this window closes first, then the caller's
+            // dialogs run).
+            ResetToDefaults();
+            MaterializeDecisions();
+
+            _onApplyDefaults?.Invoke();
+            Close();
+        }
+
+        private void ApplySelectionButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_applyInvoked)
+            {
+                return;
+            }
+
+            _applyInvoked = true;
+
+            // "Apply selection…" = the per-element decisions as made in the detail pane (W5.3):
+            // materialize them into the report, then the same two-step confirm + apply flow.
+            MaterializeDecisions();
+
             _onApplyDefaults?.Invoke();
             Close();
         }
@@ -721,7 +2145,7 @@ namespace SlideCreater
                           + Escape(string.Join(", ", _report.Assets.Orphans)) + "</p>");
             }
 
-            sb.Append("<div class=\"note\">v1 (W5.2) review shell — per-element diff panes and hunk decisions arrive with W5.3; the asset panel with W5.4 (plan §5.2). Applying defaults goes through the two-step confirm (Apply… → Confirm merge); this report is read-only.</div>");
+            sb.Append("<div class=\"note\">Summary report (plan §5.2) — per-element 3-pane diffs, hunk decisions and asset/source previews live in the diff window (W5.3 / W5.4). Applying (defaults or your per-element selection) goes through the two-step confirm (Apply… → Confirm merge); this report is read-only.</div>");
             sb.Append("</body></html>");
             return sb.ToString();
         }

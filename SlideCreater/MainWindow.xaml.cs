@@ -1578,13 +1578,22 @@ namespace SlideCreater
             ActionState = ActionState.Building;
             try
             {
+                // W5.1: phase progress into the status bar. Progress<T> captures this
+                // window's WPF sync context, so the callback already lands on the UI
+                // thread (no Dispatcher needed). Labels: Parsing / Serviceifying /
+                // Compiling / LoadingAssets (PipelineRunner).
                 report = await new LSBReImportEngine().RunAsync(
                     ofd.FileName,
                     ResolveTargetText(targetFile),
                     _proj.Assets,
                     OptionsSnapshot.Capture(options),
                     snapshot,
-                    options.Macros);
+                    options.Macros,
+                    new Progress<string>(label =>
+                    {
+                        tbActionStatus.Text = "Re-import: " + label + "…";
+                        tbSubActionStatus.Text = "";
+                    }));
             }
             catch (Exception ex)
             {
@@ -1612,11 +1621,14 @@ namespace SlideCreater
                 return;
             }
 
-            // ── Review (W5.2, plan §5.2/§5.3) — the diff window opens non-modal. ──
-            // "Apply defaults…" hands back to ReImportApplyFlow, which runs the two-step
-            // confirm and then the only mutation point. Every exit path here (Cancel, the
-            // window's close button, Esc) applies nothing → byte-identical project.
-            new LSBReImportDiffUI(report, () => ReImportApplyFlow(report, targetFile))
+            // ── Review (W5.2–W5.4, plan §5.2/§5.3) — the diff window opens non-modal. ──
+            // "Apply defaults…" and "Apply selection…" both hand back to ReImportApplyFlow,
+            // which runs the two-step confirm and then the only mutation point. Every exit
+            // path here (Cancel, the window's close button, Esc) applies nothing →
+            // byte-identical project. The window also receives the snapshot (BASE-side
+            // source-HTML previews, W5.4) and the project's current assets (thumbnails for
+            // unchanged/dropped assets, W5.4).
+            new LSBReImportDiffUI(report, () => ReImportApplyFlow(report, targetFile), snapshot, _proj.Assets)
             {
                 Owner = this,
             }.Show();
@@ -1627,10 +1639,11 @@ namespace SlideCreater
         /// <see cref="ReImportApply.ApplyAsync"/>, the only mutation point — then the apply,
         /// the app bookkeeping, and the post-merge report window whose Undo is
         /// <see cref="OnUndoReImport"/>. Reached from <see cref="LSBReImportDiffUI"/>'s
-        /// <c>Apply defaults…</c> button (and nowhere else) — the window has already closed.
-        /// Any "No" at either confirm leaves the project byte-identical. If the compile gate
-        /// blocks, <see cref="ConfirmGateOverride"/> offers the user the chance to force the
-        /// apply anyway (the captured backup remains the undo path).
+        /// <c>Apply defaults…</c> or <c>Apply selection…</c> button (and nowhere else) — the
+        /// window has already materialized the per-element decisions into the report and
+        /// closed itself. Any "No" at either confirm leaves the project byte-identical.
+        /// If the compile gate blocks, <see cref="ConfirmGateOverride"/> offers the user the
+        /// chance to force the apply anyway (the captured backup remains the undo path).
         /// </summary>
         private async void ReImportApplyFlow(ReImportDiffReport report, string targetFile)
         {
