@@ -1628,7 +1628,10 @@ namespace SlideCreater
             // byte-identical project. The window also receives the snapshot (BASE-side
             // source-HTML previews, W5.4) and the project's current assets (thumbnails for
             // unchanged/dropped assets, W5.4).
-            new LSBReImportDiffUI(report, () => ReImportApplyFlow(report, targetFile), snapshot, _proj.Assets)
+            // ui-improvement item 4: the source file's full path — the diff window derives the
+            // Chrome-save sidecar folder (<service>_files/*.css) from it for the rendered
+            // source-HTML preview (unstyled + raw markup still work without it).
+            new LSBReImportDiffUI(report, () => ReImportApplyFlow(report, targetFile), snapshot, _proj.Assets, ofd.FileName)
             {
                 Owner = this,
             }.Show();

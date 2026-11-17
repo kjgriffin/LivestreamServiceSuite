@@ -460,6 +460,291 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 **Steps:** any re-import flow (e.g. R14's setup) → select an HTML → watch the main window's status bar while the engine runs (before the diff window appears).
 **Expect:** the status bar walks through `Re-import: Parsing…` → `Re-import: Serviceifying…` → `Re-import: Compiling…` → `Re-import: LoadingAssets…` (each step clears the sub-status line), then the diff window opens. (Fixture runs are fast — the phases may flash by; use a larger real HTML if you can't see them.)
 
+### R18 — ui-improvement item 1: layout (sidebar + splitter, compact rows, panes fill)
+
+**Steps:** open any re-import diff window (any setup, e.g. R4's state) → inspect the layout:
+1. The window opens **1280×800**; the element list is in a left sidebar (~320px) separated from the detail column by a thin **drag splitter**; the detail column fills the rest.
+2. Drag the splitter: the sidebar narrows/widens live; drag it as far left as it will go — the sidebar **stops at ~220px** (it cannot be crushed to zero) and the detail column still shows everything.
+3. Select a row → each list row is now **one compact line**: the status badge, the caption and the change indicator (`✎ source` / `⚙ generator` / `✓ same`) on a single line; hover the row — a **tooltip** carries the id/type/block/meta + change reason.
+4. The detail zone is split into three: the **top** (classification line, MALFORMED/identity chips, the id/type/block/… meta in a **2-column grid**, change reason, decision label), the **center** (the 3-pane diff — the panes now **fill the row and grow with the window**, no fixed 220px boxes), and the **bottom** (hunk cards, decision buttons, assets, source HTML — scrollable).
+5. Resize the window taller/shorter — the pane row keeps its minimum (~240px), and the top/bottom zones scroll instead of clipping or pushing the panes off-screen.
+6. With a CONFLICT row selected (R15's setup), the **hand-merge panel appears in the bottom zone** when you click `Hand-merge…` (regression check — it was built but never added to the visual tree before this item; `Paste CURRENT` / `Paste NEW` / the editor all work and the text round-trips on Apply).
+
+**Expect:**
+- Nothing is cut off at 1280×800 or at the minimum window size (960×520); no row of the detail zone overlaps another.
+- The splitter is the only thing that resizes the sidebar; the window's own resize grows the detail column (the Star column).
+- The hunk cards and source-HTML preview panes keep their fixed heights (120/100px) and scroll inside the bottom zone.
+- **Hand-merge panel regression:** for a CONFLICT (or GENERATED_UPDATED) row, `Hand-merge…` shows the editor **visible in the window** (previously it was built but never displayed), and a hand-merged Apply uses the edited text verbatim (R15 step 4 path).
+
+**Fallback (authoritative coverage):** no unit-test coverage for WPF layout — this case is manual-only; the hand-merge semantics themselves (empty box = legal merge, verbatim text) are covered by `MergeRunner` decision-resolution tests (cite R15's fallback line).
+
+### R19 — ui-improvement item 2a: context-window combo (3 / 10 / 50 / All)
+
+**Setup:** a CONFLICT row — R15's setup (hand-crafted HTML with two close changes so the context window visibly changes the hunk count).
+
+**Steps:**
+1. Select the CONFLICT row → the "Per-hunk decisions" section now carries a **context combo** (`3 / 10 / 50 / All`) on the right of the section title, defaulting to `3`. With `3` the hunk cards are exactly the engine's own hunks (`entry.Hunks`) — unchanged from before this item.
+2. With `3` selected, tick a mixed subset of "adopt NEW" checkboxes (→ HAND-MERGED) and note the pre-filled hand-merge editor content.
+3. Change the combo to `10` (then `50`): the hunk list re-diffs (`LineDiff.Diff(current, new, ctx)`) — close changes **merge into fewer, larger hunks** — and the state visibly resets: the decision label goes back to the **classification default (Auto)**, all checkboxes are **unticked**, the hand-merge panel collapses.
+4. Tick the hunk(s) in the new list (all / none / mixed) → the decision updates as before (Adopt all / Keep all / Hand-merge), and the hand-merge prefill is composed from the **displayed (re-diffed)** hunks.
+5. Switch back to `3` → the hunk cards return to the engine's original hunks and the state **resets again** (Auto, all unticked).
+6. Pick `All` → one context-free view (the whole change as at most a few large hunks); no crash, no exception — "All" maps to context 1 000 000, not `int.MaxValue` (which would overflow the DP arithmetic).
+7. Select a *different* CONFLICT row → the combo **retains** the last chosen context (window-level selection; it re-diffs that element too); an untouched row's decisions are still Auto.
+8. GENERATED_UPDATED / ADDED / REMOVED rows show **no** combo (they have no hunk cards).
+
+**Expect:**
+- The combo appears only in the CONFLICT "Per-hunk decisions" section (both the hunks-present branch and the defensive "no hunk data" branch).
+- **Reset-on-change is a deliberate, documented choice:** a context change moves hunk boundaries (close changes merge at higher context), so the stored per-hunk tick positions no longer map onto the displayed hunks — the state returns to **Auto** (label + checkboxes visibly re-render), the hand-merge prefill is re-derived from the *displayed* hunks the next time it is requested, and `Apply` never mixes positions from two different hunk lists.
+- The hand-merge editor matches the displayed hunks in every context (gap lines verbatim from CURRENT; adopted hunks from NEW).
+- The `3` path is byte-identical to pre-item behaviour (engine `entry.Hunks`, context 3).
+- Gates: build 0 errors / 339 warnings (baseline); tests 358/358 (engine untouched).
+
+**Fallback (authoritative coverage):** `LineDiffTests` covers the `Diff(old, new, ctx)` semantics — including that adjacent changes merge when the context window spans them and that the context parameter is honoured — cite in the log if you SKIP; the WPF reset behaviour itself is manual-only.
+
+### R20 — ui-improvement item 4: rendered source-HTML preview
+
+**Setup:** a service saved with "Save as Web Page" (so a `<service>_files/` folder with at least one `.css` sits next to the HTML file); pick an element whose content is visibly styled by that CSS (a hymn/reading block with custom font/color/spacing).
+
+**Steps:**
+1. Open the re-import diff window and select a row that has a "Source HTML" section (the in-window panes stay raw/truncated — that is the quick reference).
+2. Click **Open in browser…** → a "Source HTML — diff preview" window opens.
+3. Check the **NEW (this run) — rendered** section: the element renders **live** with the service's CSS applied (fonts/colors/spacing recognizable) — not a wall of tags.
+4. Expand the **NEW — raw markup** collapsed section: the escaped raw markup (the parser's stored preview) is still there.
+5. Check the **BASE (snapshot) — rendered** section: the snapshot's stored preview (truncated by design) renders in the same CSS shell.
+6. Close the preview; open it for a second element (CSS applies again); close the diff window.
+7. Repeat with a source file that has **no** `_files` folder (or an unreadable one): the block still renders live (unstyled), no error, and the raw-debug section still works.
+
+**Expect:**
+- The rendered NEW section shows the **full** element HTML (the live element's `OuterHtml` when it serializes; the stored preview as fallback) — not the 4KB-truncated preview.
+- Stylesheets come from the source file's `<service>_files/*.css` (the full path is passed as the 5th ctor arg from `MainWindow.xaml.cs`, where `ofd.FileName` is in scope); each `.css` is copied to a unique `lsbreimportdiff-<guid>.css` temp path **next to the temp preview page** — the Import Debugger's `LoadAndBuild` pattern — and linked as `<link rel="stylesheet" href="file:///…">` (a `Uri` absolute URI, not a bare Windows path).
+- The page is a real temp HTML file (`lsbreimportdiff-<guid>.html`) navigated via `view.Source = new Uri(tmpFile)` — a bare `NavigateToString` cannot load file:// subresources reliably; a failed temp write degrades to `NavigateToString`; a missing WebView2 runtime degrades to the existing read-only TextBox fallback (the page source shown raw).
+- No new build warnings; the fully-awaited `Task.Run(async …)` + `Dispatcher.InvokeAsync(async …)` shape is preserved (no CS4014); temp HTML/CSS copies are best-effort deleted on window close.
+- Untrusted-HTML note: the rendered sections inline the element markup live — the Import Debugger precedent (accepted trade-off, noted in `BuildPreviewPage`); the raw-debug sections stay escaped.
+- Gates: build 0 errors / 339 warnings (baseline); tests 358/358 (engine untouched).
+
+**Fallback (authoritative coverage):** no unit-test coverage for WPF/WebView2 rendering — this case is manual-only; the CSS collection/copy pattern is the same code path as the shipped Import Debugger (`LSBImportWizardUI.LoadAndBuild`).
+
+### R21 — ui-improvement item 2b: line coloring + BASE/CURRENT/NEW reference selector
+
+**Setup:** a CONFLICT or GENERATED_UPDATED row whose NEW text differs from BASE and CURRENT in at least three ways — one **changed** line, one **added** line, one **deleted** line (hand-crafted source HTML per R15's recipe, e.g. BASE/CURRENT share line 2, NEW rewrites line 2, adds a line after it, and drops line 4).
+
+**Steps:**
+1. Select the row → the pane zone now opens with a **"Reference:" selector** (`BASE / CURRENT / NEW`, defaulting to `BASE`) and a hint (`each pane = its lines vs the reference — added green · modified: only the changed characters green · deleted red`) above the pane grid.
+2. With `BASE` selected, inspect the **CURRENT** pane: the changed line is **blue** (`#CCE0FF`, showing CURRENT's text), the line only CURRENT has is **green** (`#E6FFCC`), the line CURRENT dropped (present in BASE) is a **red ghost line** (`#FFC8C8`, showing BASE's text), and untouched lines are plain on white. All in Consolas 11, wrapping, inside the same 1px border as before.
+3. Inspect the **NEW** pane the same way (colors relative to BASE).
+4. Switch the selector to `CURRENT`: the CURRENT pane is now all plain (it *is* the reference, and its title gains **"(reference)"**); the BASE and NEW panes re-color against CURRENT. Switch to `NEW`: the NEW pane goes plain + "(reference)", the others re-color.
+5. Pick an **UNCHANGED** row: both panes render plain regardless of the selected reference (the texts are identical), and the choice **persists** — select another row and the selector still shows the last chosen side.
+6. Pick an **ADDED** row with `BASE` selected: the single NEW pane renders entirely green (added vs the absent base). Pick a **REMOVED** row with `NEW` selected: both panes render entirely red (ghost lines — everything the new run dropped).
+7. Close and reopen the window → the selector is back at `BASE` (default for a fresh window).
+
+**Expect:**
+- Every pane is the **line diff of its text against the selected reference**, computed in the UI via the pure `LineDiff.Diff(reference, pane, 0)` (context 0 → maximal change runs, so pairing stays local per run; no engine change — the engine's `entry.Hunks` remain the CONFLICT/GENERATED_UPDATED (current, new) diff used by the hunk cards).
+- Per change run: the i-th reference line pairs with the i-th pane line → **Modified (blue, pane text)**; unpaired pane lines → **Added (green)**; unpaired reference lines → **Deleted (red ghost, reference text)** — the hunk cards below still show the exact old/new sides side by side.
+- The pane whose text equals the selected reference is labelled **"(reference)"** and renders all plain (e.g. USER_EDITED rows: BASE text equals NEW text, so `BASE` and `NEW` selections show the same coloring).
+- The context-window combo (R19), hunk cards, decisions, assets and source-HTML sections are unaffected; the classification notes still sit below the panes (the pane host is now a `StackPanel`, so the header/grid/notes no longer share one grid cell).
+- Gates: build 0 errors / 339 warnings (baseline); tests 358/358 (engine untouched — `LineDiff` is called, never modified).
+
+**Fallback (authoritative coverage):** the diff semantics (line pairing, hunk positions, `Diff(old, new, 0)` run shape, empty-side handling) are covered by `LineDiffTests` — the UI walk over those hunks is the only manual part; the colors/labels are visual and manual-only.
+
+### R22 — ui-improvement item 5: default-action bubble on sidebar rows
+
+**Setup:** any re-import with at least one row per classification (R15's hand-crafted HTML gives CONFLICT + GENERATED_UPDATED; an added block gives ADDED; an untouched one gives UNCHANGED; a user-edited one gives USER_EDITED; a dropped one gives REMOVED).
+
+**Steps:**
+1. Open the diff window and scan the element list: every row now carries a **default-action label** between the caption and the source-change indicator (✎/⚙/✓) — distinct from the classification badge on the left.
+2. Check each row against the engine's default table (`DefaultDecisionFor`, the mirror of the differ's `DefaultDecision`):
+   - GENERATED_UPDATED → **`→ NEW`** in green
+   - ADDED → **`+ add`** in green
+   - USER_EDITED → **`keep`** in neutral gray-blue; REMOVED → **`keep`** in neutral gray-blue
+   - CONFLICT → **`keep ⚠ review`** in amber — visibly the one row type that needs attention
+   - UNCHANGED / USER_OWNED → **`—`** in gray (no action)
+3. Confirm the row layout is intact (item 1's compact card): badge left, caption fills the middle (ellipsized if long), the two right-hand labels do not clip or wrap at any reasonable window width; the row tooltip (type · block · change reason) still shows on hover.
+4. Verify the label is the *default* (what "Apply defaults…" would do for that element) — e.g. a CONFLICT row's default is KeepCurrent (hence `keep ⚠ review`), while a GENERATED_UPDATED row's is AdoptNew (hence `→ NEW`).
+
+**Expect:**
+- Every row shows a default-action indicator consistent with the table above; CONFLICT rows are visually distinguishable as "needs review" (amber).
+- The label is static (the classification default) — the stretch goal of tracking the user's live per-element choice is intentionally not implemented; the detail pane's decision label already shows the effective choice.
+- Gates: build 0 errors / 339 warnings (baseline); tests 358/358 (engine untouched — `DefaultDecisionFor` was already in the UI as the mirror of the engine default).
+
+**Fallback (authoritative coverage):** the default table itself is covered by the engine's `ThreeWayChunkDiffer` tests (classification → `DefaultDecision`); the label mapping and colors are visual and manual-only.
+
+### R23 — ui-improvement item 3: hover preview on asset thumbnails
+
+> **SUPERSEDED (2026-11-17 — see R29).** The 300ms hover popup described below was **removed** by R2-3
+> (round 2): the thumbnail interaction is now hover → magnifying-glass cursor, click → shared preview
+> window. Keep this case as the historical record of the round-1 behavior; run **R29** for the
+> current behavior.
+
+**Setup:** a re-import with at least one element whose asset delta contains an **added or replaced** asset (staged-bitmap variant) and, ideally, an **unchanged** asset that resolves to an on-disk `CurrentPath` (file variant); plus one asset whose image cannot be loaded (the `"?"` placeholder row).
+
+**Steps:**
+1. In the detail pane's asset section, rest the mouse over a real thumbnail and hold ~0.3s: a preview popup appears **to the right of the thumbnail** showing the same image at up to 480×360 (uniformly scaled, in a 1px-bordered white box).
+2. Move the mouse off the thumbnail → the popup closes immediately (MouseLeave).
+3. Hover a different thumbnail: the preview follows it (the old one closes, the new one appears after the delay).
+4. Hover the `"?"` placeholder row → **no** preview appears (no handlers on it).
+5. While a popup is open, confirm the decision controls in the detail pane (checkboxes / buttons / hand-merge editor) keep and regain focus normally — the popup never steals focus (`Focusable = false`), and the mouse wheel still scrolls the list as usual (the popup closes on mouse-out, so it never sits over the list long enough to capture scroll).
+6. Select a different element (detail rebuild) with a popup open → the popup closes; it does not linger pointing at a discarded thumbnail.
+7. With the window near the screen's right edge: the preview still appears (WPF flips the placement when it would go off-screen).
+
+**Expect:**
+- A clearly larger preview (≥ 4× the 28px thumb) within ≈ 0.5s of resting on the thumbnail; dismisses on mouse-out; the `"?"` placeholder shows nothing.
+- No focus loss from the decision controls; no scroll-wheel capture.
+- One shared popup instance is reused (no per-row popup objects); the 300ms `DispatcherTimer` is the only delay (spec 200–400ms).
+- Gates: build 0 errors / 339 warnings (baseline); tests 358/358 (engine untouched — pure UI; the image source is the already-computed `ThumbImageFor` result, no new asset loading).
+
+**Fallback (authoritative coverage):** the image-source resolution (`ThumbImageFor`: staged-bitmap → on-disk `CurrentPath` → `"?"`) is the same code path already exercised by the shipped asset rows (R16); the popup behavior is visual and manual-only.
+
+---
+
+### R24 — ui-improvement R2-1: splitter is visible and controls both panes
+
+**Setup:** the re-import diff window open with a few elements in the sidebar (any re-import), on a window wide enough (≥ ~800px) that both the sidebar and the 3-way diff are comfortably visible.
+
+**Steps:**
+1. At the boundary between the sidebar (element list) and the 3-way diff there is now a **visible, solid vertical bar** (≈7px, neutral `#C8C8C8`) — not an invisible sliver. It is easy to find and grab.
+2. Hover the bar → the cursor becomes a left/right resize affordance (WPF `SizeWE`). Press and drag **left**: the sidebar narrows and the 3-way diff widens. Drag **right**: the sidebar widens and the 3-way diff narrows. Both panes visibly trade width.
+3. Drag the sidebar toward its minimum: it stops at ≈220px and will not go below — the detail panes keep their width.
+4. Drag the sidebar very wide: it stops once the detail (3-way diff) column reaches ≈380px — the detail panes cannot be squeezed out; the sidebar can't swallow the whole window.
+5. After a drag, resize the whole window larger/smaller: the 3-way diff (Star column) re-fills the remaining width; nothing clips.
+
+**Expect:**
+- The splitter is a distinct, grabbable vertical bar (no longer `Background="Transparent"`).
+- Dragging trades width between the sidebar **and** the 3-way diff — both change (the "it should control the widths of both" ask).
+- Sidebar clamps at 220px min; the detail column keeps a 380px min (neither pane can be eliminated).
+- No other regression: element selection, the 3-way diff, and the decision controls all still work.
+- Gates: build 0 errors / 339 warnings (baseline); tests 358/358 (pure UI — no engine change).
+
+**Note:** WPF can't run headless, so this is manual-only. The mechanism is the canonical two-column `GridSplitter` (resizable sidebar column + Star detail column) plus the `Splitter_DragCompleted` clamp (`SidebarMinWidth` 220 / `DetailMinWidth` 380).
+
+---
+
+### R25 — ui-improvement R2-6: merge defaults — unedited dropped → REMOVE, user-edited dropped → CONFLICT
+
+**Setup:** a project imported from a source file, with at least one generated element whose body you can edit in the project, and a second generated element you will leave untouched. Then edit the source so **both elements disappear from the new run** (e.g. delete the source block/section that generates them) and re-run the import from the edited source. The diff window opens on two dropped elements:
+
+- **A — the one you edited** (your project copy ≠ snapshot copy): must classify **CONFLICT**.
+- **B — the one you left untouched** (your copy == snapshot copy): must classify **REMOVED**.
+
+**Steps:**
+1. Sidebar row A: classification badge **CONFLICT**, action label **amber "keep ⚠ review"** (keep-current is the default — it needs a review, it is not auto-removed).
+2. Sidebar row B: classification badge **REMOVED**, action label **red "- remove"** (remove-from-project is now the default — the R2-6 change).
+3. The sidebar filter **"Removed"** lists **B only**; A is found under **"Conflicts"** (a user-edited drop is a conflict you resolve, not a plain removal).
+4. Select **row A** (CONFLICT): 3 panes **BASE | CURRENT | NEW** — NEW is empty (the element is absent from the new run), and the body shows as one changed hunk (the whole body, via the pseudo-hunk path). The decision row has the usual **Adopt all (NEW) · Keep all (current) · Hand-merge…** buttons **plus a "Remove from project" checkbox, unchecked by default**.
+5. On row A, tick **Remove from project** → the decision label reads **"Decision: REMOVE from project — the element will not be in the merged output"**. Now click **Keep all (current)** → the checkbox unticks itself and the label returns to the keep-current text (picking a content strategy cancels the remove).
+6. Tick **Remove from project** again and apply (A in the selection) → after the merge, element A is **gone from the project** (a Delete entry is omitted from the output).
+7. Re-run the import with the same source; select **row B** (REMOVED): 2 panes **BASE | CURRENT** (identical, since you did not edit it) and the **Decision** section: *"This element was removed from the source and you did not edit it — it is removed from the project by default (R2-6). Uncheck to keep it in the project as-is."* The **"Remove from project" checkbox is checked by default** and the label reads **"Decision: REMOVE from project"**.
+8. Untick it → the label becomes **"Decision: KEEP in project (the element stays as-is)"**.
+9. Re-check it (back to default) and **Apply defaults…** → after the merge, B is **removed from the project**; a further re-import of the same source shows neither A nor B as a change (idempotent).
+10. Repeat step 7 but leave B **unticked** and apply → B **stays in the project byte-exact** (its current text, unmodified).
+
+**Expect:**
+- The two dropped elements get **different** defaults: unedited → **REMOVE** (red "- remove", checkbox pre-checked); user-edited → **CONFLICT** (amber "keep ⚠ review", keep-current default) — the "unedited + dropped → remove; user-edited + dropped → the user picks" ask.
+- A CONFLICT drop offers every strategy: adopt / keep / hand-merge **and** remove (the checkbox; checked → `ChunkDecision.Delete`, and any content button unticks it).
+- A REMOVED drop offers the same override in the other direction: default remove, untick → keep.
+- `Apply defaults…`: CONFLICT → keep-current; REMOVED → remove. Per-element overrides win over the defaults.
+- Engine side (unit-tested): `ThreeWayChunkDifferTests.Removed_UserEdited_BecomesConflict` plus the `DefaultDecision` flip (`REMOVED → Delete`) in both `ThreeWayChunkDiffer` and `MergeRunner`.
+- Gates: build 0 errors / 339 warnings (baseline); tests **359/359** (was 358 — R2-6 added one engine test).
+
+**Note:** WPF can't run headless, so this is the manual half of R2-6; the classification split itself is covered by the unit tests above.
+
+---
+
+### R26 — ui-improvement R2-5: rendered HTML is the main display; raw markup is a debug button
+
+**Setup:** the re-import diff window open, with at least one element that has source HTML (any typical generated element) and, ideally, one element with no stored source HTML (e.g. a plain text element). Best with a source saved via Chrome so the `<service>_files/*.css` sidecar exists (the styled case).
+
+**Steps:**
+1. Select an HTML element row. A new zone appears **immediately** — between the 3-way panes and the bottom controls: a header **"Source HTML — rendered (NEW | BASE)"** with **"View raw (debug)…"** and **"Open in browser…"** buttons, and below it a live rendered preview in **two side-by-side columns: NEW (this run) — rendered | BASE (snapshot) — rendered**. No click-through needed — the rendered view is the main display (R2-5).
+2. The render is **styled**: the service's `_files/*.css` sidecar applies (the wizard's file:// pattern) — with a Chrome-saved source it should look close to the service page itself.
+3. Click **"View raw (debug)…"**: a non-modal window "Source HTML — raw markup (debug)" opens with two read-only panes (NEW — full element markup | BASE — stored preview). This is where the raw text went (it used to be the main content in the bottom zone). Close the debug window; the diff window is unaffected.
+4. Click **"Open in browser…"**: the standalone rendered window (item 4) opens — it now renders **side-by-side** too (same page as the main display).
+5. Switch between rows: the main preview updates per element. An element with no stored source HTML shows a placeholder in the zone ("No source HTML stored for this element — …") with both buttons **disabled** — the zone stays visible (layout is stable).
+6. On a machine without the WebView2 runtime (or if its init fails): the zone shows a **read-only raw fallback** instead, headed "WebView2 is unavailable on this machine — raw HTML below." — and "View raw (debug)…" (plain WPF) still works.
+7. Close the diff window → the temp page (`lsbreimportdiff-main-*.html`) and the cached CSS temp copies are deleted from the temp folder (best effort).
+
+**Expect:**
+- The rendered side-by-side HTML is visible the moment an element is selected — it is the main content, replacing the raw markup as the thing you see first.
+- The raw markup is available on demand (the debug window, and the `<details>` sections inside the browser page) — never the main content.
+- The plan's acceptance (R2-5): selecting an element immediately shows its rendered (styled, side-by-side) HTML as the main preview; a button opens the raw markup for debugging; **with no `_files` CSS the block still renders (unstyled but live) and the raw-debug view still works** — verify this too by pointing at a source with no sidecar folder.
+- Gates: build 0 errors / 339 warnings (baseline); tests **359/359** (R2-5 is UI-only — no engine change).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: four-row detail Grid (XAML), one persistent lazily-created WebView2 with a generation guard (`RefreshPreview`), side-by-side `BuildPreviewPage`, per-selection temp file:// page + CSS copies cached for the window lifetime and cleaned on close (`Preview_Closing`), and the non-modal raw-debug window (`PreviewRaw_Click`).
+
+---
+
+### R27 — ui-improvement R2-4: scrollable 3-way panes + progressive context ±10
+
+**Setup:** the re-import diff window open, with at least one **long** element (60+ lines of body) that the new run modified (CONFLICT or USER_EDITED), ideally with a change in the middle of the body — so there are many context lines both before and after the change. A short element is fine for the scrolling half; a long one is needed to see the context windowing.
+
+**Steps:**
+1. Select the long element. The pane header row now reads **Reference: [BASE ▾] · each pane = its lines vs the reference — added green · modified: only the changed characters green · deleted red · Pane context: [-10] 10 [+10]** (the R2-4 controls, right of the legend). The 3-way panes are **bounded** — for a long body, each pane shows a **vertical scrollbar** (before R2-4 the text ran past the window bottom with no way to scroll).
+2. At the default context of **10**, each pane shows the changed lines (green/blue/red) plus up to 10 context lines either side; every omitted stretch is collapsed to one italic gray marker: **"… N lines hidden — click +10 to reveal"** (one marker per omitted stretch, N = that stretch's length).
+3. Click **+10** → the label reads 20 and the marker(s) shrink or vanish as more lines appear; the changed lines stay colored where they are. Keep clicking **+10** until the whole body is visible (the markers are gone) — the pane scrolls through it.
+4. Click **-10** the same number of times → back to 10 and the original markers with their original N (deterministic — the same context value always renders the same view).
+5. Click **-10** until the label reads **0**: only the changed lines remain, all context collapsed into markers. One more **-10** leaves the label at **0** (floored, never negative).
+6. At any context, switch the **Reference** selector (BASE → CURRENT → NEW): the panes re-diff against the new reference and the window is re-applied to the new diff (marker counts can change; changed lines are always shown).
+7. The **Pane context** value persists when you switch rows and back (window-level, like the reference selector). Clicking the context buttons never touches the element's decisions — the CONFLICT hunk cards and their item-2a **context combo (3/10/50/All)** still work exactly as before and independently (that combo still resets the element's decisions when changed; the pane buttons do not).
+8. A pane with no changes at all (e.g. the BASE pane when the reference is BASE, or an ADDED pane) shows its **full text, no markers** — windowing only applies where there is a change to focus on — and it scrolls like the others.
+9. Resize the window: the pane row keeps its share (Star row), the inner scrollbars appear/disappear with the content, and the rendered-HTML preview zone (R2-5) and the bottom decision zone are never overlapped by the pane text.
+
+**Expect:**
+- The 3-way panes scroll (root cause: `panesHost` was an unbounded `StackPanel`, so the panes' `ScrollViewer`s never activated; it is now a three-row Grid — Auto header / **Star body** / Auto note).
+- "Add context" reveals more lines above/below the change (+10 at a time) and "remove context" trims them back (−10, floor 0); the change stays visible and marked; the markers always state how many lines are hidden.
+- The item-2a hunk-context combo (CONFLICT cards) is untouched and stays distinct from the pane context.
+- Gates: build 0 errors / 339 warnings (baseline); tests **359/359** (R2-4 is UI-only — the window is computed in the UI around the change runs; no engine change).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: `panesHost` three-row Grid (XAML) with the pane grid in the bounded Star row; `WindowPaneLines` (pure UI helper beside `MergedAgainstReference`) keeps every changed line plus N context lines and collapses omitted stretches into `LineClass.Omitted` marker rows (light-gray, italic); the header carries **Pane context: [-10] value [+10]** (`MakeContextStepButton` / `PaneContextStep_Click`) which steps `_paneContext` (default 10, floor 0) and re-renders the pane grid in place only — `AddDetailNote` split into `MakeDetailNote` so the classification notes can take the Grid's Auto note row.
+
+---
+
+### R28 — ui-improvement R2-2: intra-line (character-level) highlighting of modified lines
+
+**Setup:** the re-import diff window open, with an element whose new run modified a line by a **small** edit — a word inserted or a word reworded (e.g. a caption line `Hello world!` → `Hello ladies world!`, and one with a reworded word, `Hello world!` → `Hello folks!`). A CONFLICT or USER_EDITED row with such a line in the body is ideal; the same line also appears in the 3-way panes.
+
+**Steps:**
+1. Select the element. In every pane, the **modified** lines no longer carry the old whole-line blue tint: the line is plain **except the changed character region(s), which carry the added-green** (the same `#E6FFCC` green as Added lines). The pane legend in the header row now reads `added green · modified: only the changed characters green · deleted red`.
+2. Plan acceptance, word insertion: a line `"Hello world!"` → `"Hello ladies world!"` highlights **only the inserted word plus one space** — `"Hello"` and `"world!"` are plain. (The space may sit on either side of the word — the diff has two equally valid alignments — but nothing else on the line is tinted.)
+3. Plan acceptance, reworded word: `"Hello world!"` → `"Hello folks!"` highlights **`folks` as one region** — the shared letters (`o`, `l`) do **not** split it into `f` + `ks`.
+4. Two small edits far apart on one line (e.g. a rename on the left and a changed literal on the right) stay **separate** green regions — each edit is individually visible.
+5. **Pure** added lines (whole line green) and **deleted** ghost lines (whole line red) are unchanged from before — R2-2 only affects modified line pairs.
+6. Switch the **Reference** selector (BASE → CURRENT → NEW): the modified lines re-pair against the new reference and the highlighted regions follow (the same line can be "modified" vs BASE but plain context vs NEW, or vice versa).
+7. Long / minified lines render instantly; a pathologically long line (beyond the diff grid cap) degrades to the old **whole-line** green instead of freezing the window.
+8. R2-4's context windowing, the CONFLICT hunk cards (item 2a), and the R2-5 rendered preview all behave exactly as before — the intra-line highlight is only inside the pane line rendering.
+
+**Expect:**
+- A modified line shows **only its changed characters** tinted green — the rest of the line plain — instead of the whole-line tint (the exact complaint of R2-2).
+- The two plan acceptance examples behave as specified (inserted word → one region; reworded word → one region, not fragments).
+- Pure add/delete lines keep today's whole-line behavior; unchanged lines stay plain.
+- Gates: build 0 errors / 339 warnings (baseline); tests **370/370** (new baseline — 11 new `CharDiff` engine tests; the UI wiring is WPF-only).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: new pure engine utility `CharDiff` (`LutheRun\ReImport\CharDiff.cs`, the `LineDiff` precedent) — LCS over characters with the same deterministic tie-break as `LineDiff`, changed fragments merged across ≤ 3 unchanged characters, and a 4M-cell grid cap that degrades to one whole-line region. The UI: `PaneLine.RefText` carries the paired reference line (set in `MergedAgainstReference` for the Modified pairs), and `MakeLinePane` renders Modified lines as plain `Run`s with the changed regions tinted via `AppendCharHighlightedRuns` (`CharDiff.ChangedRegions` → `Run`s with the added-green). The old `LineModifiedBrush` (whole-line blue) is gone; the pane legend text was updated to match.
+
+---
+
+### R29 — ui-improvement R2-3: magnifier cursor + click-to-open asset preview
+
+**Setup:** the re-import diff window open, with at least one element that references image assets — ideally one row that resolves to a local file (a real 28×28 thumbnail) and, if available, one asset whose name does not resolve (a "?" placeholder row). Any CONFLICT / USER_EDITED / REMOVED row with an Assets section works.
+
+**Steps:**
+1. Hover over a **real** thumbnail: the cursor changes to a **magnifying glass** (the new `Cursors\magnifier.cur` asset — glass lens with a handle, hotspot at the lens center). Moving the mouse off restores the normal arrow.
+2. **Click** the thumbnail: a **non-modal preview window** opens centered on the diff window — bold asset-name caption at the top, the image filling the rest (default 700×560, freely resizable down to 320×240). The diff window stays fully usable: the list scrolls, other rows can be selected.
+3. While the preview is open, click a **different** thumbnail: the **same** window refreshes in place (title and image change) — no second window is created.
+4. Click the **same** thumbnail again: the preview window **closes** (toggle-off).
+5. Reopen the preview and press **Esc** (window focused): it closes. The window's **X** button closes it too.
+6. With the preview open, select a **different element** in the list: the preview **closes** and the new element's asset rows build — no orphan window lingers.
+7. Hover a **"?" placeholder** cell: **no** cursor change and **no** click action — nothing opens.
+8. Drag the preview window larger: the image scales **uniformly** (no distortion); the caption stays docked at the top.
+9. Everything else — list, 3-way panes (R2-2 highlighting, R2-4 context), the R2-5 rendered preview, the decision controls — behaves exactly as before; the old 300ms hover popup is gone entirely.
+
+**Expect:**
+- Real thumbnails: hover → magnifying glass; click → a clearly larger preview (the R2-3 acceptance pair).
+- The preview dismisses by clicking the same thumbnail again, Esc, X, or switching element (acceptance: "dismissed").
+- Placeholder rows show no magnifier and open nothing (acceptance).
+- No focus loss into an unusable state and no scroll-wheel capture: as a real owned window it can never sit over the list; the diff window stays operable throughout (acceptance: "no focus loss, no scroll-wheel capture").
+- Gates: build 0 errors / 339 warnings (baseline); tests **370/370** (unchanged — R2-3 is WPF-UI-only, no engine code, so no new tests).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: item 3's flaky 300ms `DispatcherTimer` + shared `Popup` machinery is **removed**. `Thumb_MouseEnter` / `Thumb_MouseLeave` now only set/clear the `Border`'s `Cursor` (the whole 28×28 cell is live; the handlers sit on the Border, not the inner `Image`), and `Thumb_Click` (`MouseLeftButtonUp`, `Tag` = asset name) drives **one** shared non-modal `Window` (`Owner = this`, `ShowInTaskbar = false`, `CenterOwner`), created once and refreshed in place — re-clicking the same thumbnail toggles it shut, and `BuildDetail` closes it on element switch. The magnifier is a real `.cur` asset: `SlideCreater\Cursors\magnifier.cur` (a generated 32×32 cursor, hotspot at the lens center), registered as a WPF `<Resource>` and loaded once via `Application.GetResourceStream` → `new Cursor(stream)` into a cached static; if the asset is ever missing it falls back to `Cursors.Hand` (the plan's documented substitute). Being a real owned window, it also auto-closes when the diff window closes.
+
 ---
 
 ## 4. Deferred items visible in this matrix (for the log, not failures)
@@ -498,5 +783,11 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R15 W5.3 conflict + per-hunk (best-effort) | | | |
 | R16 W5.4 asset panel + source preview | | | |
 | R17 W5.1 status-bar progress | | | |
+| R18 item-1 layout (splitter / compact rows / panes fill) | | | |
+| R19 item-2a context combo (3/10/50/All + reset-on-change) | | | |
+| R20 item-4 rendered source preview (CSS shell + raw debug) | | | |
+| R21 item-2b line coloring + BASE/CURRENT/NEW reference selector | | | |
+| R22 item-5 default-action bubble on sidebar rows | | | |
+| R23 item-3 hover preview on asset thumbnails | | | |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

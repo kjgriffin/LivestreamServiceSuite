@@ -48,8 +48,8 @@ namespace LutheRun.ReImport
     /// <see cref="ElementDiff.HandMergedText"/> re-wrapped in the chunk's markers (falling back
     /// to the keep body + warning when empty); <c>Default</c> resolves to the classification's
     /// default action (the mirror of the differ's <c>DefaultDecision</c>:
-    /// GENERATED_UPDATED/ADDED → adopt, USER_EDITED/CONFLICT/REMOVED → keep, UNCHANGED → keep
-    /// verbatim).</item>
+    /// GENERATED_UPDATED/ADDED → adopt, USER_EDITED/CONFLICT → keep, REMOVED → delete
+    /// (R2-6), UNCHANGED → keep verbatim).</item>
     /// <item><b>Byte-exactness</b> — a kept body that a source text carries is emitted as the
     /// <i>verbatim</i> span of that text (the exact slice from start marker to end marker,
     /// including the marker lines — guaranteed byte-identical, so an all-default merge of an
@@ -251,8 +251,10 @@ namespace LutheRun.ReImport
 
                 case ChunkClassification.USER_EDITED:
                 case ChunkClassification.CONFLICT:
-                case ChunkClassification.REMOVED:
                     return ChunkDecision.KeepCurrent;
+
+                case ChunkClassification.REMOVED:
+                    return ChunkDecision.Delete; // R2-6: unedited removed elements default to REMOVE
 
                 default: // UNCHANGED, USER_OWNED
                     return ChunkDecision.Default;

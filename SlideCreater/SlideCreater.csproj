@@ -96,6 +96,7 @@
     <EmbeddedResource Include="version.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </EmbeddedResource>
+    <Resource Include="Cursors\magnifier.cur" />
     <Resource Include="ViewControls\Images\ArtistBlue.png" />
     <Resource Include="ViewControls\Images\ArtistWhite.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

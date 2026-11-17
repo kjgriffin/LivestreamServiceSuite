@@ -239,11 +239,42 @@ namespace LutheRunTests.ReImport
 
             ElementDiff removed = report.Elements[1];
             Assert.AreEqual(ChunkClassification.REMOVED, removed.Classification);
-            Assert.AreEqual(ChunkDecision.KeepCurrent, removed.Decision);
+            Assert.AreEqual(ChunkDecision.Delete, removed.Decision, "R2-6: an unedited removed element defaults to REMOVE");
             Assert.AreEqual("body-e", removed.BaseText);
             Assert.AreEqual("body-e", removed.CurrentText, "the user's copy is surfaced for the report");
             Assert.AreEqual("", removed.NewText);
             Assert.AreEqual(1, report.RemovedCount);
+        }
+
+        [TestMethod]
+        public void Removed_UserEdited_BecomesConflict()
+        {
+            // R2-6: a removed element the user had edited (their copy differs from the base) is a
+            // CONFLICT — the user decides keep vs. remove — not a REMOVED.
+            ReImportResult result = new ReImportResult
+            {
+                BaseElements = new List<ImportChunk>
+                {
+                    El(IdA, SrcA, TypeHymn, "body-a"),
+                    El(IdE, SrcE, TypeHymn, "body-e"),
+                },
+                NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-a") },
+                CurrentText = OursText(IdA, "body-a") + "\n" + OursText(IdE, "body-e (user edit)"),
+            };
+
+            ReImportDiffReport report = Run(result);
+            Assert.HasCount(2, report.Elements);
+
+            ElementDiff conflict = report.Elements[1];
+            Assert.AreEqual(ChunkClassification.CONFLICT, conflict.Classification,
+                "R2-6: a user-edited removed element is a CONFLICT, not a REMOVED");
+            Assert.AreEqual(ChunkDecision.KeepCurrent, conflict.Decision,
+                "a CONFLICT keeps its default (the user picks the strategy)");
+            Assert.AreEqual("body-e", conflict.BaseText);
+            Assert.AreEqual("body-e (user edit)", conflict.CurrentText);
+            Assert.AreEqual("", conflict.NewText);
+            Assert.AreEqual(1, report.ConflictCount);
+            Assert.AreEqual(0, report.RemovedCount);
         }
 
         [TestMethod]

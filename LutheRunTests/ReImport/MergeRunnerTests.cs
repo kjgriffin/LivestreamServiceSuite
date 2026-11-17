@@ -242,9 +242,10 @@ namespace LutheRun.ReImport.Tests
         }
 
         [TestMethod]
-        public void RemovedEntry_KeptByDefault_Emits_The_Verbatim_Base_Span()
+        public void RemovedEntry_Kept_By_The_User_Emits_The_Verbatim_Base_Span()
         {
-            // The new run dropped el-b entirely (REMOVED — no THEIRS match); the user keeps it.
+            // The new run dropped el-b entirely (REMOVED — no THEIRS match). R2-6: an unedited
+            // removed element defaults to REMOVE, so keeping it is now an explicit user override.
             string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
             string ours = El("el-a", SrcA, "Hymn", "a v1");
             string newText = El("el-a", SrcA, "Hymn", "a v1");
@@ -252,7 +253,9 @@ namespace LutheRun.ReImport.Tests
             ReImportDiffReport report = Diff(baseText, ours, newText);
             ElementDiff rem = ByClass(report, ChunkClassification.REMOVED);
             Assert.AreEqual("el-b", rem.Chunk.Id, "test setup");
-            Assert.AreEqual(ChunkDecision.KeepCurrent, rem.Decision, "test setup: REMOVED defaults to keep (plan §D5)");
+            Assert.AreEqual(ChunkDecision.Delete, rem.Decision, "test setup: R2-6 — an unedited removed element defaults to REMOVE");
+
+            rem.Decision = ChunkDecision.KeepCurrent; // the user overrides: keep it
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
@@ -304,7 +307,8 @@ namespace LutheRun.ReImport.Tests
         [TestMethod]
         public void Delete_Removes_The_Entry_From_The_Output()
         {
-            // el-b REMOVED (no OURS copy); the user deletes it — nothing may be emitted for el-b.
+            // el-b REMOVED (no OURS copy); the explicit Delete (R2-6's default, pinned here as an
+            // explicit decision) — nothing may be emitted for el-b.
             string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
             string ours = El("el-a", SrcA, "Hymn", "a v1");
             string newText = El("el-a", SrcA, "Hymn", "a v1");

@@ -293,7 +293,7 @@ Per aligned chunk (element or region), with BASE/OURS/THEIRS text:
 | `USER_EDITED` | O ≠ B, T == B | **keep user** |
 | `CONFLICT` | O ≠ B, T ≠ B, O ≠ T | **keep user**, show 3-pane/hunk diff, user may adopt new or hand-merge |
 | `ADDED` | only in T (no base match) | **adopt** (insert at new position) |
-| `REMOVED` | only in B (not in T) | **keep in project** (safe), flagged; user may delete |
+| `REMOVED` | only in B (not in T), user did **not** edit it | **remove from project** (R2-6, 2026-11-17 — user feedback), flagged; user may keep |
 | `USER_OWNED` | chunk has no markers (user-added text) | **never touched** |
 
 Line-level: within a chunk, a Myers-style line diff (implement a small diff utility in LutheRun — no new NuGet dependency) produces hunks for display and for **hunk-level** adopt/keep decisions on `CONFLICT`/`GENERATED_UPDATED`. Default granularity is chunk-level; hunk-level is an advanced mode (checkbox "Decide per hunk").
@@ -333,8 +333,8 @@ Layout (three zones):
 2. **Element list (left):** one row per element in new order — status badge, type icon, caption, source-change indicator (✎ source / ⚙ generator / ✓ same). Click → detail. Filter: `All | Conflicts | Updated | Added | Removed`.
 3. **Detail (right):**
    - **Headers:** element meta (type, block, inferred?, generator string, source preview HTML rendered via the existing `LSBReCompiler` HTML machinery).
-   - **Diff view:** 3-pane (BASE | CURRENT | NEW) with synced scroll, plus a **unified hunk view** with `+/-` coloring and per-hunk adopt/keep checkboxes (advanced mode). For `ADDED`: 2-pane (— | NEW). For `REMOVED`: 2-pane (BASE | —) with "Remove from project" checkbox (default off).
-   - **Assets delta:** thumbnails of added/changed/removed asset names for this element.
+   - **Diff view:** 3-pane (BASE | CURRENT | NEW) with synced scroll, plus a **unified hunk view** with `+/-` coloring and per-hunk adopt/keep checkboxes (advanced mode). For `ADDED`: 2-pane (— | NEW). For `REMOVED`: 2-pane (BASE | —) with "Remove from project" checkbox (default **on** after R2-6 — a user-edited dropped element is a CONFLICT instead, and its controls include the same checkbox, default off). **R2-4 (2026-11-17): the panes are scrollable (bounded Star row), with a progressive context window of ±10 around each change run (header buttons `[-10] value [+10]`); scroll is per-pane rather than synced. **R2-2 (2026-11-17): a modified line is highlighted at character level (only the changed region tinted green, via the pure `CharDiff` engine utility) instead of the whole line; pure add/delete lines keep whole-line coloring.**
+   - **Assets delta:** thumbnails of added/changed/removed asset names for this element. **R2-3 (2026-11-17): the flaky 300ms hover preview is gone — hovering a thumbnail shows a magnifying-glass cursor (generated `Cursors\magnifier.cur` WPF resource, `Cursors.Hand` fallback), and clicking opens one shared non-modal preview window (`Owner = this`, 700×560 default, resizable) with the asset name + image; re-click / Esc / X / element switch dismisses it; `?` placeholders get neither.**
    - **Decision controls:** `Adopt new` · `Keep mine` · `Hand-merge…` (opens the hunk view with pre-filled merge buffer) — pre-set per default action in §D5.
 
 ### 5.3 Behavior rules

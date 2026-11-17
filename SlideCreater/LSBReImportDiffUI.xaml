@@ -4,16 +4,22 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         mc:Ignorable="d"
-        Title="Re-Import LSB Service — Diff" Height="720" Width="1160" MinHeight="480" MinWidth="880"
+        Title="Re-Import LSB Service — Diff" Height="800" Width="1280" MinHeight="520" MinWidth="960"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
     <DockPanel Margin="12">
-        <!-- Zone 3 (plan §5.2): the detail pane — the selected element's identity +
-             classification, the 3-pane diff (W5.3), the hunk/decision controls (W5.3), the
-             asset thumbnails (W5.4) and the source-preview HTML (W5.4). -->
-        <ScrollViewer DockPanel.Dock="Right" Width="520" MinWidth="380" Margin="12,0,0,0"
-                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-            <StackPanel x:Name="detailPanel" />
-        </ScrollViewer>
+        <!-- Zone 1 (plan §5.2): the summary bar (N elements / options / source HTML) + the
+             filter row for the element list. -->
+        <StackPanel DockPanel.Dock="Top">
+            <TextBlock x:Name="txtSummary" FontSize="14" FontWeight="Bold" TextWrapping="Wrap" />
+            <TextBlock x:Name="txtOptions" Margin="0,2,0,0" TextWrapping="Wrap" />
+            <TextBlock x:Name="txtSourceHtml" Margin="0,2,0,8" TextWrapping="Wrap" />
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                <TextBlock Text="Filter:" VerticalAlignment="Center" Margin="0,0,6,0" />
+                <ComboBox x:Name="filterBox" Width="130" VerticalAlignment="Center"
+                          SelectionChanged="FilterBox_SelectionChanged" />
+                <TextBlock x:Name="txtFilterCount" VerticalAlignment="Center" Margin="10,0,0,0" />
+            </StackPanel>
+        </StackPanel>
 
         <!-- Bottom bar: the plan §5.2 button row (Apply defaults… · Apply selection… ·
              Export report (HTML) · Cancel). -->
@@ -29,24 +35,99 @@
                     Padding="10,4" IsCancel="True" Click="CancelButton_Click" />
         </StackPanel>
 
-        <!-- Zone 1 (plan §5.2): the summary bar (N elements / options / source HTML) + the
-             filter row for the element list. -->
-        <StackPanel DockPanel.Dock="Top">
-            <TextBlock x:Name="txtSummary" FontSize="14" FontWeight="Bold" TextWrapping="Wrap" />
-            <TextBlock x:Name="txtOptions" Margin="0,2,0,0" TextWrapping="Wrap" />
-            <TextBlock x:Name="txtSourceHtml" Margin="0,2,0,8" TextWrapping="Wrap" />
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                <TextBlock Text="Filter:" VerticalAlignment="Center" Margin="0,0,6,0" />
-                <ComboBox x:Name="filterBox" Width="130" VerticalAlignment="Center"
-                          SelectionChanged="FilterBox_SelectionChanged" />
-                <TextBlock x:Name="txtFilterCount" VerticalAlignment="Center" Margin="10,0,0,0" />
-            </StackPanel>
-        </StackPanel>
+        <!-- Zone 2 + zone 3 (plan §5.2): a two-column Grid + GridSplitter (ui-improvement
+             item 1, R2-1): the sidebar is the resizable column (default 320px, min 220px —
+             clamped in Splitter_DragCompleted) and the detail column is Star (fills the
+             rest). The visible splitter bar sits at the left edge of the detail column;
+             dragging it trades width between the sidebar and the 3-way diff (R2-1).
+             The detail column is a four-row Grid: an auto top zone (identity + meta +
+             decision label), a Star pane row (min 240px — the 3-pane diff fills it and grows
+             with the window instead of the old fixed 220px), a Star rendered-preview zone
+             (min 140px, R2-5 — the live WebView2 NEW | BASE render, the MAIN display of the
+             source HTML), and an auto bottom zone (hunk/decision controls, assets). FitDetailZones caps the auto
+              zones so the Star rows always keep their minimums and nothing clips. -->
+        <Grid x:Name="centerGrid">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="sidebarColumn" Width="320" MinWidth="220" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
 
-        <!-- Zone 2 (plan §5.2): the element list — one row per aligned element/region in new
-             (THEIRS) document order. Rows are built in code-behind (house style: no XAML
-             bindings — the DTOs are the source of truth). -->
-        <ListBox x:Name="elementList" SelectionMode="Single"
-                 SelectionChanged="ElementList_SelectionChanged" />
+            <!-- Zone 2 (plan §5.2): the element list — one row per aligned element/region in
+                 new (THEIRS) document order. Rows are built in code-behind (house style: no
+                 XAML bindings — the DTOs are the source of truth). -->
+            <ListBox x:Name="elementList" Grid.Column="0" SelectionMode="Single"
+                     Margin="0,0,4,0" SelectionChanged="ElementList_SelectionChanged" />
+
+            <Grid x:Name="detailArea" Grid.Column="1" Margin="12,0,0,0"
+                  SizeChanged="DetailArea_SizeChanged">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" MinHeight="240" />
+                    <RowDefinition Height="*" MinHeight="140" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <!-- Zone 3 top (plan §5.2): the selected element's identity + classification
+                     + the decision label. -->
+                <ScrollViewer x:Name="topScroll" Grid.Row="0" MaxHeight="190"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="topPanel" />
+                </ScrollViewer>
+
+                <!-- Zone 3 center: the 3-pane BASE | CURRENT | NEW diff (W5.3) — the panes
+                     fill this Star row (they grow with the window; ui-improvement item 1).
+                     Grid (R2-4): row 0 = the reference + pane-context header, row 1 = the pane grid
+                     (Star, so the panes' inner ScrollViewers actually scroll), row 2 = the
+                     classification notes. Bounded rows instead of an unbounded StackPanel. -->
+                <Grid x:Name="panesHost" Grid.Row="1" Margin="2">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                </Grid>
+
+                <!-- R2-5: the source HTML rendered live (WebView2) — the MAIN display of the
+                     selected element's source HTML (NEW | BASE side-by-side), visible as soon
+                     as a row is selected. The persistent WebView2 is created in code-behind
+                     (house style: no XAML bindings); the raw markup moves to the "View raw
+                     (debug)…" window; "Open in browser…" keeps the standalone rendered window
+                     (ui-improvement item 4). -->
+                <Grid Grid.Row="2" Margin="2,0,2,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" MinHeight="100" />
+                    </Grid.RowDefinitions>
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,4">
+                        <TextBlock x:Name="txtPreviewTitle" FontSize="12" FontWeight="Bold"
+                                   VerticalAlignment="Center" Margin="0,0,10,0" />
+                        <Button x:Name="btnPreviewRaw" Content="View raw (debug)…"
+                                Padding="8,2" Margin="0,0,8,0" FontSize="12"
+                                Click="PreviewRaw_Click" />
+                        <Button x:Name="btnPreviewBrowser" Content="Open in browser…"
+                                Padding="8,2" FontSize="12" Click="PreviewBrowser_Click" />
+                        <TextBlock x:Name="txtPreviewStatus" FontSize="11" Foreground="#666666"
+                                   VerticalAlignment="Center" Margin="10,0,0,0" />
+                    </StackPanel>
+                    <Grid x:Name="previewHost" Grid.Row="1" Background="#FFFFFF"
+                          ClipToBounds="True" />
+                </Grid>
+
+                <!-- Zone 3 bottom (plan §5.2): the hunk/decision controls (W5.3), the asset
+                     thumbnails (W5.4). -->
+                <ScrollViewer x:Name="bottomScroll" Grid.Row="3" MaxHeight="240"
+                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="detailBottom" />
+                </ScrollViewer>
+            </Grid>
+
+            <!-- R2-1: the visible, grabbable splitter bar. Declared last so it sits on top
+                 of the detail grid cell. It lives at the left edge of the Star detail column
+                 and resizes the sidebar column (col 0) — the canonical WPF resizable-sidebar
+                 pattern — so dragging trades width between the sidebar and the 3-way diff. -->
+            <GridSplitter x:Name="splitter" Grid.Column="1" HorizontalAlignment="Left"
+                          Width="7" Background="#C8C8C8" Margin="1,0,0,0"
+                          DragCompleted="Splitter_DragCompleted" />
+        </Grid>
     </DockPanel>
 </Window>

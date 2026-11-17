@@ -12,8 +12,12 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Resources;
+using System.Windows.Threading;
 
 using Xenon.AssetManagment;
 
@@ -26,9 +30,12 @@ namespace SlideCreater
     /// caption, source-change indicator ✎/⚙/✓ — with the plan's filter set), the
     /// four-button row (<c>Apply defaults…</c> · <c>Apply selection…</c> ·
     /// <c>Export report (HTML)</c> · <c>Cancel</c>), and the detail pane: the 3-pane
-    /// BASE | CURRENT | NEW diff + the per-hunk / global adopt-keep-hand-merge decisions
-    /// (W5.3), and the per-element asset thumbnails + source-HTML preview with an
-    /// in-browser view (W5.4).
+    /// BASE | CURRENT | NEW diff (R2-2: only the changed characters of a modified line are
+    /// highlighted; R2-4: scrollable panes + ±10 progressive context around
+    /// each change) + the per-hunk / global adopt-keep-hand-merge decisions
+    /// (W5.3), the rendered source-HTML preview — the MAIN display of the element's source
+    /// HTML (WebView2, NEW | BASE side-by-side, R2-5), with the raw markup demoted to a
+    /// "View raw (debug)…" window — and the per-element asset thumbnails (W5.4).
     /// </summary>
     /// <remarks>
     /// Flow (plan §5.3): the engine run succeeds → this window opens non-modal
@@ -50,6 +57,11 @@ namespace SlideCreater
         private readonly Action _onApplyDefaults;
         private readonly ImportSnapshot _snapshot;
         private readonly List<ProjectAsset> _currentAssets;
+
+        // ui-improvement item 4: the source file's full path — the sidecar CSS folder
+        // (<service>_files/*.css) is derived from it for the rendered preview.
+        private readonly string _sourceHtmlPath;
+
         private bool _applyInvoked;
         private bool _suppressFilterEvent;
 
@@ -68,6 +80,63 @@ namespace SlideCreater
         private TextBox _handMergeEditor;
         private List<CheckBox> _hunkCheckboxes = new List<CheckBox>();
         private bool _suppressHunkEvents;
+        // R2-6: the CONFLICT pane's "Remove from project" checkbox — one detail pane at a
+        // time, reassigned on every BuildDetail like the other live references.
+        private CheckBox _removeConflictCb;
+
+        // ui-improvement item 2a: the context window behind the currently displayed hunk cards.
+        // LineDiff.DefaultContext (3) = the engine's own hunks; anything else re-runs
+        // LineDiff.Diff over (CurrentText, NewText) with that window.
+        // "All" maps to 1_000_000 (int.MaxValue overflows `re + context` inside BuildHunks).
+        private const int AllContextLines = 1_000_000;
+        private int _contextLines = LineDiff.DefaultContext;
+        private ElementDiff _currentEntry;
+        private bool _suppressContextEvent;
+
+        // ui-improvement item 2b: the reference side each pane's lines are colored against
+        // (BASE / CURRENT / NEW). Window-level, like _contextLines, so the choice persists
+        // across row selection.
+        private ReferenceSide _referenceSide = ReferenceSide.Base;
+
+        // The live pane grid inside panesHost (item 2b) — replaced in place when the
+        // reference changes so the classification notes below it keep their position.
+        private FrameworkElement _paneGrid;
+
+        // R2-4: how many context lines the panes show around each change run (default 10,
+        // stepped ±10 by the header buttons, floored at 0). Window-level, like _referenceSide,
+        // so the choice persists across row selection. Deliberately distinct from _contextLines
+        // (item 2a), which only re-diffs the CONFLICT hunk cards.
+        private int _paneContext = 10;
+        private TextBlock _paneContextLabel;
+
+        // R2-3 (replaces ui-improvement item 3's flaky 300ms hover popup): the
+        // asset-thumbnail preview is now click-driven. Hovering a real thumbnail shows the
+        // magnifying-glass cursor (Cursors\magnifier.cur, a "click to preview" affordance);
+        // clicking opens ONE shared non-modal window (Owner = this) — default 700×560,
+        // freely resizable — with the image filling it (Stretch = Uniform). Clicking the
+        // same thumbnail again, Esc, X, or switching element closes it.
+        // _assetPreviewName/_assetPreviewSource identify what the window currently shows
+        // (null when it is closed) so the same-thumbnail click toggles it shut.
+        private Window _assetPreview;
+        private string _assetPreviewName;
+        private ImageSource _assetPreviewSource;
+
+        // R2-5: the rendered source-HTML main display — one persistent WebView2 in
+        // previewHost (created lazily; the first EnsureCoreWebView2Async is awaited before
+        // the first navigation, and _previewGen guards against a slow init racing a
+        // later selection). The temp page is written once and overwritten per selection
+        // (the wizard's file:// pattern); the CSS sidecar copies are cached for the window
+        // lifetime. _previewBroken = the WebView2 runtime is missing → the host keeps a
+        // read-only raw fallback instead. The _previewHtml* fields back the "View raw
+        // (debug)…" and "Open in browser…" buttons for the current selection.
+        private WebView2 _previewView;
+        private bool _previewBroken;
+        private int _previewGen;
+        private string _previewTempPage;
+        private List<string> _previewCssFiles;
+        private string _previewHtmlNew;
+        private string _previewStoredNew;
+        private string _previewBaseRaw;
 
         /// <summary>The decision mode for one element (W5.3).</summary>
         private enum DecisionMode
@@ -79,20 +148,36 @@ namespace SlideCreater
             HandMerged,
         }
 
+        /// <summary>ui-improvement item 2b: which side a pane's lines are diffed against.</summary>
+        private enum ReferenceSide
+        {
+            Base,
+            Current,
+            New,
+        }
+
         /// <summary>
         /// The user's per-element UI state (W5.3). <see cref="HandEdit"/> is <c>null</c> until
         /// the user first produces a hand-merge (the prefill is stored there the moment the
         /// editor is filled — so an empty string is a deliberate, legal merge);
         /// <see cref="HunkAdopt"/> mirrors the hunk checkboxes (index = position in
-        /// <see cref="EffectiveHunks"/>).
+        /// <see cref="ActiveHunks"/>); <see cref="Hunks"/> is the re-diffed hunk list for the
+        /// currently selected context window (null = the engine's default context of 3 —
+        /// ui-improvement item 2a).
         /// </summary>
         private class ElementUiState
         {
             public DecisionMode Mode = DecisionMode.Auto;
             public bool[] HunkAdopt;
             public string HandEdit;
+            // R2-6: the "Remove from project" strategy — the UI mirror of the engine's
+            // Delete decision. Default is per classification (set in StateFor): REMOVED
+            // (unedited dropped) starts checked (REMOVE is the engine default); CONFLICT
+            // (user-edited dropped) starts unchecked (KeepCurrent is the default — the user
+            // picks the strategy: keep / adopt / hand-merge / remove).
             public bool RemoveFromProject;
             public bool AddToProject = true;
+            public List<Hunk> Hunks;
         }
 
         /// <summary>One diff pane (title + text) in the 3-pane view (W5.3).</summary>
@@ -130,13 +215,18 @@ namespace SlideCreater
         /// first), and this window closes right after. <paramref name="snapshot"/> (optional)
         /// is the import snapshot — the BASE-side source-HTML previews (W5.4);
         /// <paramref name="currentAssets"/> (optional) is the project's asset list — the
-        /// thumbnails for unchanged/dropped assets (W5.4).
+        /// thumbnails for unchanged/dropped assets (W5.4);
+        /// <paramref name="sourceHtmlPath"/> (optional, ui-improvement item 4) is the full path
+        /// of the source HTML file — the window derives the Chrome-save sidecar folder
+        /// (<c>&lt;service&gt;_files/*.css</c>) from it to render the source-HTML preview styled;
+        /// null → the preview renders unstyled and the raw-markup view still works.
         /// </summary>
         public LSBReImportDiffUI(
             ReImportDiffReport report,
             Action onApplyDefaults,
             ImportSnapshot snapshot = null,
-            IEnumerable<ProjectAsset> currentAssets = null)
+            IEnumerable<ProjectAsset> currentAssets = null,
+            string sourceHtmlPath = null)
         {
             if (report == null)
             {
@@ -146,6 +236,7 @@ namespace SlideCreater
             _report = report;
             _onApplyDefaults = onApplyDefaults;
             _snapshot = snapshot;
+            _sourceHtmlPath = string.IsNullOrEmpty(sourceHtmlPath) ? null : sourceHtmlPath;
 
             if (currentAssets != null)
             {
@@ -238,6 +329,10 @@ namespace SlideCreater
                 shaLine += " (sha " + Sha16(_report.SnapshotSourceHtmlSha256) + "… → " + Sha16(_report.NewSourceHtmlSha256) + "…)";
             }
             txtSourceHtml.Text = shaLine;
+
+            // R2-5: the rendered preview writes a temp page (and cached CSS copies) next to
+            // the user's temp folder — clean them up when the window closes.
+            Closing += Preview_Closing;
         }
 
         // ── Zone 2: element list + filter (plan §5.2) ─────────────────────────
@@ -324,6 +419,50 @@ namespace SlideCreater
             }
         }
 
+        // ── Layout: GridSplitter clamp + zone fitting (ui-improvement item 1) ────
+
+        private const double SidebarMinWidth = 220;
+        private const double DetailMinWidth = 380;
+
+        private void Splitter_DragCompleted(object sender, DragCompletedEventArgs e)
+        {
+            // R2-1: the splitter now resizes the sidebar column, so clamp it between a
+            // minimum and a maximum — the maximum leaves the detail (Star) column enough
+            // width to stay usable (min DetailMinWidth) instead of letting the sidebar
+            // swallow the whole window.
+            if (sidebarColumn.Width.IsAbsolute)
+            {
+                double available = centerGrid.ActualWidth;
+                double max = Math.Max(SidebarMinWidth, available - DetailMinWidth);
+                sidebarColumn.Width = new GridLength(
+                    Math.Clamp(sidebarColumn.Width.Value, SidebarMinWidth, max), GridUnitType.Pixel);
+            }
+        }
+
+        private void DetailArea_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            FitDetailZones(e.NewSize.Height);
+        }
+
+        /// <summary>
+        /// The top and bottom zones are Auto rows with their own content (and unbounded
+        /// desired heights); <see cref="FitDetailZones"/> caps the bottom zone so the
+        /// Star rows always keep their minimums (pane 240px, rendered preview 140px — R2-5)
+        /// (ui-improvement item 1).
+        /// </summary>
+        private void FitDetailZones(double availableHeight)
+        {
+            if (availableHeight <= 0)
+            {
+                return;
+            }
+
+            // 190px = the top zone budget (topScroll.MaxHeight in the XAML);
+            // 240px = the pane row minimum (the RowDefinition MinHeight);
+            // 140px = the rendered-preview zone minimum (R2-5).
+            bottomScroll.MaxHeight = Math.Max(100, availableHeight - 190 - 240 - 140);
+        }
+
         private UIElement BuildRow(ElementDiff entry)
         {
             ImportChunk chunk = entry.Chunk;
@@ -332,36 +471,43 @@ namespace SlideCreater
                 : (chunk != null && !string.IsNullOrEmpty(chunk.Id) ? chunk.Id
                 : (entry.Classification == ChunkClassification.USER_OWNED ? "user text" : "(region)"));
 
-            Grid row = new Grid { Margin = new Thickness(0, 0, 0, 3) };
+            Grid row = new Grid { Margin = new Thickness(0, 0, 0, 2) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            // ui-improvement item 5: the recommended default action (Auto column).
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             Border badge = new Border
             {
                 Background = BadgeBrush(entry.Classification),
                 CornerRadius = new CornerRadius(3),
-                Padding = new Thickness(6, 2, 6, 2),
-                Margin = new Thickness(0, 0, 8, 0),
+                Padding = new Thickness(5, 1, 5, 1),
+                Margin = new Thickness(0, 0, 6, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
                 {
                     Text = entry.Classification.ToString(),
                     Foreground = Brushes.White,
-                    FontSize = 11,
+                    FontSize = 10,
                     FontWeight = FontWeights.Bold,
                 },
             };
             Grid.SetColumn(badge, 0);
             row.Children.Add(badge);
 
-            StackPanel text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            text.Children.Add(new TextBlock
+            // ui-improvement item 1: one compact line — badge + caption + the source-change
+            // indicator (the row used to be two loose lines: badge + caption + a meta line).
+            // The type/block/flags and the change reason demote to the row's tooltip.
+            TextBlock caption = new TextBlock
             {
                 Text = DeriveCaption(chunk),
-                FontSize = 13,
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-            });
+            };
+            Grid.SetColumn(caption, 1);
+            row.Children.Add(caption);
 
             string meta = typeLabel;
             if (chunk != null && !string.IsNullOrEmpty(chunk.BlockType))
@@ -384,14 +530,56 @@ namespace SlideCreater
                 meta += " · identity guess";
             }
 
-            text.Children.Add(new TextBlock
+            if (!string.IsNullOrEmpty(entry.ChangeReason))
             {
-                Text = meta,
+                meta += "\nchange reason: " + entry.ChangeReason;
+            }
+
+            row.ToolTip = meta;
+
+            // ui-improvement item 5: the recommended default action — the engine's
+            // per-classification default (DefaultDecisionFor, the mirror of the differ's
+            // DefaultDecision) as a small colored label, distinct from the classification
+            // badge (left) and the source-change indicator (right).
+            ChunkDecision def = DefaultDecisionFor(entry.Classification);
+            string actionText;
+            Brush actionBrush;
+            if (def == ChunkDecision.AdoptNew)
+            {
+                actionText = entry.Classification == ChunkClassification.ADDED ? "+ add" : "→ NEW";
+                actionBrush = new SolidColorBrush(Color.FromRgb(0x2E, 0x7D, 0x32));
+            }
+            else if (def == ChunkDecision.Delete)
+            {
+                // R2-6: unedited removed elements default to REMOVE.
+                actionText = "- remove";
+                actionBrush = new SolidColorBrush(Color.FromRgb(0xB0, 0x30, 0x30)); // red
+            }
+            else if (def == ChunkDecision.KeepCurrent)
+            {
+                bool conflict = entry.Classification == ChunkClassification.CONFLICT;
+                actionText = conflict ? "keep ⚠ review" : "keep";
+                actionBrush = new SolidColorBrush(conflict
+                    ? Color.FromRgb(0x9A, 0x6A, 0x00) // amber — the one that needs attention
+                    : Color.FromRgb(0x3D, 0x5A, 0x80)); // neutral gray-blue
+            }
+            else
+            {
+                actionText = "—";
+                actionBrush = new SolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80));
+            }
+
+            TextBlock action = new TextBlock
+            {
+                Text = actionText,
                 FontSize = 11,
-                Foreground = new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60)),
-            });
-            Grid.SetColumn(text, 1);
-            row.Children.Add(text);
+                FontWeight = FontWeights.SemiBold,
+                Foreground = actionBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0),
+            };
+            Grid.SetColumn(action, 2);
+            row.Children.Add(action);
 
             // Source-change indicator (plan §5.2: ✎ source / ⚙ generator / ✓ same).
             string indicatorText;
@@ -426,7 +614,7 @@ namespace SlideCreater
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(10, 0, 0, 0),
             };
-            Grid.SetColumn(indicator, 2);
+            Grid.SetColumn(indicator, 3);
             row.Children.Add(indicator);
 
             return row;
@@ -436,21 +624,30 @@ namespace SlideCreater
 
         private void BuildDetail(ElementDiff entry)
         {
-            detailPanel.Children.Clear();
+            _currentEntry = entry;
+
+            topPanel.Children.Clear();
+            panesHost.Children.Clear();
+            _paneGrid = null;
+            _paneContextLabel = null; // its header row was just cleared with the host
+            CloseAssetPreview(); // the old thumbnails are about to be discarded — so is their preview
+            detailBottom.Children.Clear();
 
             // Rebind the live references (they belong to the pane we are about to build).
             _decisionLabel = null;
             _handMergePanel = null;
             _handMergeEditor = null;
             _hunkCheckboxes = new List<CheckBox>();
+            _removeConflictCb = null;
             _suppressHunkEvents = true;
 
             if (entry == null)
             {
                 AddDetailLine("No element selected — choose a row from the list.", bold: true);
                 AddDetailNote("Select a row to review its three-way diff (BASE | CURRENT | NEW), the " +
-                             "per-hunk decisions (conflicts), the asset changes and the source-HTML " +
-                             "preview (W5.3 / W5.4, plan §5.2 zone 3).");
+                             "per-hunk decisions (conflicts), the asset changes and the rendered " +
+                             "source-HTML preview (W5.3 / W5.4, plan §5.2 zone 3).", topPanel);
+                RefreshPreview(null);
                 return;
             }
 
@@ -468,24 +665,36 @@ namespace SlideCreater
                 AddDetailChip("identity resolved by the fallback alignment (a guess — verify this is the right element)");
             }
 
+            // ui-improvement item 1: the meta rows share a 2-column grid so the top zone
+            // stays compact (the old one-column stack ran the height budget past ~190px).
+            var metaHost = new UniformGrid
+            {
+                Columns = 2,
+                Margin = new Thickness(0, 0, 0, 4),
+            };
             if (chunk != null)
             {
-                AddDetailMeta("id", chunk.Id);
-                AddDetailMeta("type", chunk.Type);
-                AddDetailMeta("block", chunk.BlockType);
-                AddDetailMeta("order", chunk.ElementOrder.ToString(CultureInfo.InvariantCulture));
-                AddDetailMeta("inferred", chunk.Inferred ? "true" : "false");
-                AddDetailMeta("marked", chunk.Marked ? "true" : "false");
-                AddDetailMeta("malformed", chunk.Malformed ? "true" : "false");
-                AddDetailMeta("generator", chunk.Generator);
-                AddDetailMeta("fingerprint", chunk.Fingerprint);
-                AddDetailMeta("lines", chunk.LineStart.ToString(CultureInfo.InvariantCulture)
+                AddDetailMeta(metaHost, "id", chunk.Id);
+                AddDetailMeta(metaHost, "type", chunk.Type);
+                AddDetailMeta(metaHost, "block", chunk.BlockType);
+                AddDetailMeta(metaHost, "order", chunk.ElementOrder.ToString(CultureInfo.InvariantCulture));
+                AddDetailMeta(metaHost, "inferred", chunk.Inferred ? "true" : "false");
+                AddDetailMeta(metaHost, "marked", chunk.Marked ? "true" : "false");
+                AddDetailMeta(metaHost, "malformed", chunk.Malformed ? "true" : "false");
+                AddDetailMeta(metaHost, "generator", chunk.Generator);
+                AddDetailMeta(metaHost, "fingerprint", chunk.Fingerprint);
+                AddDetailMeta(metaHost, "lines", chunk.LineStart.ToString(CultureInfo.InvariantCulture)
                              + "–" + chunk.LineEnd.ToString(CultureInfo.InvariantCulture));
             }
 
             if (entry.ChangeReason != "")
             {
-                AddDetailMeta("change reason", entry.ChangeReason);
+                AddDetailMeta(metaHost, "change reason", entry.ChangeReason);
+            }
+
+            if (metaHost.Children.Count > 0)
+            {
+                topPanel.Children.Add(metaHost);
             }
 
             ElementUiState s = StateFor(entry);
@@ -498,7 +707,7 @@ namespace SlideCreater
                 Margin = new Thickness(0, 8, 0, 2),
                 TextWrapping = TextWrapping.Wrap,
             };
-            detailPanel.Children.Add(_decisionLabel);
+            topPanel.Children.Add(_decisionLabel);
             UpdateDecisionLabel(entry, s);
 
             BuildPanes(entry);
@@ -522,12 +731,12 @@ namespace SlideCreater
                     break;
 
                 default:
-                    AddDetailNote(DisplayOnlyNoteFor(entry.Classification));
+                    AddDetailNote(DisplayOnlyNoteFor(entry.Classification), detailBottom);
                     break;
             }
 
             BuildAssetPanel(entry);
-            BuildSourceHtmlPanel(entry);
+            RefreshPreview(entry);
 
             _suppressHunkEvents = false;
         }
@@ -560,30 +769,109 @@ namespace SlideCreater
             List<PaneSpec> panes = PanesFor(entry);
             if (panes.Count == 0)
             {
-                AddDetailNote("No text to display for this element.");
+                var note = MakeDetailNote("No text to display for this element.");
+                Grid.SetRow(note, 1); // the Star body row — it is the only content
+                note.VerticalAlignment = VerticalAlignment.Center;
+                panesHost.Children.Add(note);
                 return;
             }
 
+            // ui-improvement item 2b: every pane is rendered as the line diff of its text
+            // against the selected reference (added green / modified = only the changed
+            // characters green (R2-2) / deleted red), so the pane itself shows what changed
+            // relative to BASE, CURRENT, or NEW.
+            var headerRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 4, 0, 4),
+            };
+            headerRow.Children.Add(new TextBlock
+            {
+                Text = "Reference:",
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            headerRow.Children.Add(MakeReferenceCombo());
+            headerRow.Children.Add(new TextBlock
+            {
+                Text = "each pane = its lines vs the reference — added green · modified: only the changed characters green · deleted red",
+                FontSize = 11,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0),
+            });
+            // R2-4: progressive pane-context controls — how many lines the panes show around
+            // each change run (stepped ±10; see PaneContextStep_Click). Distinct from the
+            // item-2a hunk-context combo, which only affects the CONFLICT hunk cards.
+            headerRow.Children.Add(new TextBlock
+            {
+                Text = "Pane context:",
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(14, 0, 0, 0),
+            });
+            headerRow.Children.Add(MakeContextStepButton("-10", -10));
+            var contextLabel = new TextBlock
+            {
+                Text = _paneContext.ToString(CultureInfo.InvariantCulture),
+                FontSize = 11,
+                MinWidth = 18,
+                TextAlignment = TextAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0, 6, 0),
+            };
+            headerRow.Children.Add(contextLabel);
+            headerRow.Children.Add(MakeContextStepButton("+10", +10));
+            _paneContextLabel = contextLabel;
+
+            Grid.SetRow(headerRow, 0);
+            panesHost.Children.Add(headerRow);
+            RebuildPaneGrid(entry);
+
+            if (entry.Classification == ChunkClassification.UNCHANGED)
+            {
+                var note = MakeDetailNote("NEW is identical to both panes.");
+                Grid.SetRow(note, 2);
+                panesHost.Children.Add(note);
+            }
+            else if (entry.Classification == ChunkClassification.USER_EDITED)
+            {
+                var note = MakeDetailNote("NEW equals BASE — the only difference is your edit (CURRENT).");
+                Grid.SetRow(note, 2);
+                panesHost.Children.Add(note);
+            }
+        }
+
+        /// <summary>
+        /// ui-improvement item 2b: (re)builds the pane grid for <paramref name="entry"/>
+        /// against the current <see cref="_referenceSide"/>. On the first call the grid is
+        /// inserted after the header row; on reference changes it is replaced in place so
+        /// the notes below it keep their position.
+        /// </summary>
+        private void RebuildPaneGrid(ElementDiff entry)
+        {
+            List<PaneSpec> panes = PanesFor(entry);
             var grid = new UniformGrid
             {
                 Rows = 1,
                 Columns = panes.Count,
-                Margin = new Thickness(0, 4, 0, 8),
+                Margin = new Thickness(0, 0, 0, 8),
             };
             foreach (PaneSpec pane in panes)
             {
-                grid.Children.Add(MakePaneBox(pane.Title, pane.Text));
+                grid.Children.Add(MakePaneBox(entry, pane));
             }
-            detailPanel.Children.Add(grid);
 
-            if (entry.Classification == ChunkClassification.UNCHANGED)
+            int idx = _paneGrid != null ? panesHost.Children.IndexOf(_paneGrid) : -1;
+            if (idx >= 0)
             {
-                AddDetailNote("NEW is identical to both panes.");
+                panesHost.Children.RemoveAt(idx);
             }
-            else if (entry.Classification == ChunkClassification.USER_EDITED)
-            {
-                AddDetailNote("NEW equals BASE — the only difference is your edit (CURRENT).");
-            }
+            Grid.SetRow(grid, 1); // R2-4: the Star body row — bounded, so the panes scroll
+            panesHost.Children.Insert(idx >= 0 ? idx : 1, grid);
+            _paneGrid = grid;
         }
 
         private static List<PaneSpec> PanesFor(ElementDiff entry)
@@ -631,26 +919,491 @@ namespace SlideCreater
             }
         }
 
-        private FrameworkElement MakePaneBox(string title, string text)
+        private FrameworkElement MakePaneBox(ElementDiff entry, PaneSpec pane)
         {
-            var stack = new StackPanel { Margin = new Thickness(2) };
-            stack.Children.Add(new TextBlock
+            // ui-improvement item 1: the title is an Auto row and the text box fills the
+            // rest (a Star row) — the panes grow with the window instead of the old
+            // fixed 220px boxes.
+            var grid = new Grid { Margin = new Thickness(2) };
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            // ui-improvement item 2b: flag the pane whose text is the selected reference.
+            string title = pane.Title
+                           + (ReferenceTextFor(entry, _referenceSide) == pane.Text ? " (reference)" : "");
+            var titleBlock = new TextBlock
             {
                 Text = title,
                 FontSize = 11,
                 FontWeight = FontWeights.Bold,
                 Margin = new Thickness(0, 0, 0, 2),
-            });
-            stack.Children.Add(MakeReadOnlyPane(text, 220));
-            return stack;
+            };
+            Grid.SetRow(titleBlock, 0);
+            grid.Children.Add(titleBlock);
+
+            var lines = MergedAgainstReference(ReferenceTextFor(entry, _referenceSide), pane.Text);
+            lines = WindowPaneLines(lines, _paneContext); // R2-4: window around the change runs
+            var box = MakeLinePane(lines);
+            Grid.SetRow(box, 1);
+            grid.Children.Add(box);
+            return grid;
+        }
+
+        // ── ui-improvement item 2b: reference selector + colored line panes ─────────
+
+        /// <summary>The side text a pane is diffed against, for the selected reference.</summary>
+        private static string ReferenceTextFor(ElementDiff entry, ReferenceSide side)
+        {
+            switch (side)
+            {
+                case ReferenceSide.Current:
+                    return entry.CurrentText ?? "";
+                case ReferenceSide.New:
+                    return entry.NewText ?? "";
+                default:
+                    return entry.BaseText ?? "";
+            }
+        }
+
+        /// <summary>
+        /// The BASE / CURRENT / NEW selector. The current selection is restored from
+        /// <see cref="_referenceSide"/>; the handler is wired AFTER the selection so the
+        /// restore cannot re-enter (the same pattern as the item-2a context combo).
+        /// </summary>
+        private ComboBox MakeReferenceCombo()
+        {
+            var combo = new ComboBox
+            {
+                FontSize = 11,
+                MinWidth = 90,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            foreach (string item in new[] { "BASE", "CURRENT", "NEW" })
+            {
+                combo.Items.Add(item);
+            }
+
+            combo.SelectedIndex = (int)_referenceSide;
+            combo.SelectionChanged += ReferenceCombo_SelectionChanged;
+            return combo;
+        }
+
+        private void ReferenceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_currentEntry == null)
+            {
+                return;
+            }
+
+            ComboBox combo = sender as ComboBox;
+            if (combo == null || combo.SelectedIndex < 0)
+            {
+                return;
+            }
+
+            var side = (ReferenceSide)combo.SelectedIndex;
+            if (side == _referenceSide)
+            {
+                return; // the initial selection restore
+            }
+
+            _referenceSide = side;
+            RebuildPaneGrid(_currentEntry);
+        }
+
+        /// <summary>Classification of one rendered line (the item-2b colors).</summary>
+        private enum LineClass
+        {
+            Context,
+            Added,
+            Deleted,
+            Modified,
+            Omitted, // R2-4: a collapsed "N lines hidden" marker, not a real line
+        }
+
+        /// <summary>
+        /// One line of a rendered pane: the text to show + its classification. For Modified
+        /// lines, <see cref="RefText"/> carries the paired reference line (R2-2) so the
+        /// renderer can compute the character-level diff and tint only the changed region.
+        /// </summary>
+        private class PaneLine
+        {
+            public string Text;
+            public LineClass Cls;
+            public string RefText; // R2-2: the paired reference line (Modified lines only)
+        }
+
+        private static readonly Brush LineAddedBrush = new SolidColorBrush(Color.FromRgb(0xE6, 0xFF, 0xCC));
+        private static readonly Brush LineDeletedBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0xC8, 0xC8));
+        private static readonly Brush LineOmittedBrush = new SolidColorBrush(Color.FromRgb(0xF4, 0xF4, 0xF4));
+        private static readonly Brush OmittedMarkerBrush = new SolidColorBrush(Color.FromRgb(0x90, 0x90, 0x90));
+
+        /// <summary>
+        /// ui-improvement item 2b: renders <paramref name="pane"/> as the line diff against
+        /// <paramref name="reference"/>. Context lines are the pane's own lines (plain). Within
+        /// each change run the i-th reference line pairs with the i-th pane line → Modified
+        /// (showing the pane text; R2-2: the paired reference line travels along as
+        /// <see cref="PaneLine.RefText"/> so only the changed characters get tinted);
+        /// unpaired pane lines are Added (green, whole line); unpaired reference lines are
+        /// Deleted (red, whole line — ghost lines, since they are absent from the pane).
+        /// <see cref="LineDiff"/> is a pure engine utility, so running it here keeps the engine
+        /// free of any UI concern. Context 0 makes every hunk a maximal change run (no context
+        /// padding), so all lines outside runs are context and pairing stays local per run.
+        /// </summary>
+        private static List<PaneLine> MergedAgainstReference(string reference, string pane)
+        {
+            string[] r = SplitLines(reference);
+            string[] p = SplitLines(pane);
+            var hunks = LineDiff.Diff(reference, pane, 0);
+
+            var lines = new List<PaneLine>();
+            int ri = 0, pi = 0;
+            foreach (Hunk h in hunks)
+            {
+                int rStart = h.CurrentStartLine > 0 ? h.CurrentStartLine - 1 : -1;
+                int pStart = h.NewStartLine > 0 ? h.NewStartLine - 1 : -1;
+
+                // Context before this run: the lines both sides shared since the last run.
+                // (A run present on one side only still advances both cursors by its
+                // context, since context lines exist on both sides.)
+                int ctx = 0;
+                if (rStart >= 0 && pStart >= 0)
+                {
+                    ctx = Math.Min(rStart - ri, pStart - pi);
+                }
+                else if (rStart >= 0)
+                {
+                    ctx = rStart - ri;
+                }
+                else if (pStart >= 0)
+                {
+                    ctx = pStart - pi;
+                }
+                if (ctx < 0)
+                {
+                    ctx = 0;
+                }
+
+                for (int i = 0; i < ctx; i++)
+                {
+                    lines.Add(new PaneLine { Text = SafeLine(p, pi + i), Cls = LineClass.Context });
+                }
+
+                ri += ctx;
+                pi += ctx;
+
+                int paired = Math.Min(h.CurrentLineCount, h.NewLineCount);
+                for (int i = 0; i < paired; i++)
+                {
+                    // R2-2: carry the paired reference line for the character-level diff.
+                    lines.Add(new PaneLine
+                    {
+                        Text = SafeLine(p, pi + i),
+                        Cls = LineClass.Modified,
+                        RefText = SafeLine(r, ri + i),
+                    });
+                }
+                for (int i = paired; i < h.NewLineCount; i++)
+                {
+                    lines.Add(new PaneLine { Text = SafeLine(p, pi + i), Cls = LineClass.Added });
+                }
+                for (int i = paired; i < h.CurrentLineCount; i++)
+                {
+                    lines.Add(new PaneLine { Text = SafeLine(r, ri + i), Cls = LineClass.Deleted });
+                }
+
+                ri += h.CurrentLineCount;
+                pi += h.NewLineCount;
+            }
+
+            int tail = Math.Min(r.Length - ri, p.Length - pi);
+            for (int i = 0; i < tail; i++)
+            {
+                lines.Add(new PaneLine { Text = SafeLine(p, pi + i), Cls = LineClass.Context });
+            }
+
+            // Defensive: a consistent diff never leaves leftovers after the last hunk, but
+            // show any as pure add/del rather than dropping them.
+            for (int i = pi + tail; i < p.Length; i++)
+            {
+                lines.Add(new PaneLine { Text = p[i], Cls = LineClass.Added });
+            }
+            for (int i = ri + tail; i < r.Length; i++)
+            {
+                lines.Add(new PaneLine { Text = r[i], Cls = LineClass.Deleted });
+            }
+
+            return lines;
+        }
+
+        /// <summary>
+        /// Mirrors <c>LineDiff.SplitLines</c> (CRLF/LF/CR each one terminator; null/empty text →
+        /// one empty line), so the UI's line indices line up with the engine's hunk positions.
+        /// </summary>
+        private static string[] SplitLines(string text)
+        {
+            return (text ?? "").Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None);
+        }
+
+        private static string SafeLine(string[] lines, int idx)
+        {
+            return idx >= 0 && idx < lines.Length ? lines[idx] : "";
+        }
+
+        /// <summary>
+        /// The line-rendered pane body: one full-width row per line (Consolas 11, wrapping),
+        /// inside the same 1px white border as the read-only panes. Added/Deleted lines keep
+        /// their whole-line tint; a Modified line is plain except its changed characters,
+        /// which carry the added-green tint (R2-2, via the pure <see cref="CharDiff"/> engine
+        /// helper over the paired reference line).
+        /// </summary>
+        private static FrameworkElement MakeLinePane(IReadOnlyList<PaneLine> lines)
+        {
+            var host = new StackPanel();
+            foreach (PaneLine line in lines)
+            {
+                var textBlock = new TextBlock
+                {
+                    FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                    FontSize = 11,
+                    TextWrapping = TextWrapping.Wrap,
+                };
+                if (line.Cls == LineClass.Modified)
+                {
+                    // R2-2: plain Runs with only the changed character regions tinted.
+                    AppendCharHighlightedRuns(textBlock, line.RefText ?? "", line.Text ?? "");
+                }
+                else
+                {
+                    textBlock.Text = line.Text;
+                    if (line.Cls == LineClass.Omitted)
+                    {
+                        // R2-4: the "N lines hidden" marker reads as a hint, not a line.
+                        textBlock.FontStyle = FontStyles.Italic;
+                        textBlock.Foreground = OmittedMarkerBrush;
+                    }
+                }
+
+                host.Children.Add(new Border
+                {
+                    Background = LineClassBrush(line.Cls),
+                    MinHeight = 15, // empty lines still take a line's height
+                    Padding = new Thickness(3, 0, 3, 0),
+                    Child = textBlock,
+                });
+            }
+
+            if (host.Children.Count == 0)
+            {
+                host.Children.Add(new TextBlock
+                {
+                    Text = "(empty)",
+                    FontStyle = FontStyles.Italic,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80)),
+                    Margin = new Thickness(4, 2, 0, 0),
+                });
+            }
+
+            var sv = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(2),
+                Content = host,
+            };
+
+            return new Border
+            {
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xD0, 0xD0, 0xD0)),
+                BorderThickness = new Thickness(1),
+                Background = Brushes.White,
+                Child = sv,
+            };
+        }
+
+        /// <summary>
+        /// R2-2: appends <paramref name="newText"/> to the TextBlock as Runs — unchanged
+        /// characters plain, each changed region (pure engine <see cref="CharDiff"/>) tinted
+        /// with the added-green. A region covering the whole line reads exactly like an Added
+        /// line, which is the right signal (the line was fully rewritten).
+        /// </summary>
+        private static void AppendCharHighlightedRuns(TextBlock target, string oldText, string newText)
+        {
+            if (newText.Length == 0)
+            {
+                return;
+            }
+
+            List<CharDiff.CharRange> ranges = CharDiff.ChangedRegions(oldText, newText);
+            int pos = 0;
+            foreach (CharDiff.CharRange r in ranges)
+            {
+                if (r.Start > pos)
+                {
+                    target.Inlines.Add(new Run(newText.Substring(pos, r.Start - pos)));
+                }
+
+                target.Inlines.Add(new Run(newText.Substring(r.Start, r.Length))
+                {
+                    Background = LineAddedBrush,
+                });
+                pos = r.Start + r.Length;
+            }
+
+            if (pos < newText.Length)
+            {
+                target.Inlines.Add(new Run(newText.Substring(pos)));
+            }
+        }
+
+        private static Brush LineClassBrush(LineClass cls)
+        {
+            switch (cls)
+            {
+                case LineClass.Added:
+                    return LineAddedBrush;
+                case LineClass.Deleted:
+                    return LineDeletedBrush;
+                case LineClass.Omitted:
+                    return LineOmittedBrush;
+                // R2-2: a Modified line is plain except its changed characters (Run-level).
+                default:
+                    return Brushes.Transparent;
+            }
+        }
+
+        // ── R2-4: progressive pane context (window around the change runs) ──────
+
+        /// <summary>
+        /// R2-4: windows a rendered pane around its change runs — every Added/Deleted/Modified
+        /// line is kept, plus <paramref name="context"/> Context lines either side; each omitted
+        /// stretch collapses to one "N lines hidden" marker. A pane with no change lines at all
+        /// is shown in full (there is nothing to focus the window on). Pure function of the
+        /// rendered lines — no engine involvement.
+        /// </summary>
+        private static List<PaneLine> WindowPaneLines(IReadOnlyList<PaneLine> lines, int context)
+        {
+            if (lines == null || lines.Count == 0)
+            {
+                return new List<PaneLine>();
+            }
+
+            if (context < 0)
+            {
+                context = 0;
+            }
+
+            bool[] keep = new bool[lines.Count];
+            bool anyChange = false;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                if (lines[i].Cls == LineClass.Context)
+                {
+                    continue;
+                }
+
+                anyChange = true;
+                int lo = i > context ? i - context : 0;
+                int hi = i + context < lines.Count - 1 ? i + context : lines.Count - 1;
+                for (int j = lo; j <= hi; j++)
+                {
+                    keep[j] = true;
+                }
+            }
+
+            if (!anyChange)
+            {
+                return new List<PaneLine>(lines); // no changes: show the whole pane
+            }
+
+            var result = new List<PaneLine>(lines.Count);
+            int cursor = 0;
+            while (cursor < lines.Count)
+            {
+                if (keep[cursor])
+                {
+                    result.Add(lines[cursor]);
+                    cursor++;
+                    continue;
+                }
+
+                int end = cursor;
+                while (end < lines.Count && !keep[end])
+                {
+                    end++;
+                }
+                int hidden = end - cursor;
+                result.Add(new PaneLine
+                {
+                    Text = "… " + hidden + (hidden == 1 ? " line" : " lines") + " hidden — click +10 to reveal",
+                    Cls = LineClass.Omitted,
+                });
+                cursor = end;
+            }
+            return result;
+        }
+
+        /// <summary>R2-4: one of the "-10" / "+10" pane-context buttons (Tag = the step).</summary>
+        private Button MakeContextStepButton(string text, int step)
+        {
+            var btn = new Button
+            {
+                Content = text,
+                FontSize = 11,
+                Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(4, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Tag = step.ToString(CultureInfo.InvariantCulture),
+            };
+            btn.Click += PaneContextStep_Click;
+            return btn;
+        }
+
+        /// <summary>
+        /// R2-4: steps the pane context by ±10 (floor 0) and re-renders the pane grid in
+        /// place. The header row (and its label) persists across the rebuild, and no decision
+        /// state is touched — deliberately NOT the item-2a hunk-context combo, which re-diffs
+        /// the CONFLICT element and resets its decisions.
+        /// </summary>
+        private void PaneContextStep_Click(object sender, RoutedEventArgs e)
+        {
+            var btn = sender as Button;
+            if (btn == null || _currentEntry == null)
+            {
+                return;
+            }
+
+            int step;
+            if (!int.TryParse(btn.Tag as string, NumberStyles.Integer, CultureInfo.InvariantCulture, out step))
+            {
+                return;
+            }
+
+            int next = _paneContext + step;
+            if (next < 0)
+            {
+                next = 0;
+            }
+            if (next == _paneContext)
+            {
+                return;
+            }
+
+            _paneContext = next;
+            if (_paneContextLabel != null)
+            {
+                _paneContextLabel.Text = next.ToString(CultureInfo.InvariantCulture);
+            }
+            RebuildPaneGrid(_currentEntry);
         }
 
         private static TextBox MakeReadOnlyPane(string text, double height)
         {
-            return new TextBox
+            var box = new TextBox
             {
                 Text = text ?? "",
-                Height = height,
                 IsReadOnly = true,
                 IsReadOnlyCaretVisible = false,
                 FontFamily = new System.Windows.Media.FontFamily("Consolas"),
@@ -664,20 +1417,41 @@ namespace SlideCreater
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             };
+
+            if (height > 0)
+            {
+                // Fixed height (the hunk cards and source-preview boxes, inside the
+                // scrollable bottom zone).
+                box.Height = height;
+            }
+            else
+            {
+                // Stretch: the parent (the Star pane row) supplies the height —
+                // ui-improvement item 1.
+                box.VerticalAlignment = VerticalAlignment.Stretch;
+            }
+
+            return box;
         }
 
         // ── W5.3: CONFLICT — per-hunk decisions + global controls ─────────────
 
         private void BuildConflictControls(ElementDiff entry, ElementUiState s)
         {
-            List<Hunk> hunks = EffectiveHunks(entry);
+            // ui-improvement item 2a: the displayed hunks honor the selected context window
+            // (default 3 = the engine's own hunks; see MakeContextCombo).
+            List<Hunk> hunks = ActiveHunks(entry, s);
+            ComboBox contextCombo = MakeContextCombo();
 
             if (hunks.Count > 0)
             {
                 AddDetailSection(
                     "Per-hunk decisions",
                     "Tick \"adopt NEW\" on each hunk you want to take from the new run. " +
-                    "All on → Adopt NEW · all off → Keep Current · mixed → Hand-merge (pre-filled below).");
+                    "All on → Adopt NEW · all off → Keep Current · mixed → Hand-merge (pre-filled below). " +
+                    "Context = the lines shown around each change; changing it re-diffs this element " +
+                    "and resets its decisions (higher context merges closer changes into fewer hunks).",
+                    contextCombo);
 
                 foreach (Hunk hunk in hunks)
                 {
@@ -696,16 +1470,33 @@ namespace SlideCreater
             {
                 AddDetailSection(
                     "Per-hunk decisions",
-                    "No hunk data for this element — choose a whole-body decision below.");
+                    "No hunk data for this element — choose a whole-body decision below.",
+                    contextCombo);
             }
 
             var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
             row.Children.Add(MakeDecisionButton("Adopt all (NEW)", delegate { SetMode(entry, s, DecisionMode.AdoptNew); }));
             row.Children.Add(MakeDecisionButton("Keep all (current)", delegate { SetMode(entry, s, DecisionMode.KeepCurrent); }));
             row.Children.Add(MakeDecisionButton("Hand-merge…", delegate { SetMode(entry, s, DecisionMode.HandMerged); }));
-            detailPanel.Children.Add(row);
+            // R2-6: REMOVE is a strategy for CONFLICT too (a user-edited element the new
+            // service dropped — the acceptance is keep / remove / hand-merge). Picking any
+            // content mode above unchecks it (SetMode clears the flag).
+            _removeConflictCb = new CheckBox
+            {
+                Content = "Remove from project",
+                IsChecked = s.RemoveFromProject,
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0),
+                ToolTip = "Delete this element from the project — it will not be in the merged output.",
+            };
+            _removeConflictCb.Checked += delegate { s.RemoveFromProject = true; UpdateDecisionLabel(entry, s); };
+            _removeConflictCb.Unchecked += delegate { s.RemoveFromProject = false; UpdateDecisionLabel(entry, s); };
+            row.Children.Add(_removeConflictCb);
+            detailBottom.Children.Add(row);
 
             _handMergePanel = BuildHandMergePanel(entry, s);
+            detailBottom.Children.Add(_handMergePanel);
             UpdateDecisionLabel(entry, s);
             _handMergePanel.Visibility = s.Mode == DecisionMode.HandMerged ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -762,7 +1553,7 @@ namespace SlideCreater
             stack.Children.Add(header);
             stack.Children.Add(grid);
             card.Child = stack;
-            detailPanel.Children.Add(card);
+            detailBottom.Children.Add(card);
 
             return cb;
         }
@@ -810,6 +1601,94 @@ namespace SlideCreater
             SetMode(entry, s, mode, prefillHandEdit: mode == DecisionMode.HandMerged);
         }
 
+        // ── ui-improvement item 2a: context-window combo ─────────────────────
+
+        /// <summary>
+        /// Builds the "context lines" combo (3 / 10 / 50 / All) for the CONFLICT sections.
+        /// The current selection is restored from <see cref="_contextLines"/>; the handler is
+        /// wired AFTER the selection so the restore cannot re-enter (and
+        /// <see cref="_suppressContextEvent"/> guards the rebuild path anyway).
+        /// </summary>
+        private ComboBox MakeContextCombo()
+        {
+            var combo = new ComboBox
+            {
+                FontSize = 11,
+                MinWidth = 80,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            foreach (string item in new[] { "3", "10", "50", "All" })
+            {
+                combo.Items.Add(item);
+            }
+
+            combo.SelectedItem = _contextLines == AllContextLines
+                ? "All"
+                : _contextLines.ToString(CultureInfo.InvariantCulture);
+
+            combo.SelectionChanged += ContextCombo_SelectionChanged;
+            return combo;
+        }
+
+        /// <summary>
+        /// Re-diffs the current CONFLICT element with the picked context window and resets its
+        /// decisions (documented choice, R19): the context window changes the hunk boundaries —
+        /// close changes merge at higher context — so the stored <c>HunkAdopt</c> positions no
+        /// longer map onto the displayed hunks. The state goes back to Auto (the decision label
+        /// and the checkboxes visibly re-render), and the hand-merge prefill is re-derived from
+        /// the *displayed* hunks the next time it is requested.
+        /// </summary>
+        private void ContextCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_suppressContextEvent || _currentEntry == null)
+            {
+                return;
+            }
+
+            ComboBox combo = sender as ComboBox;
+            if (combo == null || combo.SelectedItem == null)
+            {
+                return;
+            }
+
+            string label = combo.SelectedItem.ToString();
+            int ctx;
+            if (string.Equals(label, "All", StringComparison.Ordinal))
+            {
+                ctx = AllContextLines;
+            }
+            else if (!int.TryParse(label, NumberStyles.None, CultureInfo.InvariantCulture, out ctx))
+            {
+                return;
+            }
+
+            if (ctx == _contextLines)
+            {
+                return;
+            }
+
+            _contextLines = ctx;
+
+            ElementDiff entry = _currentEntry;
+            ElementUiState s = StateFor(entry);
+
+            List<Hunk> hunks = ctx == LineDiff.DefaultContext
+                ? EffectiveHunks(entry)
+                : LineDiff.Diff(entry.CurrentText ?? "", entry.NewText ?? "", ctx);
+
+            // Reset: Auto + fresh (all-off) hunk state, sized to the NEW hunk list.
+            s.Hunks = ctx == LineDiff.DefaultContext ? null : hunks;
+            s.Mode = DecisionMode.Auto;
+            s.HandEdit = null;
+            s.HunkAdopt = new bool[hunks.Count];
+
+            _suppressContextEvent = true;
+            BuildDetail(entry);
+            _suppressContextEvent = false;
+        }
+
         // ── W5.3: GENERATED_UPDATED controls ──────────────────────────────────
 
         private void BuildGeneratedControls(ElementDiff entry, ElementUiState s)
@@ -823,9 +1702,10 @@ namespace SlideCreater
             row.Children.Add(MakeDecisionButton("Adopt NEW", delegate { SetMode(entry, s, DecisionMode.AdoptNew); }));
             row.Children.Add(MakeDecisionButton("Keep current", delegate { SetMode(entry, s, DecisionMode.KeepCurrent); }));
             row.Children.Add(MakeDecisionButton("Hand-merge…", delegate { SetMode(entry, s, DecisionMode.HandMerged); }));
-            detailPanel.Children.Add(row);
+            detailBottom.Children.Add(row);
 
             _handMergePanel = BuildHandMergePanel(entry, s);
+            detailBottom.Children.Add(_handMergePanel);
             UpdateDecisionLabel(entry, s);
             _handMergePanel.Visibility = s.Mode == DecisionMode.HandMerged ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -908,14 +1788,15 @@ namespace SlideCreater
             };
             cb.Checked += delegate { s.AddToProject = true; UpdateDecisionLabel(entry, s); };
             cb.Unchecked += delegate { s.AddToProject = false; UpdateDecisionLabel(entry, s); };
-            detailPanel.Children.Add(cb);
+            detailBottom.Children.Add(cb);
         }
 
         private void BuildRemovedControl(ElementDiff entry, ElementUiState s)
         {
             AddDetailSection(
                 "Decision",
-                "This element was removed from the source. Keep it in the project as-is, or remove it.");
+                "This element was removed from the source and you did not edit it — it is " +
+                "removed from the project by default (R2-6). Uncheck to keep it in the project as-is.");
 
             var cb = new CheckBox
             {
@@ -926,7 +1807,7 @@ namespace SlideCreater
             };
             cb.Checked += delegate { s.RemoveFromProject = true; UpdateDecisionLabel(entry, s); };
             cb.Unchecked += delegate { s.RemoveFromProject = false; UpdateDecisionLabel(entry, s); };
-            detailPanel.Children.Add(cb);
+            detailBottom.Children.Add(cb);
         }
 
         // ── W5.3: shared decision plumbing ────────────────────────────────────
@@ -934,6 +1815,14 @@ namespace SlideCreater
         private void SetMode(ElementDiff entry, ElementUiState s, DecisionMode mode, bool prefillHandEdit = false)
         {
             s.Mode = mode;
+
+            // R2-6: picking a content strategy cancels "Remove from project" — the user is
+            // deciding how to keep the element. (Unchecking fires the handler, which
+            // clears the flag and refreshes the decision label.)
+            if (s.RemoveFromProject && _removeConflictCb != null)
+            {
+                _removeConflictCb.IsChecked = false;
+            }
 
             if (mode == DecisionMode.HandMerged)
             {
@@ -1004,6 +1893,11 @@ namespace SlideCreater
             {
                 text = "Decision: keep your edit (the new run made no change here) — display only";
             }
+            else if (cls == ChunkClassification.CONFLICT && s.RemoveFromProject)
+            {
+                // R2-6: the "Remove from project" checkbox wins over the content mode.
+                text = "Decision: REMOVE from project — the element will not be in the merged output";
+            }
             else
             {
                 switch (s.Mode)
@@ -1058,18 +1952,46 @@ namespace SlideCreater
             return b;
         }
 
-        private void AddDetailSection(string title, string note)
+        /// <summary>
+        /// Adds a titled section header to the bottom detail zone. <paramref name="trailing"/>
+        /// (optional, ui-improvement item 2a) sits on the title row, right-aligned — the
+        /// context combo lives there for the CONFLICT sections.
+        /// </summary>
+        private void AddDetailSection(string title, string note, FrameworkElement trailing = null)
         {
-            detailPanel.Children.Add(new TextBlock
+            if (trailing == null)
             {
-                Text = title,
-                FontSize = 12,
-                FontWeight = FontWeights.Bold,
-                Margin = new Thickness(0, 10, 0, 2),
-            });
+                detailBottom.Children.Add(new TextBlock
+                {
+                    Text = title,
+                    FontSize = 12,
+                    FontWeight = FontWeights.Bold,
+                    Margin = new Thickness(0, 10, 0, 2),
+                });
+            }
+            else
+            {
+                var row = new Grid
+                {
+                    Margin = new Thickness(0, 10, 0, 2),
+                };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                Grid.SetColumn(trailing, 1);
+                row.Children.Add(trailing);
+                row.Children.Add(new TextBlock
+                {
+                    Text = title,
+                    FontSize = 12,
+                    FontWeight = FontWeights.Bold,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                detailBottom.Children.Add(row);
+            }
             if (note != null && note != "")
             {
-                detailPanel.Children.Add(new TextBlock
+                detailBottom.Children.Add(new TextBlock
                 {
                     Text = note,
                     FontSize = 11,
@@ -1082,7 +2004,7 @@ namespace SlideCreater
 
         private void AddDetailChip(string text)
         {
-            detailPanel.Children.Add(new Border
+            topPanel.Children.Add(new Border
             {
                 Background = new SolidColorBrush(Color.FromRgb(0xFF, 0xF3, 0xE0)),
                 BorderBrush = new SolidColorBrush(Color.FromRgb(0xE0, 0xC0, 0x80)),
@@ -1145,7 +2067,7 @@ namespace SlideCreater
 
             foreach (AssetRowInfo row in rows)
             {
-                detailPanel.Children.Add(MakeAssetRow(row));
+                detailBottom.Children.Add(MakeAssetRow(row));
             }
         }
 
@@ -1225,7 +2147,16 @@ namespace SlideCreater
             ImageSource src = ThumbImageFor(info.Name, info.Status);
             if (src != null)
             {
-                thumb.Child = new Image { Source = src, Stretch = Stretch.Uniform };
+                var img = new Image { Source = src, Stretch = Stretch.Uniform };
+
+                // R2-3: hover = magnifier cursor, click = the shared preview window —
+                // handlers on the 28×28 Border so the whole cell is live (the "?"
+                // placeholder below gets neither). Tag = the asset name (toggle key).
+                thumb.Tag = info.Name;
+                thumb.MouseEnter += Thumb_MouseEnter;
+                thumb.MouseLeave += Thumb_MouseLeave;
+                thumb.MouseLeftButtonUp += Thumb_Click;
+                thumb.Child = img;
             }
             else
             {
@@ -1265,6 +2196,175 @@ namespace SlideCreater
             grid.Children.Add(status);
 
             return grid;
+        }
+
+        // ── R2-3: magnifier cursor + click-to-preview for the asset thumbnails ───────
+        // (Replaces ui-improvement item 3's flaky 300ms hover popup.) Hovering a real
+        // thumbnail shows the magnifying-glass cursor (Cursors\magnifier.cur, the
+        // click-to-preview affordance); leaving restores the default arrow. Clicking
+        // opens ONE shared non-modal window (Owner = this, default 700x560, freely
+        // resizable) with the image filling it; clicking the same thumbnail again, Esc,
+        // X, or switching element dismisses it. The ? placeholder gets no cursor
+        // change and no click action.
+        // The window is a real (non-modal) window, so it can never sit over the list
+        // to eat scroll-wheel events, and the diff window stays fully usable.
+
+        /// <summary>
+        /// R2-3: the magnifying-glass cursor (the "click to preview" affordance). Loaded
+        /// once from the pack resource <c>Cursors\magnifier.cur</c>; falls back to the
+        /// standard hand cursor if the asset is ever missing (the plan's documented
+        /// substitute).
+        /// </summary>
+        private static Cursor MagnifierCursor
+        {
+            get
+            {
+                if (_magnifierCursor == null)
+                {
+                    try
+                    {
+                        // The Cursor constructor fully loads the bytes into a native
+                        // HCURSOR, so the resource stream can be left to the GC.
+                        StreamResourceInfo info = Application.GetResourceStream(
+                            new Uri("pack://application:,,,/Cursors/magnifier.cur"));
+                        _magnifierCursor = (info != null) ? new Cursor(info.Stream) : Cursors.Hand;
+                    }
+                    catch
+                    {
+                        _magnifierCursor = Cursors.Hand;
+                    }
+                }
+
+                return _magnifierCursor;
+            }
+        }
+
+        private static Cursor _magnifierCursor;
+
+        private void Thumb_MouseEnter(object sender, MouseEventArgs e)
+        {
+            FrameworkElement fe = sender as FrameworkElement;
+            if (fe != null)
+            {
+                fe.Cursor = MagnifierCursor;
+            }
+        }
+
+        private void Thumb_MouseLeave(object sender, MouseEventArgs e)
+        {
+            FrameworkElement fe = sender as FrameworkElement;
+            if (fe != null)
+            {
+                fe.Cursor = null; // restore the default arrow
+            }
+        }
+
+        private void Thumb_Click(object sender, MouseButtonEventArgs e)
+        {
+            Border thumb = sender as Border;
+            Image img = (thumb != null) ? (thumb.Child as Image) : null;
+            ImageSource src = (img != null) ? img.Source : null;
+            string name = (thumb != null) ? (thumb.Tag as string) : null;
+            if (src == null || name == null)
+            {
+                return;
+            }
+
+            // Toggle: the same thumbnail clicked again closes the preview (plan R2-3:
+            // dismissed by clicking again). Any other thumbnail refreshes the window.
+            if (_assetPreview != null
+                && string.Equals(_assetPreviewName, name, StringComparison.OrdinalIgnoreCase)
+                && _assetPreviewSource == src)
+            {
+                CloseAssetPreview();
+                return;
+            }
+
+            ShowAssetPreview(src, name);
+        }
+
+        /// <summary>
+        /// R2-3: shows the asset in the shared non-modal preview window (created once,
+        /// then refreshed in place). Caption = the asset name; the image fills the rest
+        /// (Stretch = Uniform) up to the window size.
+        /// </summary>
+        private void ShowAssetPreview(ImageSource source, string name)
+        {
+            if (_assetPreview == null)
+            {
+                _assetPreview = new Window
+                {
+                    Owner = this, // non-modal; the diff window stays usable
+                    ShowInTaskbar = false,
+                    WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                    ResizeMode = ResizeMode.CanResize,
+                    MinWidth = 320,
+                    MinHeight = 240,
+                    Width = 700,
+                    Height = 560,
+                    Background = new SolidColorBrush(Color.FromRgb(0xF0, 0xF0, 0xF0)),
+                };
+                _assetPreview.PreviewKeyDown += AssetPreview_KeyDown;
+                _assetPreview.Closed += delegate
+                {
+                    _assetPreview = null;
+                    _assetPreviewName = null;
+                    _assetPreviewSource = null;
+                };
+            }
+
+            _assetPreview.Title = "Asset preview - " + name;
+
+            var panel = new DockPanel();
+            var caption = new TextBlock
+            {
+                Text = name,
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(10, 8, 10, 4),
+            };
+            DockPanel.SetDock(caption, Dock.Top);
+            panel.Children.Add(caption);
+            panel.Children.Add(new Image
+            {
+                Source = source,
+                Stretch = Stretch.Uniform,
+                Margin = new Thickness(10),
+            });
+            _assetPreview.Content = panel;
+
+            _assetPreviewName = name;
+            _assetPreviewSource = source;
+
+            if (!_assetPreview.IsLoaded)
+            {
+                _assetPreview.Show();
+            }
+            else
+            {
+                _assetPreview.Activate();
+            }
+        }
+
+        private void AssetPreview_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape)
+            {
+                CloseAssetPreview();
+                e.Handled = true;
+            }
+        }
+
+        private void CloseAssetPreview()
+        {
+            if (_assetPreview != null)
+            {
+                _assetPreview.Close(); // the Closed handler clears the fields
+            }
+
+            _assetPreview = null;
+            _assetPreviewName = null;
+            _assetPreviewSource = null;
         }
 
         private ImageSource ThumbImageFor(string name, string status)
@@ -1353,61 +2453,305 @@ namespace SlideCreater
             return new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60));
         }
 
-        // ── W5.4: source-HTML preview ─────────────────────────────────────────
+        // ── W5.4: source-HTML preview (R2-5: the rendered view is the MAIN display) ─────
 
-        private void BuildSourceHtmlPanel(ElementDiff entry)
+        /// <summary>
+        /// R2-5: the rendered source-HTML preview (NEW | BASE side-by-side) — the main display
+        /// of the selected element's source HTML, visible as soon as a row is selected. One
+        /// persistent WebView2 in previewHost (created lazily; the first
+        /// <see cref="Microsoft.Web.WebView2.Wpf.WebView2.EnsureCoreWebView2Async"/> is awaited
+        /// before the first navigation, and <c>_previewGen</c> guards a slow init against a
+        /// later selection); each selection rebuilds the same page as "Open in browser…" and
+        /// navigates a temp file:// page (the wizard's pattern — file:// stylesheet
+        /// subresources), or the string when the temp write fails. WebView2 runtime missing →
+        /// a read-only raw view in the host instead.
+        /// </summary>
+        private async void RefreshPreview(ElementDiff entry)
         {
-            ImportChunk chunk = entry.Chunk;
-            if (chunk == null)
+            int gen = ++_previewGen;
+
+            ImportChunk chunk = entry == null ? null : entry.Chunk;
+            string newHtml = chunk == null ? "" : FullNewHtml(chunk);
+            string newPreview = chunk == null ? "" : (chunk.SourceHtmlPreview ?? "");
+            string basePreview = chunk == null ? "" : LookupBasePreview(chunk);
+
+            // Back the zone's two buttons for this selection (the raw-debug window prefers the
+            // full markup when it serializes; the browser window keeps the stored previews).
+            _previewHtmlNew = newHtml;
+            _previewStoredNew = newPreview;
+            _previewBaseRaw = basePreview;
+
+            bool hasAny = newHtml != "" || newPreview != "" || basePreview != "";
+
+            txtPreviewTitle.Text = "Source HTML — rendered (NEW | BASE)";
+            btnPreviewRaw.IsEnabled = hasAny;
+            btnPreviewBrowser.IsEnabled = hasAny;
+
+            if (!hasAny)
+            {
+                txtPreviewStatus.Text = "No source HTML stored for this element.";
+                ShowPreviewPlaceholder(
+                    "No source HTML stored for this element — the parser did not capture markup " +
+                    "for it (or this element is not HTML).");
+                return;
+            }
+
+            txtPreviewStatus.Text = "";
+
+            if (!_previewBroken)
+            {
+                if (_previewView == null)
+                {
+                    try
+                    {
+                        _previewView = new WebView2();
+                    }
+                    catch
+                    {
+                        _previewView = null;
+                    }
+                }
+
+                if (_previewView != null)
+                {
+                    try
+                    {
+                        await _previewView.EnsureCoreWebView2Async();
+                    }
+                    catch
+                    {
+                        // Runtime missing — the host keeps a read-only raw view instead.
+                        _previewBroken = true;
+                        _previewView = null;
+                    }
+                }
+            }
+
+            if (gen != _previewGen)
             {
                 return;
             }
 
-            string newPreview = chunk.SourceHtmlPreview ?? "";
-            string basePreview = LookupBasePreview(chunk);
+            if (_previewView == null)
+            {
+                ShowPreviewFallback(newHtml, newPreview, basePreview);
+                return;
+            }
 
-            if (newPreview == "" && basePreview == "")
+            // Re-attach the view when a placeholder/fallback currently owns the host.
+            bool inHost = false;
+            foreach (UIElement child in previewHost.Children)
+            {
+                if (child == _previewView)
+                {
+                    inHost = true;
+                    break;
+                }
+            }
+
+            if (!inHost)
+            {
+                previewHost.Children.Clear();
+                previewHost.Children.Add(_previewView);
+            }
+
+            _previewView.Visibility = Visibility.Visible;
+
+            string page = BuildPreviewPage(newHtml, newPreview, basePreview, PreviewCssFiles());
+
+            string tmpFile = null;
+            try
+            {
+                if (_previewTempPage == null)
+                {
+                    _previewTempPage = Path.Combine(
+                        Path.GetTempPath(),
+                        "lsbreimportdiff-main-" + Guid.NewGuid().ToString("N") + ".html");
+                }
+
+                File.WriteAllText(_previewTempPage, page);
+                tmpFile = _previewTempPage;
+            }
+            catch
+            {
+                // Temp write failed — the string navigation below is the fallback.
+            }
+
+            if (tmpFile != null)
+            {
+                _previewView.Source = new Uri(tmpFile);
+            }
+            else
+            {
+                _previewView.NavigateToString(page);
+            }
+        }
+
+        /// <summary>
+        /// R2-5: the host placeholder for elements with no stored source HTML (the zone stays
+        /// visible so the layout is stable; the buttons disable instead).
+        /// </summary>
+        private void ShowPreviewPlaceholder(string text)
+        {
+            if (_previewView != null)
+            {
+                _previewView.Visibility = Visibility.Collapsed;
+            }
+
+            previewHost.Children.Clear();
+            previewHost.Children.Add(new TextBlock
+            {
+                Text = text,
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x77, 0x77, 0x77)),
+                Margin = new Thickness(8),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+
+        /// <summary>
+        /// R2-5: WebView2 unavailable (no runtime, or init failed) — the host keeps a
+        /// read-only raw-markup view instead (the same fallback the "Open in browser…" window
+        /// uses). The raw-debug window keeps working (plain WPF).
+        /// </summary>
+        private void ShowPreviewFallback(string newHtml, string newPreview, string basePreview)
+        {
+            previewHost.Children.Clear();
+
+            string text = "WebView2 is unavailable on this machine — raw HTML below.\n\n"
+                           + (newHtml == "" ? newPreview : newHtml);
+            if (basePreview != "")
+            {
+                text += "\n\n— BASE (snapshot) —\n\n" + basePreview;
+            }
+
+            previewHost.Children.Add(new TextBox
+            {
+                Text = text,
+                IsReadOnly = true,
+                AcceptsReturn = true,
+                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                FontSize = 11,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                BorderThickness = new Thickness(0),
+                Background = Brushes.White,
+            });
+        }
+
+        /// <summary>
+        /// R2-5: "View raw (debug)…" — the raw markup of the current selection (the old
+        /// bottom-zone raw panes, now a non-modal debug window; plain WPF, so it works even
+        /// when the WebView2 runtime is missing).
+        /// </summary>
+        private void PreviewRaw_Click(object sender, RoutedEventArgs e)
+        {
+            string newRaw = _previewHtmlNew != "" ? _previewHtmlNew : (_previewStoredNew ?? "");
+            string baseRaw = _previewBaseRaw ?? "";
+            if (newRaw == "" && baseRaw == "")
             {
                 return;
             }
 
-            AddDetailSection(
-                "Source HTML",
-                "The HTML the source page contained for this element (the truncated previews the " +
-                "parser stored) — shown as raw markup.");
+            var w = new Window
+            {
+                Title = "Source HTML — raw markup (debug)",
+                Width = 900,
+                Height = 560,
+                Owner = this,
+                ShowInTaskbar = false,
+            };
 
-            var grid = new Grid { Margin = new Thickness(0, 2, 0, 6) };
+            var grid = new Grid { Margin = new Thickness(12) };
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             var left = new StackPanel();
             left.Children.Add(new TextBlock
             {
-                Text = "NEW (this run)",
+                Text = "NEW (this run) — full element markup",
                 FontSize = 10,
                 FontWeight = FontWeights.Bold,
                 Margin = new Thickness(0, 0, 0, 2),
             });
-            left.Children.Add(MakeReadOnlyPane(newPreview == "" ? "(no preview stored by the parser)" : newPreview, 100));
+            left.Children.Add(MakeReadOnlyPane(newRaw == "" ? "(no markup stored by the parser)" : newRaw, 420));
             Grid.SetColumn(left, 0);
             grid.Children.Add(left);
 
             var right = new StackPanel { Margin = new Thickness(6, 0, 0, 0) };
             right.Children.Add(new TextBlock
             {
-                Text = "BASE (snapshot)",
+                Text = "BASE (snapshot) — stored preview",
                 FontSize = 10,
                 FontWeight = FontWeights.Bold,
                 Margin = new Thickness(0, 0, 0, 2),
             });
-            right.Children.Add(MakeReadOnlyPane(basePreview == "" ? "(no preview stored by the parser)" : basePreview, 100));
+            right.Children.Add(MakeReadOnlyPane(baseRaw == "" ? "(no preview stored by the parser)" : baseRaw, 420));
             Grid.SetColumn(right, 1);
             grid.Children.Add(right);
 
-            detailPanel.Children.Add(grid);
+            w.Content = grid;
+            w.Show();
+        }
 
-            detailPanel.Children.Add(
-                MakeDecisionButton("Open in browser…", delegate { ShowHtmlInBrowser(newPreview, basePreview); }));
+        /// <summary>
+        /// R2-5: "Open in browser…" — the standalone rendered window (ui-improvement item 4),
+        /// unchanged from the old bottom-zone button; it renders the same page as the main
+        /// display (side-by-side now).
+        /// </summary>
+        private void PreviewBrowser_Click(object sender, RoutedEventArgs e)
+        {
+            ShowHtmlInBrowser(_previewHtmlNew ?? "", _previewStoredNew ?? "", _previewBaseRaw ?? "");
+        }
+
+        /// <summary>
+        /// R2-5: the sidecar CSS copies, cached for the window's lifetime — the preview page
+        /// is rebuilt per selection but the stylesheet subresources are the same files, so
+        /// copy them once (cleanup happens in <see cref="Preview_Closing"/>).
+        /// </summary>
+        private List<string> PreviewCssFiles()
+        {
+            if (_previewCssFiles == null)
+            {
+                _previewCssFiles = CollectCssFiles();
+            }
+
+            return _previewCssFiles;
+        }
+
+        /// <summary>R2-5: delete the preview's temp page and CSS copies (best effort).</summary>
+        private void Preview_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            try
+            {
+                if (_previewTempPage != null && File.Exists(_previewTempPage))
+                {
+                    File.Delete(_previewTempPage);
+                }
+            }
+            catch
+            {
+                // Best effort.
+            }
+
+            if (_previewCssFiles != null)
+            {
+                foreach (string css in _previewCssFiles)
+                {
+                    try
+                    {
+                        if (File.Exists(css))
+                        {
+                            File.Delete(css);
+                        }
+                    }
+                    catch
+                    {
+                        // Best effort.
+                    }
+                }
+            }
         }
 
         private string LookupBasePreview(ImportChunk chunk)
@@ -1451,9 +2795,97 @@ namespace SlideCreater
             return match.SourceHtml.PreviewHtml ?? "";
         }
 
-        private void ShowHtmlInBrowser(string newPreview, string basePreview)
+        /// <summary>
+        /// Item 4 (R2-5: side-by-side now): the rendered source-HTML page — the full NEW-side
+        /// element HTML and the BASE-side stored preview in two columns, each styled with the
+        /// service's sidecar CSS (copied next to the temp page, the wizard's pattern) and with
+        /// a raw-markup debug section under <c>&lt;details&gt;</c>. Shared by the main display
+        /// (<see cref="RefreshPreview"/>) and the standalone "Open in browser…" window.
+        /// </summary>
+        private static string BuildPreviewPage(
+            string newHtml,
+            string newRaw,
+            string baseRaw,
+            List<string> cssFiles)
         {
-            string page = BuildPreviewPage(newPreview, basePreview);
+            // R2-5: side-by-side NEW | BASE (the main display). The element markup is inlined
+            // live — the Import Debugger's precedent (untrusted local HTML in a WebView2 page
+            // is an accepted trade-off); the raw-markup debug sections stay escaped under
+            // <details> per column.
+            var sb = new StringBuilder();
+            sb.AppendLine("<!DOCTYPE html>");
+            sb.AppendLine("<html><head><meta charset=\"utf-8\">");
+            sb.AppendLine("<title>Source HTML — rendered (NEW | BASE)</title>");
+            sb.AppendLine("<style>");
+            sb.AppendLine("body { font-family: system-ui, sans-serif; margin: 12px; }");
+            sb.AppendLine("h2 { font-size: 14px; margin: 0 0 6px 0; }");
+            sb.AppendLine(".cols { display: flex; gap: 12px; align-items: flex-start; }");
+            sb.AppendLine(".col { flex: 1 1 0; min-width: 0; }");
+            sb.AppendLine(".shell { border: 1px solid #bbb; border-radius: 4px; padding: 10px;");
+            sb.AppendLine("        max-height: 420px; overflow: auto; background: #fff; }");
+            sb.AppendLine("pre { white-space: pre-wrap; word-break: break-word; background: #f6f6f6;");
+            sb.AppendLine("     border: 1px solid #ddd; border-radius: 4px; padding: 10px;");
+            sb.AppendLine("     font-family: Consolas, monospace; font-size: 12px; }");
+            sb.AppendLine("details { margin: 8px 0 16px 0; }");
+            sb.AppendLine("summary { cursor: pointer; font-size: 12px; color: #555; }");
+            sb.AppendLine(".none { color: #888; }");
+            sb.AppendLine("</style>");
+            foreach (string css in cssFiles)
+            {
+                sb.AppendLine("<link rel=\"stylesheet\" href=\""
+                    + new Uri(Path.GetFullPath(css)).AbsoluteUri + "\">");
+            }
+            sb.AppendLine("</head><body>");
+
+            sb.AppendLine("<div class=\"cols\">");
+
+            sb.AppendLine("<div class=\"col\">");
+            sb.AppendLine("<h2>NEW (this run) — rendered</h2>");
+            if (newHtml == "")
+            {
+                sb.AppendLine("<p class=\"none\">(no HTML available for this element)</p>");
+            }
+            else
+            {
+                sb.AppendLine("<div class=\"shell\">" + newHtml + "</div>");
+            }
+
+            if (newRaw != "" && newRaw != newHtml)
+            {
+                sb.AppendLine("<details><summary>NEW — raw markup (truncated preview as stored)</summary>");
+                sb.AppendLine("<pre>" + System.Net.WebUtility.HtmlEncode(newRaw) + "</pre></details>");
+            }
+            sb.AppendLine("</div>");
+
+            sb.AppendLine("<div class=\"col\">");
+            sb.AppendLine("<h2>BASE (snapshot) — rendered</h2>");
+            if (baseRaw == "")
+            {
+                sb.AppendLine("<p class=\"none\">(no preview stored by the parser)</p>");
+            }
+            else
+            {
+                sb.AppendLine("<div class=\"shell\">" + baseRaw + "</div>");
+            }
+            sb.AppendLine("</div>");
+
+            sb.AppendLine("</div>");
+            sb.AppendLine("</body></html>");
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Item 4: the standalone "Open in browser…" window — the same rendered page as the
+        /// main display, in its own WebView2 window (R2-5 kept the window; it now renders
+        /// side-by-side like the main display). Navigates a real temp file:// page (a bare
+        /// NavigateToString can't load file:// stylesheet subresources reliably); falls back
+        /// to NavigateToString if the temp write fails, and to a read-only TextBox if the
+        /// WebView2 runtime is missing.
+        /// </summary>
+        private void ShowHtmlInBrowser(string newHtml, string newRaw, string baseRaw)
+        {
+            List<string> cssFiles = CollectCssFiles();
+            string page = BuildPreviewPage(newHtml, newRaw, baseRaw, cssFiles);
 
             var w = new Window
             {
@@ -1466,6 +2898,29 @@ namespace SlideCreater
 
             var view = new WebView2();
             w.Content = view;
+
+            // Item 4: the stylesheet <link>s are file:// subresources of the page — from a real
+            // temp page file they resolve (the wizard's approach); a bare NavigateToString can't
+            // load them reliably. A failed write just degrades to the string navigation.
+            string tmpFile = null;
+            try
+            {
+                tmpFile = Path.Combine(
+                    Path.GetTempPath(),
+                    "lsbreimportdiff-" + Guid.NewGuid().ToString("N") + ".html");
+                File.WriteAllText(tmpFile, page);
+            }
+            catch
+            {
+                tmpFile = null;
+            }
+
+            List<string> tempFiles = new List<string>();
+            if (tmpFile != null)
+            {
+                tempFiles.Add(tmpFile);
+            }
+            tempFiles.AddRange(cssFiles);
 
             bool disposed = false;
             w.Closed += delegate
@@ -1481,6 +2936,19 @@ namespace SlideCreater
                     {
                         // Already gone.
                     }
+
+                    // Best effort — the page is closed, so nothing is reading the copies any more.
+                    foreach (string f in tempFiles)
+                    {
+                        try
+                        {
+                            File.Delete(f);
+                        }
+                        catch
+                        {
+                            // Still locked — the OS temp cleanup takes it eventually.
+                        }
+                    }
                 }
             };
 
@@ -1495,7 +2963,14 @@ namespace SlideCreater
                     await Dispatcher.InvokeAsync(async delegate
                     {
                         await view.EnsureCoreWebView2Async();
-                        view.NavigateToString(page);
+                        if (tmpFile != null)
+                        {
+                            view.Source = new Uri(tmpFile);
+                        }
+                        else
+                        {
+                            view.NavigateToString(page);
+                        }
                     });
                 }
                 catch
@@ -1517,42 +2992,72 @@ namespace SlideCreater
             });
         }
 
-        private static string BuildPreviewPage(string newPreview, string basePreview)
+        /// <summary>
+        /// Item 4: the full NEW-side HTML for the rendered preview — the live element's
+        /// <c>OuterHtml</c> when it serializes (the complete element, not the parser's truncated
+        /// preview); falls back to the stored preview when it can't.
+        /// </summary>
+        private static string FullNewHtml(ImportChunk chunk)
         {
-            // The previews are untrusted web-page HTML — escape and display as raw markup, never
-            // render them live (they could carry scripts).
-            var sb = new StringBuilder();
-            sb.AppendLine("<!DOCTYPE html>");
-            sb.AppendLine("<html><head><meta charset=\"utf-8\">");
-            sb.AppendLine("<title>Source HTML — diff preview</title>");
-            sb.AppendLine("<style>");
-            sb.AppendLine("body { font-family: system-ui, sans-serif; margin: 16px; }");
-            sb.AppendLine("h2 { font-size: 16px; margin: 18px 0 6px 0; }");
-            sb.AppendLine("pre { white-space: pre-wrap; word-break: break-word; background: #f6f6f6;");
-            sb.AppendLine("     border: 1px solid #ddd; border-radius: 4px; padding: 10px;");
-            sb.AppendLine("     font-family: Consolas, monospace; font-size: 12px; }");
-            sb.AppendLine(".none { color: #888; }");
-            sb.AppendLine("</style></head><body>");
-            sb.AppendLine("<h2>NEW (this run)</h2>");
-            if (newPreview == "")
+            try
             {
-                sb.AppendLine("<p class=\"none\">(no preview stored by the parser)</p>");
+                if (chunk.Source != null)
+                {
+                    string html = chunk.Source.OuterHtml;
+                    if (!string.IsNullOrEmpty(html))
+                    {
+                        return html;
+                    }
+                }
             }
-            else
+            catch
             {
-                sb.AppendLine("<pre>" + System.Net.WebUtility.HtmlEncode(newPreview) + "</pre>");
+                // Serialization can throw on exotic trees — the stored preview is the fallback.
             }
-            sb.AppendLine("<h2>BASE (snapshot)</h2>");
-            if (basePreview == "")
+
+            return chunk.SourceHtmlPreview ?? "";
+        }
+
+        /// <summary>
+        /// Item 4: collect the Chrome-save sidecar stylesheets (<c>&lt;service&gt;_files/*.css</c>)
+        /// for the source file and copy each to a unique temp path — the wizard's pattern
+        /// (<c>LSBImportWizardUI.LoadAndBuild</c>): the temp copies sit next to the temp preview
+        /// page, so the file:// stylesheet links resolve. Any failure is swallowed: an unstyled
+        /// preview is a valid acceptance outcome.
+        /// </summary>
+        private List<string> CollectCssFiles()
+        {
+            List<string> cssFiles = new List<string>();
+
+            if (_sourceHtmlPath == null)
             {
-                sb.AppendLine("<p class=\"none\">(no preview stored by the parser)</p>");
+                return cssFiles;
             }
-            else
+
+            try
             {
-                sb.AppendLine("<pre>" + System.Net.WebUtility.HtmlEncode(basePreview) + "</pre>");
+                string dir = Path.Combine(
+                    Path.GetDirectoryName(_sourceHtmlPath) ?? "",
+                    Path.GetFileNameWithoutExtension(_sourceHtmlPath) + "_files");
+
+                if (Directory.Exists(dir))
+                {
+                    foreach (string file in Directory.GetFiles(dir, "*.css", SearchOption.TopDirectoryOnly))
+                    {
+                        string tmp = Path.Combine(
+                            Path.GetTempPath(),
+                            "lsbreimportdiff-" + Guid.NewGuid().ToString("N") + ".css");
+                        File.Copy(file, tmp, true);
+                        cssFiles.Add(tmp);
+                    }
+                }
             }
-            sb.AppendLine("</body></html>");
-            return sb.ToString();
+            catch
+            {
+                // Unreadable folder / locked file — the preview just renders unstyled.
+            }
+
+            return cssFiles;
         }
 
         // ── W5.3: state + decision materialization ────────────────────────────
@@ -1567,6 +3072,9 @@ namespace SlideCreater
 
             s = new ElementUiState();
             s.HunkAdopt = new bool[EffectiveHunks(entry).Count];
+            // R2-6: REMOVE is the default only for unedited dropped elements (REMOVED);
+            // a user-edited dropped element is a CONFLICT and keeps its KeepCurrent default.
+            s.RemoveFromProject = entry.Classification == ChunkClassification.REMOVED;
             _uiState[entry] = s;
             return s;
         }
@@ -1600,6 +3108,17 @@ namespace SlideCreater
             return new List<Hunk>();
         }
 
+        /// <summary>
+        /// The hunks the detail pane currently shows (ui-improvement item 2a): the
+        /// context re-diff stored in <see cref="ElementUiState.Hunks"/> when the user picked
+        /// a non-default window, otherwise the engine's default-context hunks
+        /// (<see cref="EffectiveHunks"/>).
+        /// </summary>
+        private static List<Hunk> ActiveHunks(ElementDiff entry, ElementUiState s)
+        {
+            return s != null && s.Hunks != null ? s.Hunks : EffectiveHunks(entry);
+        }
+
         private static int CountLines(string text)
         {
             if (string.IsNullOrEmpty(text))
@@ -1627,7 +3146,10 @@ namespace SlideCreater
 
         private static string ComposeHandMerged(ElementDiff entry, ElementUiState s)
         {
-            List<Hunk> hunks = EffectiveHunks(entry);
+            // ui-improvement item 2a: the prefill must follow the hunks that are *displayed*
+            // (a context re-diff changes hunk boundaries, so the stored HunkAdopt positions
+            // only map onto ActiveHunks).
+            List<Hunk> hunks = ActiveHunks(entry, s);
             if (hunks.Count == 0)
             {
                 return entry.CurrentText ?? "";
@@ -1718,8 +3240,10 @@ namespace SlideCreater
 
                 case ChunkClassification.USER_EDITED:
                 case ChunkClassification.CONFLICT:
-                case ChunkClassification.REMOVED:
                     return ChunkDecision.KeepCurrent;
+
+                case ChunkClassification.REMOVED:
+                    return ChunkDecision.Delete; // R2-6: unedited removed elements default to REMOVE
 
                 default:
                     return ChunkDecision.Default;
@@ -1755,7 +3279,9 @@ namespace SlideCreater
                         break;
 
                     case ChunkClassification.REMOVED:
-                        entry.Decision = s != null && s.RemoveFromProject
+                        // R2-6: default is REMOVE (Delete); unchecking "Remove from project"
+                        // keeps the element as-is.
+                        entry.Decision = s == null || s.RemoveFromProject
                             ? ChunkDecision.Delete
                             : ChunkDecision.KeepCurrent;
                         entry.HandMergedText = "";
@@ -1763,6 +3289,17 @@ namespace SlideCreater
 
                     case ChunkClassification.CONFLICT:
                     case ChunkClassification.GENERATED_UPDATED:
+                        // R2-6: "Remove from project" is a strategy for CONFLICT (a
+                        // user-edited element the new service dropped) — it wins over the
+                        // content mode and deletes the entry (the engine omits Delete).
+                        if (entry.Classification == ChunkClassification.CONFLICT
+                            && s != null && s.RemoveFromProject)
+                        {
+                            entry.Decision = ChunkDecision.Delete;
+                            entry.HandMergedText = "";
+                            break;
+                        }
+
                         if (s == null || s.Mode == DecisionMode.Auto)
                         {
                             entry.Decision = DefaultDecisionFor(entry.Classification);
@@ -1797,7 +3334,7 @@ namespace SlideCreater
 
         private void AddDetailLine(string text, bool bold)
         {
-            detailPanel.Children.Add(new TextBlock
+            topPanel.Children.Add(new TextBlock
             {
                 Text = text,
                 FontSize = bold ? 14 : 12,
@@ -1807,15 +3344,15 @@ namespace SlideCreater
             });
         }
 
-        private void AddDetailMeta(string label, string value)
+        private static void AddDetailMeta(Panel host, string label, string value)
         {
             if (string.IsNullOrEmpty(value))
             {
                 return;
             }
 
-            var grid = new Grid { Margin = new Thickness(0, 0, 0, 2) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+            var grid = new Grid { Margin = new Thickness(0, 0, 8, 2) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(96) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             TextBlock l = new TextBlock
@@ -1837,12 +3374,21 @@ namespace SlideCreater
             Grid.SetColumn(v, 1);
             grid.Children.Add(v);
 
-            detailPanel.Children.Add(grid);
+            host.Children.Add(grid);
         }
 
-        private void AddDetailNote(string text)
+        private static void AddDetailNote(string text, Panel target)
         {
-            detailPanel.Children.Add(new Border
+            target.Children.Add(MakeDetailNote(text));
+        }
+
+        /// <summary>
+        /// The note border itself (R2-4: exposed so the caller can also position it — e.g.
+        /// set a <see cref="Grid.RowProperty"/> on the pane zone, which is now a Grid).
+        /// </summary>
+        private static Border MakeDetailNote(string text)
+        {
+            return new Border
             {
                 Background = new SolidColorBrush(Color.FromRgb(0xF0, 0xF0, 0xF0)),
                 CornerRadius = new CornerRadius(3),
@@ -1855,7 +3401,7 @@ namespace SlideCreater
                     Foreground = new SolidColorBrush(Color.FromRgb(0x40, 0x40, 0x40)),
                     TextWrapping = TextWrapping.Wrap,
                 },
-            });
+            };
         }
 
         // ── Caption + helpers ─────────────────────────────────────────────────

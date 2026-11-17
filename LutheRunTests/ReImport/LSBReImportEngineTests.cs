@@ -223,7 +223,7 @@ namespace LutheRun.ReImport.Tests
             new ExpectedRow { Guess = true, Id = "el-9fb9", Type = "LSBElementHymn", Block = "HYMN", Order = 12 },
             new ExpectedRow { Guess = true, Id = "el-e5d8", Type = "ExternalPrefab", Block = "TITLEPAGE", Order = 14 },
             new ExpectedRow { Guess = true, Id = "el-450a", Type = "ExternalPrefab", Block = "IGNORED", Order = 15 },
-            new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "el-5fa2", Type = "LSBElementReading", Block = "READING", Order = 5, Decision = ChunkDecision.KeepCurrent, Reason = ThreeWayChunkDiffer.ReasonSourceChanged },
+            new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "el-5fa2", Type = "LSBElementReading", Block = "READING", Order = 5, Decision = ChunkDecision.Delete, Reason = ThreeWayChunkDiffer.ReasonSourceChanged },
         };
 
         /// <summary>
@@ -245,9 +245,9 @@ namespace LutheRun.ReImport.Tests
             new ExpectedRow { Id = "el-b2d5", Type = "LSBElementHymn", Block = "UNKNOWN", Order = 10 },
             new ExpectedRow { Id = "el-9341", Type = "ExternalPrefab", Block = "UNKNOWN", Order = 12 },
             new ExpectedRow { Id = "el-b5b2", Type = "ExternalPrefab", Block = "IGNORED", Order = 13 },
-            new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "sys:pilot-a", Decision = ChunkDecision.KeepCurrent, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
-            new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "sys:pilot-b", Decision = ChunkDecision.KeepCurrent, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
-            new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "sys:pilot-c", Decision = ChunkDecision.KeepCurrent, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
+            new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "sys:pilot-a", Decision = ChunkDecision.Delete, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
+            new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "sys:pilot-b", Decision = ChunkDecision.Delete, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
+            new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "sys:pilot-c", Decision = ChunkDecision.Delete, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
         };
 
         /// <summary>A failed run's report shape: empty diff, all counts zero, no assets, no new text.</summary>
@@ -355,7 +355,7 @@ namespace LutheRun.ReImport.Tests
             ElementDiff removed = r.Elements[17]; // el-5fa2 (READING dropped by the variant)
             Assert.IsNotEmpty(removed.BaseText, "A: REMOVED carries the BASE body");
             Assert.AreEqual("", removed.NewText, "A: REMOVED has no THEIRS side");
-            Assert.IsNotEmpty(removed.CurrentText, "A: REMOVED still present in OURS (keep-current default)");
+            Assert.IsNotEmpty(removed.CurrentText, "A: REMOVED still present in OURS (surfaced for review; R2-6 default is REMOVE)");
 
             // --- asset delta: the fixtures reference exactly the two current assets → empty delta ---
             Assert.IsEmpty(r.Assets.Added);
@@ -423,8 +423,8 @@ namespace LutheRun.ReImport.Tests
         public async Task Run_FlightPlanningOff_RemovesPilots_AndReportsOptionsDelta()
         {
             // Same source HTML, different options: the flight-planner pilot regions drop out of the
-            // generated text (3 REMOVED, KeepCurrent) and the options delta carries exactly the
-            // FlightPlanning row (plan §D4.2).
+            // generated text (3 REMOVED, unedited → default REMOVE per R2-6) and the options delta
+            // carries exactly the FlightPlanning row (plan §D4.2).
             ImportSnapshot snapshot = await BuildBaseSnapshot();
             OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions(flightPlanning: false));
 
@@ -463,7 +463,7 @@ namespace LutheRun.ReImport.Tests
             Assert.Contains(">>pilot", r.Result.BaseText, "C: BASE text carries the pilot blocks");
             Assert.DoesNotContain(">>pilot", r.Result.NewText, "C: FlightPlanning=false drops the pilot blocks");
             ElementDiff pilot = r.Elements[12]; // first REMOVED pilot region
-            Assert.IsNotEmpty(pilot.CurrentText, "C: the pilot region is still in OURS (KeepCurrent default)");
+            Assert.IsNotEmpty(pilot.CurrentText, "C: the pilot region is still in OURS (surfaced for review; R2-6 default is REMOVE)");
 
             Assert.IsEmpty(r.Assets.Added);
             Assert.IsEmpty(r.Assets.Replaced);

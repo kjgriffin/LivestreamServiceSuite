@@ -380,21 +380,29 @@ namespace LutheRun.ReImport
             bool optionsChanged)
         {
             bool hasOurs = TryGetOurs(oursById, b.Id, null, out ImportChunk o);
-            b.Classification = ChunkClassification.REMOVED;
+            // R2-6: a removed element the user had edited (their copy differs from the base)
+            // is a CONFLICT — the user decides keep/remove. A removed element the user did not
+            // edit (original generated/source content, or already absent from the project)
+            // defaults to REMOVE (Delete).
+            bool userEdited = hasOurs && (o.XenonCode ?? "") != (b.XenonCode ?? "");
+            ChunkClassification cls = userEdited
+                ? ChunkClassification.CONFLICT
+                : ChunkClassification.REMOVED;
+            b.Classification = cls;
             if (hasOurs)
             {
-                o.Classification = ChunkClassification.REMOVED;
+                o.Classification = cls;
             }
 
             return new ElementDiff
             {
                 Chunk = b,
-                Classification = ChunkClassification.REMOVED,
+                Classification = cls,
                 BaseText = b.XenonCode ?? "",
                 CurrentText = hasOurs ? o.XenonCode ?? "" : "",
                 NewText = "",
-                ChangeReason = ComputeReason(ChunkClassification.REMOVED, b, null, snapshotElById, snapshotElBySrc, optionsChanged),
-                Decision = ChunkDecision.KeepCurrent,
+                ChangeReason = ComputeReason(cls, b, null, snapshotElById, snapshotElBySrc, optionsChanged),
+                Decision = DefaultDecision(cls),
             };
         }
 
@@ -413,8 +421,10 @@ namespace LutheRun.ReImport
 
                 case ChunkClassification.USER_EDITED:
                 case ChunkClassification.CONFLICT:
-                case ChunkClassification.REMOVED:
                     return ChunkDecision.KeepCurrent;
+
+                case ChunkClassification.REMOVED:
+                    return ChunkDecision.Delete; // R2-6: unedited removed elements default to REMOVE
 
                 default:
                     return ChunkDecision.Default;
