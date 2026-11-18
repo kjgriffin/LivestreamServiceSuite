@@ -377,6 +377,11 @@ namespace LutheRun
 
         public static IEnumerable<T> ItemAsEnumerable<T>(this T item)
         {
+            if (item == null)
+            {
+                yield break;
+            }
+
             yield return item;
         }
 

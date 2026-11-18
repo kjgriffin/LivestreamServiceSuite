@@ -109,6 +109,24 @@ namespace SlideCreater
         private int _paneContext = 10;
         private TextBlock _paneContextLabel;
 
+        // R2-4: the pane view mode (window-level, like _referenceSide, so it persists across
+        // row selection). Element = the chunk texts diffed against the selected reference
+        // (item 2b). WholeFile = each side's ENTIRE file (Result.{Base,Current,New}Text) with
+        // the chunk's span highlighted and cross-pane scroll sync (MapLines line map) — so the
+        // user can see the element in the context of the file above/below it.
+        private PaneView _paneView = PaneView.Element;
+        // The header controls that only make sense in Element mode (the Reference combo, the
+        // legend, the pane-context stepper) — collapsed in WholeFile mode.
+        private StackPanel _elementHeaderControls;
+
+        // R2-4: the whole-file panes currently participating in scroll sync (rebuilt with the
+        // pane grid; empty in Element mode). _syncLock guards against re-entry (setting a
+        // pane's offset fires its own ScrollChanged). _syncMaps caches the ordered-pair line
+        // correspondence maps (LineDiff.MapLines — pure engine).
+        private readonly List<SyncPane> _syncPanes = new List<SyncPane>();
+        private bool _syncLock;
+        private readonly Dictionary<long, int[]> _syncMaps = new Dictionary<long, int[]>();
+
         // R2-3 (replaces ui-improvement item 3's flaky 300ms hover popup): the
         // asset-thumbnail preview is now click-driven. Hovering a real thumbnail shows the
         // magnifying-glass cursor (Cursors\magnifier.cur, a "click to preview" affordance);
@@ -133,6 +151,11 @@ namespace SlideCreater
         private bool _previewBroken;
         private int _previewGen;
         private string _previewTempPage;
+        // R2-5: the first RefreshPreview runs during construction (RefreshList → BuildDetail)
+        // — before this window's Show(). Its init + navigate are captured here and flushed
+        // by Window_IsVisibleChanged once the window is visible (the browser window's
+        // proven attach → show → init → navigate ordering).
+        private PendingPreview? _pendingPreview;
         private List<string> _previewCssFiles;
         private string _previewHtmlNew;
         private string _previewStoredNew;
@@ -154,6 +177,13 @@ namespace SlideCreater
             Base,
             Current,
             New,
+        }
+
+        /// <summary>R2-4: the pane view mode (Element chunks vs whole files).</summary>
+        private enum PaneView
+        {
+            Element,
+            WholeFile,
         }
 
         /// <summary>
@@ -180,17 +210,44 @@ namespace SlideCreater
             public List<Hunk> Hunks;
         }
 
+        /// <summary>R2-4: which side of the re-import a pane shows (whole-file mode).</summary>
+        private enum WholeSide
+        {
+            Base,
+            Current,
+            New,
+        }
+
         /// <summary>One diff pane (title + text) in the 3-pane view (W5.3).</summary>
         private class PaneSpec
         {
-            public PaneSpec(string title, string text)
+            public PaneSpec(string title, string text, WholeSide side)
             {
                 Title = title;
                 Text = text;
+                Side = side;
             }
 
             public string Title { get; }
             public string Text { get; }
+
+            /// <summary>R2-4: the side this pane's text belongs to (whole-file panes show
+            /// that side's entire file; element panes show that side's chunk).</summary>
+            public WholeSide Side { get; }
+        }
+
+        /// <summary>
+        /// R2-4: one whole-file pane participating in cross-pane scroll sync.
+        /// <see cref="Host"/> has exactly one child per rendered line (whole-file mode renders
+        /// the side's own file 1:1), so a line index is both a row index and a file-line index —
+        /// what the <see cref="LineDiff.MapLines"/> correspondence map needs.
+        /// </summary>
+        private class SyncPane
+        {
+            public WholeSide Side;
+            public ScrollViewer Viewer;
+            public StackPanel Host;
+            public string Text; // the side's whole file — the MapLines source for this pane
         }
 
         /// <summary>One asset row in the per-element asset panel (W5.4).</summary>
@@ -252,6 +309,12 @@ namespace SlideCreater
             }
 
             InitializeComponent();
+
+            // R2-5: the constructor's initial RefreshPreview (RefreshList → BuildDetail) runs
+            // before this window's Show() — the WebView2 init + navigate it defers flush here,
+            // once the window is actually visible (the browser window's proven ordering).
+            IsVisibleChanged += Window_IsVisibleChanged;
+
             BuildContent();
         }
 
@@ -776,35 +839,51 @@ namespace SlideCreater
                 return;
             }
 
-            // ui-improvement item 2b: every pane is rendered as the line diff of its text
-            // against the selected reference (added green / modified = only the changed
-            // characters green (R2-2) / deleted red), so the pane itself shows what changed
-            // relative to BASE, CURRENT, or NEW.
+            // ui-improvement item 2b + R2-2 rework: every pane is rendered as the line diff
+            // of its text against the selected reference (strong KDiff3-like palette: added
+            // = strong green line, removed = strong red line, modified = strong amber line
+            // with the changed characters tinted a darker accent — green when the pane is
+            // newer than the reference, red when older), so the pane itself shows what
+            // changed relative to BASE, CURRENT, or NEW.
             var headerRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Margin = new Thickness(0, 4, 0, 4),
             };
+
+            // R2-4: the Element | Whole file view toggle (window-level, like the reference
+            // selector — it persists across row selection). Whole file shows each side's
+            // ENTIRE file with the chunk's span highlighted and cross-pane scroll sync.
             headerRow.Children.Add(new TextBlock
+            {
+                Text = "View:",
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            headerRow.Children.Add(MakeViewCombo());
+
+            // The controls below only apply to Element mode — they are wrapped so the view
+            // toggle can collapse them (in WholeFile mode the reference and the pane context
+            // have no effect on the rendered panes).
+            var elementControls = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Visibility = _paneView == PaneView.Element ? Visibility.Visible : Visibility.Collapsed,
+            };
+            elementControls.Children.Add(new TextBlock
             {
                 Text = "Reference:",
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(14, 0, 0, 0),
             });
-            headerRow.Children.Add(MakeReferenceCombo());
-            headerRow.Children.Add(new TextBlock
-            {
-                Text = "each pane = its lines vs the reference — added green · modified: only the changed characters green · deleted red",
-                FontSize = 11,
-                Foreground = new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(10, 0, 0, 0),
-            });
+            elementControls.Children.Add(MakeReferenceCombo());
             // R2-4: progressive pane-context controls — how many lines the panes show around
             // each change run (stepped ±10; see PaneContextStep_Click). Distinct from the
             // item-2a hunk-context combo, which only affects the CONFLICT hunk cards.
-            headerRow.Children.Add(new TextBlock
+            elementControls.Children.Add(new TextBlock
             {
                 Text = "Pane context:",
                 FontSize = 11,
@@ -812,7 +891,7 @@ namespace SlideCreater
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(14, 0, 0, 0),
             });
-            headerRow.Children.Add(MakeContextStepButton("-10", -10));
+            elementControls.Children.Add(MakeContextStepButton("-10", -10));
             var contextLabel = new TextBlock
             {
                 Text = _paneContext.ToString(CultureInfo.InvariantCulture),
@@ -822,9 +901,22 @@ namespace SlideCreater
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(6, 0, 6, 0),
             };
-            headerRow.Children.Add(contextLabel);
-            headerRow.Children.Add(MakeContextStepButton("+10", +10));
+            elementControls.Children.Add(contextLabel);
+            elementControls.Children.Add(MakeContextStepButton("+10", +10));
             _paneContextLabel = contextLabel;
+            _elementHeaderControls = elementControls;
+            headerRow.Children.Add(elementControls);
+            // R2-2 rework: the color legend is ALWAYS visible — the reference-keyed coloring
+            // applies in BOTH Element and Whole file modes, so it lives in the always-visible
+            // header row (not in the element-only controls, which the view toggle collapses).
+            headerRow.Children.Add(new TextBlock
+            {
+                Text = "each pane = its lines vs the reference — added = green · removed = red · modified = amber, changed characters tinted green (pane newer) / red (pane older)",
+                FontSize = 11,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60)),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0),
+            });
 
             Grid.SetRow(headerRow, 0);
             panesHost.Children.Add(headerRow);
@@ -845,12 +937,33 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// ui-improvement item 2b: (re)builds the pane grid for <paramref name="entry"/>
-        /// against the current <see cref="_referenceSide"/>. On the first call the grid is
-        /// inserted after the header row; on reference changes it is replaced in place so
-        /// the notes below it keep their position.
+        /// ui-improvement item 2b / R2-4: (re)builds the pane grid for <paramref name="entry"/>
+        /// against the current <see cref="_referenceSide"/> (Element mode) or the current
+        /// <see cref="_paneView"/> (WholeFile mode). On the first call the grid is inserted
+        /// after the header row; on reference/view changes it is replaced in place so the
+        /// notes below it keep their position.
         /// </summary>
         private void RebuildPaneGrid(ElementDiff entry)
+        {
+            FrameworkElement grid = _paneView == PaneView.WholeFile
+                ? MakeWholeFilePanes(entry)
+                : MakeElementPanes(entry);
+
+            int idx = _paneGrid != null ? panesHost.Children.IndexOf(_paneGrid) : -1;
+            if (idx >= 0)
+            {
+                panesHost.Children.RemoveAt(idx);
+            }
+            Grid.SetRow(grid, 1); // R2-4: the Star body row — bounded, so the panes scroll
+            panesHost.Children.Insert(idx >= 0 ? idx : 1, grid);
+            _paneGrid = grid;
+        }
+
+        /// <summary>
+        /// Element mode (item 2b): one pane per side that has text for this element, each
+        /// rendered as its line diff against the selected reference.
+        /// </summary>
+        private FrameworkElement MakeElementPanes(ElementDiff entry)
         {
             List<PaneSpec> panes = PanesFor(entry);
             var grid = new UniformGrid
@@ -863,15 +976,338 @@ namespace SlideCreater
             {
                 grid.Children.Add(MakePaneBox(entry, pane));
             }
+            _syncPanes.Clear(); // Element mode: no scroll sync (context-windowed panes)
+            _syncMaps.Clear();
+            return grid;
+        }
 
-            int idx = _paneGrid != null ? panesHost.Children.IndexOf(_paneGrid) : -1;
-            if (idx >= 0)
+        // ── R2-4: whole-file mode (view more source above/below the element) ─────────
+
+        /// <summary>
+        /// R2-4: whole-file mode — one pane per side that has a file, each showing that
+        /// side's ENTIRE file (<c>Result.{Base,Current,New}Text</c>) with this element's span
+        /// tinted amber, and cross-pane scroll sync — the panes track each other even when the
+        /// sides' line counts differ (the pure <see cref="LineDiff.MapLines"/> correspondence
+        /// maps deletions/insertions to their nearest counterpart).
+        /// </summary>
+        private FrameworkElement MakeWholeFilePanes(ElementDiff entry)
+        {
+            _syncPanes.Clear();
+            _syncMaps.Clear();
+
+            var result = _report != null ? _report.Result : null;
+            var sides = new List<WholeSide>();
+            if (result != null)
             {
-                panesHost.Children.RemoveAt(idx);
+                if (result.BaseText != null)
+                {
+                    sides.Add(WholeSide.Base);
+                }
+                if (result.CurrentText != null)
+                {
+                    sides.Add(WholeSide.Current);
+                }
+                if (result.NewText != null)
+                {
+                    sides.Add(WholeSide.New);
+                }
             }
-            Grid.SetRow(grid, 1); // R2-4: the Star body row — bounded, so the panes scroll
-            panesHost.Children.Insert(idx >= 0 ? idx : 1, grid);
-            _paneGrid = grid;
+
+            if (sides.Count == 0)
+            {
+                return MakeDetailNote("No whole-file text to display for this run.");
+            }
+
+            var grid = new UniformGrid
+            {
+                Rows = 1,
+                Columns = sides.Count,
+                Margin = new Thickness(0, 0, 0, 8),
+            };
+            foreach (WholeSide side in sides)
+            {
+                grid.Children.Add(MakeWholeFilePane(entry, side));
+            }
+
+            // Precompute the ordered-pair line maps once (pure engine; never throws — it
+            // degrades to a proportional map past the DP cap).
+            int n = _syncPanes.Count;
+            for (int i = 0; i < n; i++)
+            {
+                for (int j = 0; j < n; j++)
+                {
+                    if (i != j)
+                    {
+                        _syncMaps[i * 4 + j] = LineDiff.MapLines(_syncPanes[i].Text, _syncPanes[j].Text);
+                    }
+                }
+            }
+            return grid;
+        }
+
+        /// <summary>R2-4: the side's entire file text, or null when the run has none.</summary>
+        private string WholeTextFor(WholeSide side)
+        {
+            var r = _report != null ? _report.Result : null;
+            if (r == null)
+            {
+                return null;
+            }
+            switch (side)
+            {
+                case WholeSide.Current:
+                    return r.CurrentText;
+                case WholeSide.New:
+                    return r.NewText;
+                default:
+                    return r.BaseText;
+            }
+        }
+
+        /// <summary>
+        /// R2-4: whether the chunk's stored <c>LineStart/LineEnd</c> hint belongs to
+        /// <paramref name="side"/>. The hint is a line range in whatever file the chunk was
+        /// parsed from, and <see cref="ElementDiff.Chunk"/> carries a different side per entry
+        /// type: PAIRED/ADDED carry the NEW-side chunk (hint = NEW lines), REMOVED carries the
+        /// BASE chunk (hint = BASE lines), USER_OWNED carries the unmarked CURRENT span (hint =
+        /// CURRENT lines). Reusing a hint on another side's file would highlight the wrong range.
+        /// </summary>
+        private static bool StoredHintAppliesTo(ElementDiff entry, WholeSide side)
+        {
+            if (entry.Classification == ChunkClassification.USER_OWNED)
+            {
+                return side == WholeSide.Current;
+            }
+            if (entry.Classification == ChunkClassification.REMOVED)
+            {
+                return side == WholeSide.Base;
+            }
+            return side == WholeSide.New; // PAIRED / ADDED — the chunk is the NEW-side chunk
+        }
+
+        /// <summary>
+        /// R2-4: one whole-file pane — the side's entire file rendered 1:1 (exactly one host
+        /// child per line, so a line index is both a row and a file-line index for the sync
+        /// maps), with this element's span tinted amber where it can be located. The span comes
+        /// from <see cref="XenonMarkerParser.TryFindSpan"/> (the exact marker range) when the
+        /// element's markers are present in THIS file; otherwise it falls back to the chunk's
+        /// stored line hint — applied only on the side that hint was parsed from
+        /// (<see cref="StoredHintAppliesTo"/>). A side where the element is absent (or the
+        /// markers are malformed) shows no tint.
+        /// </summary>
+        private FrameworkElement MakeWholeFilePane(ElementDiff entry, WholeSide side)
+        {
+            string text = WholeTextFor(side) ?? "";
+
+            int startLine = 0;
+            int endLine = 0;
+            bool hasSpan = false;
+            if (entry.Chunk != null)
+            {
+                if (!string.IsNullOrEmpty(entry.Chunk.Id) &&
+                    XenonMarkerParser.TryFindSpan(text, entry.Chunk.Id, out startLine, out endLine))
+                {
+                    hasSpan = true; // markers found in THIS file — exact span
+                }
+                else if (entry.Chunk.LineStart > 0 && entry.Chunk.LineEnd >= entry.Chunk.LineStart &&
+                         StoredHintAppliesTo(entry, side))
+                {
+                    // Fallback: markers absent on THIS side (or malformed) — use the chunk's
+                    // stored line hint, but ONLY on the side that hint was parsed from.
+                    startLine = entry.Chunk.LineStart;
+                    endLine = entry.Chunk.LineEnd;
+                    hasSpan = true;
+                }
+            }
+
+            string[] lines = SplitLines(text);
+
+            // R2-2 rework: reference-keyed coloring in whole-file mode (the spec requires it
+            // in BOTH modes) — classify this file's lines against the selected reference's
+            // WHOLE FILE. includeReferenceOnly: false keeps the pane strictly 1:1 with its
+            // own file (row index == file-line index — the scroll-sync math TopLineAt /
+            // OffsetOfLine relies on it), so reference-only lines are skipped. Past the
+            // engine's DP cap (or when the reference side has no whole file) the line diff
+            // degrades, so show NO line coloring at all — a wall of amber on a 30k-line file
+            // would hide, not show, where the changes are.
+            string referenceText = WholeTextFor((WholeSide)_referenceSide);
+            bool colorable = referenceText != null
+                && (long)lines.Length * (long)SplitLines(referenceText).Length <= LineDiff.MaxDpCells;
+            List<PaneLine> classes = colorable
+                ? MergedAgainstReference(referenceText, text, (int)side, (int)_referenceSide, false)
+                : null;
+            bool classesOk = classes != null && classes.Count == lines.Length;
+            bool paneNewer = (int)side > (int)_referenceSide;
+
+            var host = new StackPanel();
+            for (int i = 0; i < lines.Length; i++)
+            {
+                int oneBased = i + 1;
+                bool inSpan = hasSpan && oneBased >= startLine && oneBased <= endLine;
+                LineClass cls = classesOk ? classes[i].Cls : LineClass.Context;
+
+                var textBlock = new TextBlock
+                {
+                    FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                    FontSize = 11,
+                    TextWrapping = TextWrapping.Wrap,
+                };
+                if (classesOk && cls == LineClass.Modified)
+                {
+                    // Amber line, only the changed characters tinted (direction-aware).
+                    AppendCharHighlightedRuns(textBlock, classes[i].RefText ?? "", lines[i], paneNewer);
+                }
+                else
+                {
+                    textBlock.Text = lines[i];
+                }
+
+                host.Children.Add(new Border
+                {
+                    // R2-2: the diff class owns the line background; the element span keeps
+                    // its left-edge accent and tints only context lines, so it never hides a
+                    // diff class (in R2-4 it owned the background outright).
+                    Background = inSpan && cls == LineClass.Context ? ChunkSpanBrush : LineClassBrush(cls),
+                    BorderBrush = inSpan ? ChunkSpanEdgeBrush : null,
+                    BorderThickness = inSpan ? new Thickness(2, 0, 0, 0) : new Thickness(0),
+                    MinHeight = 15,
+                    Padding = new Thickness(3, 0, 3, 0),
+                    Child = textBlock,
+                });
+            }
+
+            var sv = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(2),
+                Content = host,
+            };
+            sv.ScrollChanged += WholePane_ScrollChanged;
+
+            _syncPanes.Add(new SyncPane
+            {
+                Side = side,
+                Viewer = sv,
+                Host = host,
+                Text = text,
+            });
+
+            string sideName = side == WholeSide.Base ? "BASE (snapshot)"
+                           : side == WholeSide.Current ? "CURRENT (project)"
+                           : "NEW (new run)";
+            string title = sideName + " — whole file" + (hasSpan ? " (element span tinted)" : "");
+
+            var grid = new Grid { Margin = new Thickness(2) };
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            var titleBlock = new TextBlock
+            {
+                Text = title,
+                FontSize = 11,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 0, 0, 2),
+            };
+            Grid.SetRow(titleBlock, 0);
+            grid.Children.Add(titleBlock);
+            var frame = new Border
+            {
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0xD0, 0xD0, 0xD0)),
+                BorderThickness = new Thickness(1),
+                Background = Brushes.White,
+                Child = sv,
+            };
+            Grid.SetRow(frame, 1);
+            grid.Children.Add(frame);
+            return grid;
+        }
+
+        // ── R2-4: cross-pane scroll sync (whole-file mode only) ─────────────────────
+
+        /// <summary>
+        /// R2-4: the index of the line at the top of a whole-file pane's viewport (walked
+        /// over the host's one-child-per-line rows) — the anchor the correspondence map
+        /// converts into the partner pane's target line.
+        /// </summary>
+        private static int TopLineAt(SyncPane pane)
+        {
+            double off = pane.Viewer.VerticalOffset;
+            double acc = 0;
+            int i = 0;
+            foreach (UIElement child in pane.Host.Children)
+            {
+                double h = (child as FrameworkElement) != null ? ((FrameworkElement)child).ActualHeight : 0;
+                if (acc + h > off)
+                {
+                    return i;
+                }
+                acc += h;
+                i++;
+            }
+            return Math.Max(0, i - 1);
+        }
+
+        /// <summary>R2-4: the vertical offset that puts line <paramref name="line"/> at the top.</summary>
+        private static double OffsetOfLine(SyncPane pane, int line)
+        {
+            double acc = 0;
+            int i = 0;
+            foreach (UIElement child in pane.Host.Children)
+            {
+                if (i == line)
+                {
+                    return acc;
+                }
+                acc += (child as FrameworkElement) != null ? ((FrameworkElement)child).ActualHeight : 0;
+                i++;
+            }
+            return acc; // past the last line — WPF clamps to the maximum offset
+        }
+
+        /// <summary>
+        /// R2-4: when one whole-file pane scrolls, scroll the other pane(s) so the partner
+        /// line of the top visible line (per the <see cref="LineDiff.MapLines"/> map) reaches
+        /// its top — keeping the panes aligned even when the sides' line counts differ.
+        /// <see cref="_syncLock"/> stops the echo: setting a partner's offset fires ITS
+        /// ScrollChanged, which without the guard would map right back and oscillate.
+        /// </summary>
+        private void WholePane_ScrollChanged(object sender, ScrollChangedEventArgs e)
+        {
+            if (_syncLock || _paneView != PaneView.WholeFile || _syncPanes.Count < 2)
+            {
+                return;
+            }
+
+            ScrollViewer srcViewer = sender as ScrollViewer;
+            int i = srcViewer != null ? _syncPanes.FindIndex(p => p.Viewer == srcViewer) : -1;
+            if (i < 0)
+            {
+                return;
+            }
+
+            int anchor = TopLineAt(_syncPanes[i]);
+
+            _syncLock = true;
+            try
+            {
+                for (int j = 0; j < _syncPanes.Count; j++)
+                {
+                    if (j == i)
+                    {
+                        continue;
+                    }
+                    if (_syncPanes[j].Viewer.ViewportHeight <= 0)
+                    {
+                        continue; // not measured yet — ScrollToVerticalOffset would throw
+                    }
+                    int target = _syncMaps[i * 4 + j][anchor];
+                    _syncPanes[j].Viewer.ScrollToVerticalOffset(OffsetOfLine(_syncPanes[j], target));
+                }
+            }
+            finally
+            {
+                _syncLock = false;
+            }
         }
 
         private static List<PaneSpec> PanesFor(ElementDiff entry)
@@ -881,38 +1317,38 @@ namespace SlideCreater
                 case ChunkClassification.UNCHANGED:
                     return new List<PaneSpec>
                     {
-                        new PaneSpec("BASE (snapshot)", entry.BaseText),
-                        new PaneSpec("CURRENT (project)", entry.CurrentText),
+                        new PaneSpec("BASE (snapshot)", entry.BaseText, WholeSide.Base),
+                        new PaneSpec("CURRENT (project)", entry.CurrentText, WholeSide.Current),
                     };
 
                 case ChunkClassification.USER_EDITED:
                     return new List<PaneSpec>
                     {
-                        new PaneSpec("BASE (snapshot)", entry.BaseText),
-                        new PaneSpec("CURRENT (your edit)", entry.CurrentText),
+                        new PaneSpec("BASE (snapshot)", entry.BaseText, WholeSide.Base),
+                        new PaneSpec("CURRENT (your edit)", entry.CurrentText, WholeSide.Current),
                     };
 
                 case ChunkClassification.GENERATED_UPDATED:
                 case ChunkClassification.CONFLICT:
                     return new List<PaneSpec>
                     {
-                        new PaneSpec("BASE (snapshot)", entry.BaseText),
-                        new PaneSpec("CURRENT (project)", entry.CurrentText),
-                        new PaneSpec("NEW (new run)", entry.NewText),
+                        new PaneSpec("BASE (snapshot)", entry.BaseText, WholeSide.Base),
+                        new PaneSpec("CURRENT (project)", entry.CurrentText, WholeSide.Current),
+                        new PaneSpec("NEW (new run)", entry.NewText, WholeSide.New),
                     };
 
                 case ChunkClassification.ADDED:
-                    return new List<PaneSpec> { new PaneSpec("NEW (added by the new run)", entry.NewText) };
+                    return new List<PaneSpec> { new PaneSpec("NEW (added by the new run)", entry.NewText, WholeSide.New) };
 
                 case ChunkClassification.REMOVED:
                     return new List<PaneSpec>
                     {
-                        new PaneSpec("BASE (snapshot)", entry.BaseText),
-                        new PaneSpec("CURRENT (project)", entry.CurrentText),
+                        new PaneSpec("BASE (snapshot)", entry.BaseText, WholeSide.Base),
+                        new PaneSpec("CURRENT (project)", entry.CurrentText, WholeSide.Current),
                     };
 
                 case ChunkClassification.USER_OWNED:
-                    return new List<PaneSpec> { new PaneSpec("CURRENT (user-owned)", entry.CurrentText) };
+                    return new List<PaneSpec> { new PaneSpec("CURRENT (user-owned)", entry.CurrentText, WholeSide.Current) };
 
                 default:
                     return new List<PaneSpec>();
@@ -941,9 +1377,14 @@ namespace SlideCreater
             Grid.SetRow(titleBlock, 0);
             grid.Children.Add(titleBlock);
 
-            var lines = MergedAgainstReference(ReferenceTextFor(entry, _referenceSide), pane.Text);
+            // R2-2 rework: direction-aware classification — the pane's side ordinal vs the
+            // selected reference's ordinal (a pane-only line is Added when the pane is newer
+            // than the reference, Removed when older; a reference-only line the opposite).
+            // Element mode keeps the reference-only ghost lines (includeReferenceOnly: true).
+            var lines = MergedAgainstReference(ReferenceTextFor(entry, _referenceSide), pane.Text,
+                (int)pane.Side, (int)_referenceSide, true);
             lines = WindowPaneLines(lines, _paneContext); // R2-4: window around the change runs
-            var box = MakeLinePane(lines);
+            var box = MakeLinePane(lines, (int)pane.Side > (int)_referenceSide);
             Grid.SetRow(box, 1);
             grid.Children.Add(box);
             return grid;
@@ -1013,6 +1454,59 @@ namespace SlideCreater
             RebuildPaneGrid(_currentEntry);
         }
 
+        /// <summary>
+        /// R2-4: the Element | Whole file selector. The current selection is restored from
+        /// <see cref="_paneView"/>; the handler is wired AFTER the selection so the restore
+        /// cannot re-enter (the same pattern as the reference combo).
+        /// </summary>
+        private ComboBox MakeViewCombo()
+        {
+            var combo = new ComboBox
+            {
+                FontSize = 11,
+                MinWidth = 84,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            foreach (string item in new[] { "Element", "Whole file" })
+            {
+                combo.Items.Add(item);
+            }
+
+            combo.SelectedIndex = (int)_paneView;
+            combo.SelectionChanged += ViewCombo_SelectionChanged;
+            return combo;
+        }
+
+        private void ViewCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_currentEntry == null)
+            {
+                return;
+            }
+
+            ComboBox combo = sender as ComboBox;
+            if (combo == null || combo.SelectedIndex < 0)
+            {
+                return;
+            }
+
+            var view = (PaneView)combo.SelectedIndex;
+            if (view == _paneView)
+            {
+                return; // the initial selection restore
+            }
+
+            _paneView = view;
+            if (_elementHeaderControls != null)
+            {
+                // The reference selector and pane context only affect Element mode.
+                _elementHeaderControls.Visibility = view == PaneView.Element ? Visibility.Visible : Visibility.Collapsed;
+            }
+            RebuildPaneGrid(_currentEntry);
+        }
+
         /// <summary>Classification of one rendered line (the item-2b colors).</summary>
         private enum LineClass
         {
@@ -1035,28 +1529,51 @@ namespace SlideCreater
             public string RefText; // R2-2: the paired reference line (Modified lines only)
         }
 
-        private static readonly Brush LineAddedBrush = new SolidColorBrush(Color.FromRgb(0xE6, 0xFF, 0xCC));
-        private static readonly Brush LineDeletedBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0xC8, 0xC8));
+        // R2-2 rework: strong KDiff3-like palette (replacing the pale #E6FFCC / #FFC8C8) —
+        // Added = strong green, Deleted = strong red, Modified = strong amber, with the
+        // changed characters inside a Modified line tinted a darker accent (green when the
+        // pane is newer than the reference, red when older).
+        private static readonly Brush LineAddedBrush = new SolidColorBrush(Color.FromRgb(0x66, 0xE2, 0x66));
+        private static readonly Brush LineDeletedBrush = new SolidColorBrush(Color.FromRgb(0xF2, 0x6B, 0x6B));
+        private static readonly Brush LineModifiedBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0xD2, 0x4D));
+        private static readonly Brush AddedCharBrush = new SolidColorBrush(Color.FromRgb(0x1E, 0x9E, 0x1E));
+        private static readonly Brush DeletedCharBrush = new SolidColorBrush(Color.FromRgb(0xC2, 0x2B, 0x2B));
         private static readonly Brush LineOmittedBrush = new SolidColorBrush(Color.FromRgb(0xF4, 0xF4, 0xF4));
         private static readonly Brush OmittedMarkerBrush = new SolidColorBrush(Color.FromRgb(0x90, 0x90, 0x90));
 
+        // R2-4: the whole-file panes tint the SELECTED ELEMENT's span (its marker range in
+        // that file) amber — deliberately distinct from the add-green / delete-red diff tints
+        // so it reads as "this is where the element is", not "this line changed".
+        private static readonly Brush ChunkSpanBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0xF1, 0xB8));
+        private static readonly Brush ChunkSpanEdgeBrush = new SolidColorBrush(Color.FromRgb(0xE0, 0xB8, 0x4F));
+
         /// <summary>
-        /// ui-improvement item 2b: renders <paramref name="pane"/> as the line diff against
-        /// <paramref name="reference"/>. Context lines are the pane's own lines (plain). Within
-        /// each change run the i-th reference line pairs with the i-th pane line → Modified
-        /// (showing the pane text; R2-2: the paired reference line travels along as
-        /// <see cref="PaneLine.RefText"/> so only the changed characters get tinted);
-        /// unpaired pane lines are Added (green, whole line); unpaired reference lines are
-        /// Deleted (red, whole line — ghost lines, since they are absent from the pane).
+        /// ui-improvement item 2b + R2-2 rework: renders <paramref name="pane"/> as the line
+        /// diff against <paramref name="reference"/>. Context lines are the pane's own lines
+        /// (plain). Within each change run the i-th reference line pairs with the i-th pane
+        /// line → Modified (showing the pane text; the paired reference line travels along as
+        /// <see cref="PaneLine.RefText"/> so only the changed characters get tinted); unpaired
+        /// lines are classified DIRECTION-AWARE (R2-2, ordinal rule — BASE = 0, CURRENT = 1,
+        /// NEW = 2): a pane-only line is Added when the pane is newer than the reference
+        /// (<paramref name="paneOrdinal"/> &gt; <paramref name="referenceOrdinal"/>) and Removed
+        /// when older; a reference-only line is the opposite. This fixes the pre-rework case
+        /// where a pane older than the reference still showed its extra lines green (as if
+        /// added). When <paramref name="includeReferenceOnly"/> is false the reference-only
+        /// lines are skipped entirely — the whole-file panes use that to stay strictly 1:1
+        /// with their own file (row index == file-line index, which the scroll sync relies on).
         /// <see cref="LineDiff"/> is a pure engine utility, so running it here keeps the engine
         /// free of any UI concern. Context 0 makes every hunk a maximal change run (no context
         /// padding), so all lines outside runs are context and pairing stays local per run.
         /// </summary>
-        private static List<PaneLine> MergedAgainstReference(string reference, string pane)
+        private static List<PaneLine> MergedAgainstReference(string reference, string pane,
+            int paneOrdinal, int referenceOrdinal, bool includeReferenceOnly)
         {
             string[] r = SplitLines(reference);
             string[] p = SplitLines(pane);
             var hunks = LineDiff.Diff(reference, pane, 0);
+
+            LineClass paneOnlyCls = paneOrdinal > referenceOrdinal ? LineClass.Added : LineClass.Deleted;
+            LineClass refOnlyCls = referenceOrdinal > paneOrdinal ? LineClass.Added : LineClass.Deleted;
 
             var lines = new List<PaneLine>();
             int ri = 0, pi = 0;
@@ -1105,13 +1622,20 @@ namespace SlideCreater
                         RefText = SafeLine(r, ri + i),
                     });
                 }
+                // R2-2: direction-aware — the pane-only lines are Added when the pane is
+                // newer than the reference, Removed when older.
                 for (int i = paired; i < h.NewLineCount; i++)
                 {
-                    lines.Add(new PaneLine { Text = SafeLine(p, pi + i), Cls = LineClass.Added });
+                    lines.Add(new PaneLine { Text = SafeLine(p, pi + i), Cls = paneOnlyCls });
                 }
-                for (int i = paired; i < h.CurrentLineCount; i++)
+                // Reference-only lines are the opposite; in 1:1 mode (whole-file panes) they
+                // are skipped so the pane keeps exactly its own lines.
+                if (includeReferenceOnly)
                 {
-                    lines.Add(new PaneLine { Text = SafeLine(r, ri + i), Cls = LineClass.Deleted });
+                    for (int i = paired; i < h.CurrentLineCount; i++)
+                    {
+                        lines.Add(new PaneLine { Text = SafeLine(r, ri + i), Cls = refOnlyCls });
+                    }
                 }
 
                 ri += h.CurrentLineCount;
@@ -1125,14 +1649,17 @@ namespace SlideCreater
             }
 
             // Defensive: a consistent diff never leaves leftovers after the last hunk, but
-            // show any as pure add/del rather than dropping them.
+            // show any rather than dropping them (classified like the in-run unpaired lines).
             for (int i = pi + tail; i < p.Length; i++)
             {
-                lines.Add(new PaneLine { Text = p[i], Cls = LineClass.Added });
+                lines.Add(new PaneLine { Text = p[i], Cls = paneOnlyCls });
             }
-            for (int i = ri + tail; i < r.Length; i++)
+            if (includeReferenceOnly)
             {
-                lines.Add(new PaneLine { Text = r[i], Cls = LineClass.Deleted });
+                for (int i = ri + tail; i < r.Length; i++)
+                {
+                    lines.Add(new PaneLine { Text = r[i], Cls = refOnlyCls });
+                }
             }
 
             return lines;
@@ -1154,12 +1681,14 @@ namespace SlideCreater
 
         /// <summary>
         /// The line-rendered pane body: one full-width row per line (Consolas 11, wrapping),
-        /// inside the same 1px white border as the read-only panes. Added/Deleted lines keep
-        /// their whole-line tint; a Modified line is plain except its changed characters,
-        /// which carry the added-green tint (R2-2, via the pure <see cref="CharDiff"/> engine
-        /// helper over the paired reference line).
+        /// inside the same 1px white border as the read-only panes. R2-2 rework: Added /
+        /// Deleted lines keep their STRONG whole-line tint (green / red); a Modified line
+        /// gets the strong amber background with its changed characters tinted a darker
+        /// accent — green when <paramref name="paneNewer"/> (the pane's changed characters
+        /// are what was added vs the reference), red when the pane is older (via the pure
+        /// <see cref="CharDiff"/> engine over the paired reference line).
         /// </summary>
-        private static FrameworkElement MakeLinePane(IReadOnlyList<PaneLine> lines)
+        private static FrameworkElement MakeLinePane(IReadOnlyList<PaneLine> lines, bool paneNewer)
         {
             var host = new StackPanel();
             foreach (PaneLine line in lines)
@@ -1172,8 +1701,8 @@ namespace SlideCreater
                 };
                 if (line.Cls == LineClass.Modified)
                 {
-                    // R2-2: plain Runs with only the changed character regions tinted.
-                    AppendCharHighlightedRuns(textBlock, line.RefText ?? "", line.Text ?? "");
+                    // R2-2: amber line, only the changed character regions tinted (direction-aware).
+                    AppendCharHighlightedRuns(textBlock, line.RefText ?? "", line.Text ?? "", paneNewer);
                 }
                 else
                 {
@@ -1224,19 +1753,26 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// R2-2: appends <paramref name="newText"/> to the TextBlock as Runs — unchanged
-        /// characters plain, each changed region (pure engine <see cref="CharDiff"/>) tinted
-        /// with the added-green. A region covering the whole line reads exactly like an Added
-        /// line, which is the right signal (the line was fully rewritten).
+        /// R2-2 rework: appends <paramref name="newText"/> (the pane line) to the TextBlock
+        /// as Runs — unchanged characters plain, each changed region of the pane line (the
+        /// NEW side of the pure engine <see cref="CharDiff"/> paired diff against the paired
+        /// reference line <paramref name="oldText"/>) tinted a darker accent: green
+        /// (<see cref="AddedCharBrush"/>) when <paramref name="paneNewer"/> — the pane's
+        /// changed characters are what was ADDED vs the reference — and red
+        /// (<see cref="DeletedCharBrush"/>) when the pane is older — they are what was
+        /// REMOVED going to the newer reference. A region covering the whole line reads
+        /// exactly like an Added / Deleted line, which is the right signal (the line was
+        /// fully rewritten).
         /// </summary>
-        private static void AppendCharHighlightedRuns(TextBlock target, string oldText, string newText)
+        private static void AppendCharHighlightedRuns(TextBlock target, string oldText, string newText, bool paneNewer)
         {
             if (newText.Length == 0)
             {
                 return;
             }
 
-            List<CharDiff.CharRange> ranges = CharDiff.ChangedRegions(oldText, newText);
+            List<CharDiff.CharRange> ranges = CharDiff.ChangedRegionsPaired(oldText, newText).newRanges;
+            Brush accent = paneNewer ? AddedCharBrush : DeletedCharBrush;
             int pos = 0;
             foreach (CharDiff.CharRange r in ranges)
             {
@@ -1247,7 +1783,7 @@ namespace SlideCreater
 
                 target.Inlines.Add(new Run(newText.Substring(r.Start, r.Length))
                 {
-                    Background = LineAddedBrush,
+                    Background = accent,
                 });
                 pos = r.Start + r.Length;
             }
@@ -1268,7 +1804,8 @@ namespace SlideCreater
                     return LineDeletedBrush;
                 case LineClass.Omitted:
                     return LineOmittedBrush;
-                // R2-2: a Modified line is plain except its changed characters (Run-level).
+                case LineClass.Modified:
+                    return LineModifiedBrush; // R2-2: strong amber (KDiff3-like)
                 default:
                     return Brushes.Transparent;
             }
@@ -2489,6 +3026,7 @@ namespace SlideCreater
 
             if (!hasAny)
             {
+                _pendingPreview = null;
                 txtPreviewStatus.Text = "No source HTML stored for this element.";
                 ShowPreviewPlaceholder(
                     "No source HTML stored for this element — the parser did not capture markup " +
@@ -2511,25 +3049,6 @@ namespace SlideCreater
                         _previewView = null;
                     }
                 }
-
-                if (_previewView != null)
-                {
-                    try
-                    {
-                        await _previewView.EnsureCoreWebView2Async();
-                    }
-                    catch
-                    {
-                        // Runtime missing — the host keeps a read-only raw view instead.
-                        _previewBroken = true;
-                        _previewView = null;
-                    }
-                }
-            }
-
-            if (gen != _previewGen)
-            {
-                return;
             }
 
             if (_previewView == null)
@@ -2538,7 +3057,10 @@ namespace SlideCreater
                 return;
             }
 
-            // Re-attach the view when a placeholder/fallback currently owns the host.
+            // R2-5: attach BEFORE init. The working "Open in browser…" window (ShowHtmlInBrowser)
+            // does attach → Show → EnsureCoreWebView2Async → navigate; a WebView2 controller
+            // created before its control is in a live visual tree renders blank, so the in-app
+            // pane came up empty even when the content was present.
             bool inHost = false;
             foreach (UIElement child in previewHost.Children)
             {
@@ -2556,6 +3078,101 @@ namespace SlideCreater
             }
 
             _previewView.Visibility = Visibility.Visible;
+
+            // The first RefreshPreview runs during the constructor (RefreshList → BuildDetail) —
+            // before this window's Show(). Defer init + navigation until the window is actually
+            // visible (mirrors the browser window's ordering); Window_IsVisibleChanged flushes
+            // the pending request once we are.
+            if (!IsVisible)
+            {
+                _pendingPreview = new PendingPreview(gen, newHtml, newPreview, basePreview);
+                return;
+            }
+
+            await ShowPreviewInWebView(gen, newHtml, newPreview, basePreview);
+        }
+
+        /// <summary>
+        /// R2-5: the deferred first render — the <see cref="RefreshPreview"/> request that ran
+        /// before this window was visible (the constructor's RefreshList → BuildDetail). One
+        /// outstanding request at a time; a newer selection replaces it and the gen guard drops
+        /// stale flushes.
+        /// </summary>
+        private struct PendingPreview
+        {
+            public PendingPreview(int gen, string newHtml, string newPreview, string basePreview)
+            {
+                Gen = gen;
+                NewHtml = newHtml;
+                NewPreview = newPreview;
+                BasePreview = basePreview;
+            }
+
+            public int Gen;
+            public string NewHtml;
+            public string NewPreview;
+            public string BasePreview;
+        }
+
+        private void Window_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            if (!(bool)e.NewValue || _pendingPreview == null)
+            {
+                return;
+            }
+
+            PendingPreview p = _pendingPreview.Value;
+            _pendingPreview = null;
+            if (p.Gen != _previewGen)
+            {
+                return; // a newer selection superseded the request while we were not visible
+            }
+
+            FlushPendingPreview(p);
+        }
+
+        /// <summary>R2-5: ensure + navigate on the now-visible window (the deferred first render).</summary>
+        private async void FlushPendingPreview(PendingPreview p)
+        {
+            await ShowPreviewInWebView(p.Gen, p.NewHtml, p.NewPreview, p.BasePreview);
+        }
+
+        /// <summary>
+        /// R2-5: EnsureCoreWebView2Async + navigate — the shared tail of <see cref="RefreshPreview"/>
+        /// and the deferred flush, in the working browser window's ordering (ShowHtmlInBrowser:
+        /// init after the window is live, then navigate).
+        /// </summary>
+        private async Task ShowPreviewInWebView(int gen, string newHtml, string newPreview, string basePreview)
+        {
+            if (_previewView == null)
+            {
+                return;
+            }
+
+            if (!_previewBroken && _previewView.CoreWebView2 == null)
+            {
+                try
+                {
+                    await _previewView.EnsureCoreWebView2Async();
+                }
+                catch
+                {
+                    // Runtime missing — the host keeps a read-only raw view instead.
+                    _previewBroken = true;
+                    _previewView = null;
+                }
+            }
+
+            if (gen != _previewGen)
+            {
+                return;
+            }
+
+            if (_previewView == null)
+            {
+                ShowPreviewFallback(newHtml, newPreview, basePreview);
+                return;
+            }
 
             string page = BuildPreviewPage(newHtml, newPreview, basePreview, PreviewCssFiles());
 
@@ -2775,11 +3392,25 @@ namespace SlideCreater
                 }
             }
 
-            if (match == null && chunk.Fingerprint != null)
+            // R2-5: chunk.Fingerprint (the full fingerprint) has no production writer — the marker
+            // carries only the 16-hex src (chunk.SourceFingerprint), and the snapshot stores the
+            // full fingerprint. Join on the same src prefix — the generator's join key
+            // (ElementFingerprinter.ShortSrc) — so a chunk whose marker id no longer matches the
+            // snapshot still finds its stored preview.
+            if (match == null && chunk.SourceFingerprint != null && chunk.SourceFingerprint.Length > 0)
             {
                 foreach (SnapshotElement se in _snapshot.Elements)
                 {
-                    if (se != null && string.Equals(se.Fingerprint, chunk.Fingerprint, StringComparison.Ordinal))
+                    if (se == null || se.Fingerprint == null)
+                    {
+                        continue;
+                    }
+
+                    if (se.Fingerprint.Length >= chunk.SourceFingerprint.Length &&
+                        string.Equals(
+                            se.Fingerprint.Substring(0, chunk.SourceFingerprint.Length),
+                            chunk.SourceFingerprint,
+                            StringComparison.Ordinal))
                     {
                         match = se;
                         break;

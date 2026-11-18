@@ -126,7 +126,9 @@ a visible re-prefill — pick one and document it.
 ### 2b. Add/delete/modified coloring + switchable reference side
 
 **Status (2026-11-16): IMPLEMENTED — gates green (build 0 errors / 339 warnings baseline; tests
-358/358); manual case R21 appended (pending run).**
+358/358); manual case R21 appended (pending run). The reference-selector mechanics below are
+unchanged; the palette and legend were superseded by R2-2 (rework, complete 2026-11-18 — strong
+KDiff3-like colors, direction-aware reference-keyed classification; manual case R32).**
 
 - Merged ghost-line view (interpretation B): each pane renders the line diff of its own text against
   the selected reference via the pure `LineDiff.Diff(reference, pane, 0)` (context 0 → maximal change
@@ -340,6 +342,12 @@ Six follow-ups from using the round-1 UI. Each is independently shippable; the s
 constraints (zero new warnings, engine purity, WPF built programmatically, non-modal, and a manual
 check + a `reimport-manual-tests.md` case starting at **R24**) apply to each.
 
+> **Rework (2026-11-17).** After round-2 shipped, the user came back with sharper feedback on
+> **R2-2, R2-4 and R2-5** — all three are being **reworked** (their earlier "IMPLEMENTED" status is
+> superseded). R2-1, R2-3, R2-6 stand as implemented. The rework requirements are written into each
+> item below and the build order at the end. Manual cases for the rework start at **R30** (R24–R29
+> remain the pending round-2 runs).
+
 ### R2-1. The splitter bar is invisible and only resizes one side
 
 **Status (2026-11-17): IMPLEMENTED — gates green (build 0 errors / 339 warnings baseline; tests
@@ -372,10 +380,70 @@ smaller (down to the 220px min); no other regression.
 
 ---
 
-### R2-2. Colored diff: highlight only the changed region within a modified line
+### R2-2. Colored diff: KDiff3-style strong coloring, keyed to the selected reference
 
-**Status (2026-11-17): IMPLEMENTED — gates green (build 0 errors / 339 warnings baseline;
-tests 370/370, new baseline — 11 new `CharDiff` engine tests).** New pure engine utility
+**Status (2026-11-18): COMPLETE — gates green (build 0 errors / 339 warnings baseline; tests
+403/403 = baseline 393 + 10 new `CharDiff.ChangedRegionsPaired` tests); manual case R32 in
+`reimport-manual-tests.md` (pending user run in the live app). The user found the colors "too mild"
+and the added/removed/modified logic "not quite right" relative to the selected reference; the
+rework delivered the KDiff3-style strong palette with direction-aware, reference-keyed
+classification and paired old+new character regions — in BOTH Element and Whole file modes (the
+original R2-2 intra-line base — the `CharDiff` engine utility and `PaneLine.RefText` plumbing —
+is reused). Original implementation below.**
+
+**Rework requirements (2026-11-17, user verbatim).** "the colors are too mild. Also, the logic
+doesn't quite seem right. I want the added/removed/modified coloring (based on the selected
+reference version) to highlight in a similar manner to how kdiff3 does it."
+
+Concretely:
+- **Strong palette (KDiff3-like, high contrast).** Replace the pale tints (`#E6FFCC` added /
+  `#FFC8C8` deleted) with saturated, clearly distinct colors: **Added = strong green**, **Deleted
+  = strong red**, **Modified = strong amber/yellow** line background, with the changed characters
+  inside a Modified line tinted a darker accent (the pane side's additions green-tinted, its
+  removals red-tinted). The legend is updated to match.
+- **Reference-keyed, direction-aware logic.** The added/removed/modified classification of each
+  line must be correct **relative to the selected reference version** (the BASE / CURRENT / NEW
+  combo). A line present only in the pane is "added" when the pane side is newer than the
+  reference and "removed" when the pane side is older; a line present only in the reference is the
+  opposite. This is the "logic doesn't quite seem right" fix — today a pane-older-than-reference
+  still shows its extra lines green (as if added). Ordinal convention: BASE = 0, CURRENT = 1,
+  NEW = 2.
+- **Paired character regions.** `CharDiff` gains a paired API returning **both** the old-side and
+  new-side changed ranges from the same LCS backtrack (today only the new side is reported), so a
+  Modified line can tint the pane side's additions and removals correctly on either side.
+
+**Fix (engine + UI).**
+- **Engine** (`CharDiff.cs`): add `ChangedRegionsPaired(oldText, newText)` returning
+  `(List<CharRange> oldRanges, List<CharRange> newRanges)` computed from one shared LCS backtrack
+  (the existing `ChangedMask` extended to mark both sides), reusing `MergeRegions` per side. Keep
+  `ChangedRegions` (new-side only) as a convenience wrapper so existing tests/callers are
+  unaffected. New pure engine tests pin both sides.
+- **UI** (`LSBReImportDiffUI.xaml.cs`):
+  - Strong brushes: `LineAddedBrush` → strong green, `LineDeletedBrush` → strong red, add a
+    `LineModifiedBrush` → strong amber/yellow (re-introduced as the Modified line background).
+  - `MergedAgainstReference` becomes direction-aware: it receives the pane side and the reference
+    side (or their ordinals) and classifies pane-only / reference-only lines as Added or Deleted
+    per the ordinal rule above (Modified pairs unchanged).
+  - `MakeLinePane` / `AppendCharHighlightedRuns`: Modified lines get the amber background; the
+    pane line's changed characters are tinted green when the pane is newer than the reference, red
+    when older (using the paired ranges, selecting the pane side's range set).
+  - Legend text updated to the new palette.
+
+**Acceptance.** With a long modified element: Added lines are unmistakably green, Deleted lines
+unmistakably red, Modified lines amber with only the changed characters further tinted; switching
+the reference combo re-keys the added/removed direction so a pane older than the reference shows
+its extra lines as **removed (red)**, not added; the two original intra-line examples
+(`"ladies"`, `"folks"`) still highlight only the changed characters.
+
+**Priority:** P0 — the user's core "color the diff" ask, reworked.
+
+---
+
+### R2-2 (original, superseded as the primary ask but kept as the base)
+
+**Status (2026-11-17): IMPLEMENTED (base of the rework) — gates green (build 0 errors / 339
+warnings baseline; tests 370/370, new baseline — 11 new `CharDiff` engine tests).** New pure
+engine utility
 `CharDiff` (`LutheRun\ReImport\CharDiff.cs`, the `LineDiff` precedent — pure, no new
 NuGet): character-level LCS with the same deterministic tie-break as `LineDiff`; changed
 fragments of the NEW line separated by ≤ 3 unchanged characters merge into one region (so
@@ -456,10 +524,66 @@ capture.
 
 ---
 
-### R2-4. More line context: scrollbars + add/remove N lines
+### R2-4. View the entire file per pane + cross-pane scroll sync
 
-**Status (2026-11-17): IMPLEMENTED — gates green (build 0 errors / 339 warnings baseline; tests
-359/359).** `panesHost` is now a three-row Grid (Auto header / **Star body** / Auto note) so the
+**Status (2026-11-17): REWORK IN PROGRESS — the original R2-4 (progressive `-10/+10` context window
+with "N lines hidden" markers) is superseded. The user wants to be able to see the **whole file** in
+each pane (not just the element's generated code), with **synchronized scrolling** across panes that
+stays aligned even when the line counts differ (deletions). Original implementation below (the
+bounded `panesHost` Grid and the `ScrollViewer` panes are reused).**
+
+**Rework requirements (2026-11-17, user verbatim).** "I want a robust solution where we can view
+more source (even stuff that the element itself didn't generate), so we can view above/below past to
+ultimately see the entire file if required. We should also match scrolling, so scrolling 1 view
+scrolls the other. We'll need a solution to handle deletions so the scrolls line up even if the # of
+source lines differ."
+
+Concretely:
+- **Whole-file panes.** Each pane (BASE / CURRENT / NEW) can show the **entire file** —
+  `_report.Result.BaseText` / `CurrentText` / `NewText` — not only the selected element's chunk. An
+  "Element | Whole file" toggle in the pane header switches modes; the selected element's span
+  (`chunk.LineStart`–`chunk.LineEnd`, 1-based, per side) is still highlighted so the user can find
+  it inside the whole file. The R2-2 reference-keyed coloring applies in both modes.
+- **Cross-pane scroll sync.** Scrolling any whole-file pane scrolls the other whole-file panes to
+  the corresponding line (scroll one view, the others follow), with a feedback guard so the
+  programmatic scroll doesn't re-trigger.
+- **Robust to differing line counts.** Line correspondence is computed by the pure engine
+  (`LineDiff` LCS, the same alignment the hunks use): for each line on one side, the corresponding
+  line on the other side. Deletions/insertions map best-effort (a deleted line has no counterpart;
+  the mapping clamps), so the panes stay aligned even when the files have different line counts.
+
+**Fix (engine + UI).**
+- **Engine** (`LineDiff.cs`): add `LineMap(string oldText, string newText)` returning `int[]` where
+  `map[oldLine]` = the corresponding new line index (0-based) or `-1` when the old line has no
+  counterpart (pure deletion). Built from the same LCS edit-ops as the hunks (a shared private
+  helper), so it is deterministic and consistent with the hunk view. The reverse map (new → old) is
+  derived by inverting. New pure engine tests pin the mapping for add/delete/modify shapes.
+- **UI** (`LSBReImportDiffUI.xaml.cs`):
+  - "Element | Whole file" toggle in the pane header (a two-state button or radio pair) that
+    re-renders the pane grid in place (no decision-state change).
+  - Whole-file mode: `PanesFor` returns the full side text; `MakeLinePane` renders every line with
+    the R2-2 coloring against the reference side, fixed row height (no wrap; horizontal scroll for
+    long lines) so line offsets are stable, and highlights the selected chunk's span (a distinct
+    left-border accent or subtle band) so the element is findable in the file.
+  - Scroll sync: each whole-file pane's `ScrollViewer` exposes its top line; on `ScrollChanged` of
+    the driving pane, compute each other pane's target line via the `LineDiff` line map and set its
+    `VerticalOffset` (top line × row height) with a re-entrancy guard. Element mode keeps the
+    existing wrap + independent scroll (the chunks are short).
+
+**Acceptance.** Toggling "Whole file" shows the full file in each pane with the element's span
+still highlighted; scrolling one pane scrolls the others to the matching line (verify with an
+element that has deletions so the line counts differ — the panes stay aligned); the R2-2 coloring
+is present in whole-file mode; nothing else regresses.
+
+**Priority:** P0 — the user's "see the whole file" ask, reworked.
+
+---
+
+### R2-4 (original, superseded as the primary ask but kept as the base)
+
+**Status (2026-11-17): IMPLEMENTED (base of the rework) — gates green (build 0 errors / 339
+warnings baseline; tests 359/359).** `panesHost` is now a three-row Grid (Auto header / **Star
+body** / Auto note) so the
 pane grid is bounded and the panes' `VerticalScrollBarVisibility=Auto` `ScrollViewer`s activate —
 long bodies scroll. The header row carries **Pane context: [-10] value [+10]** (`MakeContextStepButton`
 / `PaneContextStep_Click`): it steps a window-level `_paneContext` (default 10, floor 0) and
@@ -497,10 +621,80 @@ else regresses.
 
 ---
 
-### R2-5. HTML preview: the rendered view is the main display (it's currently backwards)
+### R2-5. HTML preview: actually populated, by default, and correlated to the source element
 
-**Status (2026-11-17): IMPLEMENTED — gates green (build 0 errors / 339 warnings baseline; tests
-359/359).** The detail zone is now a four-row Grid: a Star rendered-preview zone (min 140px) sits
+**Status (2026-11-17): REWORK IN PROGRESS — the original R2-5 (rendered view as the main display)
+is kept, but the user reports the previews "aren't ever populated" (only "View in browser" works)
+and that some elements that should have a source HTML don't. Root causes confirmed: (a) the NEW-side
+`chunk.Source` / `chunk.SourceHtmlPreview` are **never written in production** —
+`PipelineRunner.RunAsync` (`:165`) sets `result.NewElements = markerParse.Chunks` and **discards
+`parser.ServiceElements`**, the live DOM that carries each element's `SourceElements`; and (b)
+`RefreshPreview` attaches + navigates the in-app WebView2 **before the window is shown**, unlike the
+working "View in browser" path (attach → `Show()` → init → navigate). Original implementation below
+(the main-display layout, WebView2 host, raw-debug window and CSS sidecar plumbing are reused).**
+
+**Rework requirements (2026-11-17, user verbatim).** "The previews aren't ever populated. But
+clicking the view in browser option works. It should be loaded by default. Also, some elements which
+should have html source don't appear to. Do a deep dive to figure out why. We may need to widen the
+search/change logic. Look at how the import debugger works, when it assigns/correlates xenon code to
+it's sourcing/generating html element. We want this type of logic to be mimicked here."
+
+Root causes (confirmed by deep dive):
+- **NEW side has no data.** `ImportChunk.Source` (`:61`) and `SourceHtmlPreview` (`:87`) have **zero
+  production writers** (repo-wide grep; only `ThreeWayChunkDifferTests` writes them).
+  `PipelineRunner.RunAsync` discards `parser.ServiceElements` after `CompileToXenon`, so
+  `FullNewHtml(chunk)` (which serializes `chunk.Source.OuterHtml`) always returns `""` and
+  `chunk.SourceHtmlPreview` is always `""`.
+- **BASE side lookup is too narrow.** `LookupBasePreview` matches by `chunk.Id` then
+  `chunk.Fingerprint` — but `chunk.Fingerprint` has **no production writers** (dead), and it never
+  uses `chunk.SourceFingerprint` (the stable 16-hex `src`), the key `ImportSnapshotBuilder` actually
+  indexes the snapshot by.
+- **Correlation model.** The Import Debugger (`LSBImportWizardUI` →
+  `LSBReCompiler.GenerateHTMLReport`) does no key-matching: it walks `parser.ServiceElements` in
+  order and prints each element's parser-captured `SourceElements`. The fix is to **not discard that
+  live DOM** — bridge it onto the marker chunks.
+- **In-app navigation ordering.** `RefreshPreview` is `async void`, fires during `BuildDetail`
+  (before the window's `Show()`), and navigates before the view has a live window; the browser path
+  works because it attaches, `Show()`s, then inits and navigates.
+
+**Fix (engine + UI).**
+- **Engine (the bridge).** In `PipelineRunner.RunAsync`, after `CompileToXenon` and before parsing
+  the markers, bridge `parser.ServiceElements[i].SourceElements` onto the NEW-side `ImportChunk`s:
+  - Index the service elements by the marker's 16-hex `src` prefix (reuse the
+    `ImportSnapshotBuilder.IndexElementsBySource` pattern — re-fingerprint exactly as the generator
+    does, key by `ElementFingerprinter.ShortSrc`), so the join key matches the marker's
+    `chunk.SourceFingerprint`.
+  - For each chunk, set `chunk.Source` = the element's captured source DOM element and
+    `chunk.SourceHtmlPreview` = its normalized preview HTML (the `SourceOuterHtml` helper).
+  - **Widen the search** (per the user): when the `src` join misses, fall back to
+    type + `TextSimilarity` (the `ChunkAligner.TextSimilarity` / `ChunkAligner.Align` machinery) so
+    elements whose fingerprint drifted still correlate; record the guess so the UI can flag it.
+- **UI (BASE side).** `LookupBasePreview` gains a `chunk.SourceFingerprint` fallback: match the
+  snapshot element whose `Fingerprint` starts with the chunk's 16-hex `src` (the key
+  `ImportSnapshotBuilder` indexes by), in addition to the existing Id / Fingerprint matches.
+- **UI (ordering).** Rework `RefreshPreview` to mirror the working browser path: attach the view to
+  the host, ensure the window is shown, then `EnsureCoreWebView2Async`, then navigate — so the
+  in-app preview is **loaded by default** the moment an element is selected (keep the `_previewGen`
+  guard and the raw-`TextBox` fallback).
+- **UI (dead code that becomes live).** Once `chunk.Source` / `SourceHtmlPreview` are populated, the
+  currently-dead `ComputeReason` `:461` newPreview comparison and the `FullNewHtml` path light up;
+  the legend / status text should reflect the populated state.
+
+**Acceptance.** Selecting an element **immediately** shows a **populated** rendered NEW | BASE
+preview in the main display (not blank); elements that the parser captured source for show their
+source HTML on **both** sides; the previously-blank elements now correlate (via the widened
+`src`-then-similarity search); "View in browser…" and the in-app view show the same content; the
+raw-debug window still works.
+
+**Priority:** P0 — the user's "previews aren't ever populated" blocker, reworked.
+
+---
+
+### R2-5 (original, superseded as the primary ask but kept as the base)
+
+**Status (2026-11-17): IMPLEMENTED (base of the rework) — gates green (build 0 errors / 339
+warnings baseline; tests 359/359).** The detail zone is now a four-row Grid: a Star rendered-preview
+zone (min 140px) sits
 between the pane row and the bottom zone — a persistent WebView2 in `previewHost` (created
 lazily, `_previewGen` guards a slow first init against a later selection), showing the same
 side-by-side NEW | BASE page as "Open in browser…" (`BuildPreviewPage` is now flex two-column),
@@ -621,3 +815,17 @@ Each item, when implemented, gets: the standing-constraint gates re-run (build 0
 baseline; tests green — **the count shifted after R2-6**: 358 → **359**, which changed the
 REMOVED/CONFLICT defaults and their assertions), a manual check in the running app, and a new case
 appended to `SlideCreater\Docs\reimport-manual-tests.md` (round-2 cases continue from **R24**).
+
+**Round-2 rework order** (R2-1, R2-3, R2-6 stand; R2-2 / R2-4 / R2-5 reworked), 2026-11-17:
+
+1. **R2-5** (preview actually populated) — the data bridge (`parser.ServiceElements` → NEW-side
+   chunks in `PipelineRunner`) is the dependency for everything the user sees in the preview; the
+   `LookupBasePreview` fallback and the `RefreshPreview` ordering fixes ride on it. Do it first.
+2. **R2-4** (whole-file panes + scroll sync) — needs the `LineDiff.LineMap` engine addition and
+   re-renders the pane grid; it also establishes the whole-file rendering path the reworked R2-2
+   coloring must work in.
+3. **R2-2** (KDiff3-style strong coloring, reference-keyed) — pure rendering + the paired
+   `CharDiff` API on top of the existing base; last because it only restyles what R2-4's panes
+   already render (both element mode and whole-file mode).
+
+Rework manual cases continue from **R30** (R30 = R2-5, R31 = R2-4, R32 = R2-2).

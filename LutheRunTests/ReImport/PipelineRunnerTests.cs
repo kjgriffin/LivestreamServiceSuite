@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading.Tasks;
 
 using AngleSharp.Dom;
+using AngleSharp.Html.Parser;
 
 using CommonVersionInfo;
 using LutheRun.Elements.Interface;
@@ -347,6 +348,206 @@ namespace LutheRun.ReImport.Tests
             callback(null, "url", "   ", "LSB");
 
             Assert.HasCount(0, staged, "blank asset names are dropped");
+        }
+
+        #endregion
+
+        #region R2-5: source DOM bridge (ui-improvement.plan.md)
+
+        /// <summary>A minimal <c>ILSBElement</c> for the bridge tests (unknown types fingerprint on type + index alone).</summary>
+        sealed class BridgeTestElement : ILSBElement
+        {
+            public string PostsetCmd { get; set; } = "";
+            public string DebugString() => "";
+            public string XenonAutoGen(LSBImportOptions importOptions, ref int indentDepth, int indentSpace, ParsedLSBElement fullInfo, Dictionary<string, string> extraFiles) => "";
+            public IElement SourceHTML => null!;
+            public BlockType BlockType(LSBImportOptions importOptions) => Pilot.BlockType.HYMN;
+        }
+
+        /// <summary>
+        /// A one-element service element with a live source DOM node, plus the generator src key the
+        /// marker would carry (the <see cref="ElementFingerprinter.ShortSrc"/> of the element at
+        /// intra-type index <paramref name="intraTypeIndex"/> — the bridge's join key).
+        /// </summary>
+        static (ParsedLSBElement se, IElement dom, string src) MakeBridgedElement(
+            string domId, string innerHtml, int intraTypeIndex = 0)
+        {
+            var parser = new HtmlParser();
+            IDocument doc = parser.ParseDocument("<html><body><div id=\"" + domId + "\">" + innerHtml + "</div></body></html>");
+            IElement el = doc.All.First(e => e.Id == domId);
+
+            BridgeTestElement element = new BridgeTestElement();
+            ParsedLSBElement se = new ParsedLSBElement
+            {
+                ElementOrder = 1,
+                LSBElement = element,
+                Generator = "test",
+                SourceElements = new[] { el },
+            };
+
+            string src = ElementFingerprinter.ShortSrc(
+                ElementFingerprinter.Fingerprint(element, intraTypeIndex));
+            return (se, el, src);
+        }
+
+        static ImportChunk MakeChunk(string src)
+        {
+            return new ImportChunk
+            {
+                Id = "el-" + src.Substring(0, 4),
+                SourceFingerprint = src,
+            };
+        }
+
+        [TestMethod]
+        public void Bridge_MatchedChunk_GetsSourceAndPreview()
+        {
+            (ParsedLSBElement se, IElement dom, string src) = MakeBridgedElement("a", "hello bridge");
+            ImportChunk chunk = MakeChunk(src);
+
+            PipelineRunner.BridgeSourceElements(new[] { chunk }, new[] { se });
+
+            Assert.AreSame(dom, chunk.Source, "the live source DOM element lands on the chunk");
+            Assert.AreEqual(dom.OuterHtml, chunk.SourceHtmlPreview, "the preview is the source outer HTML");
+        }
+
+        [TestMethod]
+        public void Bridge_NullOrEmptyArguments_NoThrow()
+        {
+            (ParsedLSBElement se, _, string src) = MakeBridgedElement("a", "x");
+            ImportChunk chunk = MakeChunk(src);
+
+            // A throw fails the test (the codebase's no-throw pattern).
+            PipelineRunner.BridgeSourceElements(null, null);
+            PipelineRunner.BridgeSourceElements(new[] { chunk }, null);
+            PipelineRunner.BridgeSourceElements(null, new[] { se });
+            PipelineRunner.BridgeSourceElements(new[] { chunk }, new ParsedLSBElement[0]);
+            // A null-LSBElement entry (raw XenonCode only) is skipped, not thrown on.
+            ParsedLSBElement raw = new ParsedLSBElement { ElementOrder = 1, Generator = "test" };
+            PipelineRunner.BridgeSourceElements(new[] { chunk }, new[] { raw });
+
+            Assert.IsNull(chunk.Source, "a chunk with no bridgeable element stays unbridged");
+        }
+
+        [TestMethod]
+        public void Bridge_UnmatchedChunk_Unchanged()
+        {
+            (ParsedLSBElement se, IElement dom, string src) = MakeBridgedElement("a", "x");
+            ImportChunk chunk = MakeChunk("0123456789abcdef");
+
+            PipelineRunner.BridgeSourceElements(new[] { chunk }, new[] { se });
+
+            Assert.IsNull(chunk.Source, "an unmatched chunk is not bridged");
+            Assert.IsTrue(string.IsNullOrEmpty(chunk.SourceHtmlPreview), "an unmatched chunk's preview stays empty");
+        }
+
+        [TestMethod]
+        public void Bridge_MalformedChunk_Skipped()
+        {
+            (ParsedLSBElement se, IElement dom, string src) = MakeBridgedElement("a", "x");
+            ImportChunk chunk = MakeChunk(src);
+            chunk.Malformed = true;
+
+            PipelineRunner.BridgeSourceElements(new[] { chunk }, new[] { se });
+
+            Assert.IsNull(chunk.Source, "malformed chunks are never auto-bridged (plan §7 R2)");
+        }
+
+        [TestMethod]
+        public void Bridge_AlreadyBridged_StaysUnchanged()
+        {
+            (ParsedLSBElement se, IElement dom, string src) = MakeBridgedElement("a", "x");
+            (ParsedLSBElement se2, IElement dom2, _) = MakeBridgedElement("b", "y");
+            ImportChunk chunk = MakeChunk(src);
+            chunk.Source = dom2;
+            chunk.SourceHtmlPreview = "kept";
+
+            PipelineRunner.BridgeSourceElements(new[] { chunk }, new[] { se });
+
+            Assert.AreSame(dom2, chunk.Source, "an already-populated chunk is left alone (idempotent)");
+            Assert.AreEqual("kept", chunk.SourceHtmlPreview);
+        }
+
+        [TestMethod]
+        public void Bridge_FilteredAndAutoGenElements_NotIndexed()
+        {
+            (ParsedLSBElement se, IElement dom, string src) = MakeBridgedElement("a", "x");
+            se.FilterFromOutput = true;
+            ImportChunk chunkA = MakeChunk(src);
+
+            (ParsedLSBElement se2, IElement dom2, string src2) = MakeBridgedElement("b", "y");
+            se2.Generator = "XenonAutoGen";
+            ImportChunk chunkB = MakeChunk(src2);
+
+            PipelineRunner.BridgeSourceElements(new[] { chunkA, chunkB }, new[] { se, se2 });
+
+            Assert.IsNull(chunkA.Source, "FilterFromOutput elements are not emitted (XenonGenerator.cs:332) — no bridge");
+            Assert.IsNull(chunkB.Source, "XenonAutoGen pseudo-elements are never el- chunks — no bridge");
+        }
+
+        [TestMethod]
+        public void Bridge_PreviewTruncatedAt4KB_ButSourceIsFullDom()
+        {
+            string longInner = string.Concat(Enumerable.Repeat("lorem ipsum dolor sit amet ", 200)); // ~6.4 KB
+            (ParsedLSBElement se, IElement dom, string src) = MakeBridgedElement("big", longInner);
+            Assert.IsTrue(dom.OuterHtml.Length > 4 * 1024, "test setup: outer html must exceed the 4 KB bound");
+            ImportChunk chunk = MakeChunk(src);
+
+            PipelineRunner.BridgeSourceElements(new[] { chunk }, new[] { se });
+
+            Assert.AreSame(dom, chunk.Source, "Source is the live DOM (unbounded) — serialization is the UI's concern");
+            Assert.AreEqual(4 * 1024, chunk.SourceHtmlPreview.Length, "the preview is cut at exactly the 4 KB bound");
+            Assert.AreEqual(dom.OuterHtml.Substring(0, 4 * 1024), chunk.SourceHtmlPreview, "the preview is the prefix of the source outer HTML");
+        }
+
+        [TestMethod]
+        public void Bridge_IntraTypeCounter_DistinguishesSameTypeElements()
+        {
+            // Two elements of the same fake type: the second is indexed at intra-type index 1
+            // (the generator's counter) — each chunk must land on its own element's DOM.
+            (ParsedLSBElement seA, IElement el1, string srcA) = MakeBridgedElement("e1", "first");
+            (ParsedLSBElement seB, IElement el2, string srcB) = MakeBridgedElement("e2", "second", intraTypeIndex: 1);
+            Assert.AreNotEqual(srcA, srcB, "test setup: the intra-type index must change the src key");
+            ImportChunk chunkA = MakeChunk(srcA);
+            ImportChunk chunkB = MakeChunk(srcB);
+
+            PipelineRunner.BridgeSourceElements(new[] { chunkA, chunkB }, new[] { seA, seB });
+
+            Assert.AreSame(el1, chunkA.Source, "the first element's chunk bridges to the first element's DOM");
+            Assert.AreSame(el2, chunkB.Source, "the second element's chunk bridges to the second element's DOM");
+        }
+
+        [TestMethod]
+        public async Task Bridge_EndToEnd_Fixture1_ElChunksCarrySourceDom()
+        {
+            // The production path: RunAsync must bridge the parser's live DOM onto the NEW-side
+            // marker chunks — the Import Debugger's correlation. Before R2-5, chunk.Source and
+            // chunk.SourceHtmlPreview had no production writers and the diff window's NEW-side
+            // preview (FullNewHtml) was always empty.
+            string fixture = FixturePath("fixture1-full-service.html");
+            OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions());
+            ImportSnapshot snapshot = await BuildSnapshot("fixture1-full-service.html");
+
+            ReImportResult result = await new PipelineRunner().RunAsync(fixture, options, snapshot);
+
+            Assert.IsTrue(result.Succeeded, string.Join("; ", result.Errors));
+
+            var elChunks = result.NewElements
+                .Where(c => c != null && !c.Malformed && c.Id != null && c.Id.StartsWith("el-", StringComparison.Ordinal))
+                .ToList();
+            Assert.IsTrue(elChunks.Count > 0, "fixture1 has element chunks");
+
+            var bridged = elChunks
+                .Where(c => c.Source != null && !string.IsNullOrEmpty(c.SourceHtmlPreview))
+                .ToList();
+            Assert.IsTrue(bridged.Count > 0,
+                "the bridge must populate Source/SourceHtmlPreview on at least one el- chunk");
+
+            foreach (ImportChunk c in bridged)
+            {
+                Assert.IsTrue(c.Source.OuterHtml.Length > 0, "bridged Source must serialize");
+                Assert.IsTrue(c.SourceHtmlPreview.Length <= 4 * 1024, "preview capped at the 4 KB bound");
+            }
         }
 
         #endregion

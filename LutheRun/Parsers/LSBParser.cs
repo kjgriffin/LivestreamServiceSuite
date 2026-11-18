@@ -609,6 +609,10 @@ namespace LutheRun.Parsers
                         {
                             LSBElement = new LSBElementIsPrefab(prefabs[ctext], element.StrippedText(), element, BlockType.CREED),
                             Generator = $"{parGen}; (E) => E has <Caption>",
+                            // R2-5: parity with the themed branch below — without SourceElements
+                            // the re-import bridge (and the debugger's correlation) had no source
+                            // DOM to print for unthemed creeds.
+                            SourceElements = element.ItemAsEnumerable(),
                             ParentSourceElement = parent,
                             Ancestory = p,
                         });

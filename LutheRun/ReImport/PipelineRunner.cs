@@ -1,4 +1,7 @@
+using AngleSharp.Dom;
+
 using LutheRun.Parsers;
+using LutheRun.Parsers.DataModel;
 
 using System;
 using System.Collections.Generic;
@@ -6,6 +9,7 @@ using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -162,8 +166,155 @@ namespace LutheRun.ReImport
             }
 
             result.NewText = newText;
+
+            // --- R2-5 (ui-improvement.plan.md): bridge the parser's live source DOM onto the
+            //     NEW-side marker chunks — the Import Debugger's correlation (it walks
+            //     parser.ServiceElements in order and prints each element's SourceElements),
+            //     keyed the way the generator keys its markers. Before this, chunk.Source and
+            //     chunk.SourceHtmlPreview had no production writers, so the diff window's
+            //     NEW-side preview (FullNewHtml) was always empty. ---
+            BridgeSourceElements(markerParse.Chunks, parser.ServiceElements);
+
             result.NewElements = markerParse.Chunks;
             return result;
+        }
+
+        /// <summary>
+        /// R2-5: bridges the parser's live source DOM onto the NEW-side marker chunks — the same
+        /// correlation the Import Debugger does (<c>LSBReCompiler.GenerateHTMLReport</c> walks
+        /// <c>parser.ServiceElements</c> in order and prints each element's
+        /// <c>SourceElements</c>), keyed the way the generator keys its markers: each element is
+        /// re-fingerprinted exactly as <see cref="XenonGenerator"/> does (skip
+        /// <c>FilterFromOutput</c>; 0-based intra-type counter keyed by
+        /// <see cref="ElementFingerprinter.TypeNameOf"/>) and matched against the marker's 16-hex
+        /// <c>src</c> (<see cref="ImportChunk.SourceFingerprint"/>) via
+        /// <see cref="ElementFingerprinter.ShortSrc"/>.
+        /// <para>
+        /// For each element chunk that matches, sets <see cref="ImportChunk.Source"/> (the live DOM
+        /// element — its <c>OuterHtml</c> is the diff window's rendered NEW-side preview) and
+        /// <see cref="ImportChunk.SourceHtmlPreview"/> (the concatenated source-element markup,
+        /// truncated at the same 4 KB bound the snapshot builder uses for the BASE-side preview).
+        /// <c>sys:*</c> chunks and unmatched <c>el-*</c> chunks stay unbridged (no live DOM).
+        /// </para>
+        /// <para>
+        /// Engine-pure (no UI) and never throws: null/empty arguments are a no-op and DOM
+        /// serialization is best-effort (a failure just leaves the preview empty). Idempotent —
+        /// chunks that already have <c>Source</c> are left alone.
+        /// </para>
+        /// </summary>
+        internal static void BridgeSourceElements(
+            IEnumerable<ImportChunk> chunks,
+            IEnumerable<ParsedLSBElement> serviceElements)
+        {
+            if (chunks == null || serviceElements == null)
+            {
+                return;
+            }
+
+            // Index the elements by their generator src key — the loop XenonGenerator runs
+            // (and ImportSnapshotBuilder.IndexElementsBySource mirrors): skip nulls and
+            // auto-gen pseudo-elements and filtered elements; 0-based intra-type counter.
+            var bySrc = new Dictionary<string, ParsedLSBElement>(StringComparer.Ordinal);
+            var intraTypeCounters = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            foreach (ParsedLSBElement se in serviceElements)
+            {
+                if (se == null || se.LSBElement == null)
+                {
+                    continue;
+                }
+                if (se.Generator == "XenonAutoGen")
+                {
+                    continue; // auto-inserted pseudo-elements — never el- chunks
+                }
+                if (se.FilterFromOutput)
+                {
+                    continue; // XenonGenerator.cs:332 — filtered elements are not emitted
+                }
+
+                string typeName = ElementFingerprinter.TypeNameOf(se.LSBElement);
+                int intraTypeIndex;
+                intraTypeCounters.TryGetValue(typeName, out intraTypeIndex);
+                intraTypeCounters[typeName] = intraTypeIndex + 1;
+
+                string src = ElementFingerprinter.ShortSrc(
+                    ElementFingerprinter.Fingerprint(se.LSBElement, intraTypeIndex));
+                if (!bySrc.ContainsKey(src))
+                {
+                    bySrc.Add(src, se);
+                }
+            }
+
+            foreach (ImportChunk chunk in chunks)
+            {
+                if (chunk == null || chunk.Malformed || chunk.Source != null)
+                {
+                    continue;
+                }
+
+                ParsedLSBElement se;
+                if (string.IsNullOrEmpty(chunk.SourceFingerprint) ||
+                    !bySrc.TryGetValue(chunk.SourceFingerprint, out se))
+                {
+                    continue; // sys:* region, or an el-* chunk whose element did not survive the run
+                }
+
+                chunk.Source = se.ParentSourceElement ?? FirstSourceElement(se);
+                chunk.SourceHtmlPreview = SourceHtmlPreviewOf(se);
+            }
+        }
+
+        /// <summary>R2-5: the first non-null source DOM element of <paramref name="se"/>, or null.</summary>
+        static IElement FirstSourceElement(ParsedLSBElement se)
+        {
+            if (se == null || se.SourceElements == null)
+            {
+                return null;
+            }
+
+            foreach (IElement el in se.SourceElements)
+            {
+                if (el != null)
+                {
+                    return el;
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// R2-5: the element's source outer HTML — the concatenation of its source DOM
+        /// elements' <c>OuterHtml</c> (the Import Debugger's display; the same value the snapshot
+        /// builder stores as the BASE-side preview, truncated at 4 KB). Empty string when there
+        /// is nothing to serialize (never throws).
+        /// </summary>
+        static string SourceHtmlPreviewOf(ParsedLSBElement se)
+        {
+            if (se == null || se.SourceElements == null)
+            {
+                return "";
+            }
+
+            var sb = new StringBuilder();
+            try
+            {
+                foreach (IElement el in se.SourceElements)
+                {
+                    if (el != null)
+                    {
+                        sb.Append(el.OuterHtml);
+                    }
+                }
+            }
+            catch
+            {
+                // Serialization can throw on exotic trees — an empty preview is a legal fallback.
+            }
+
+            const int maxChars = 4 * 1024; // ImportSnapshotBuilder.PreviewHtmlMaxChars
+            string html = sb.ToString();
+            return html.Length <= maxChars ? html : html.Substring(0, maxChars);
         }
 
         /// <summary>

@@ -489,6 +489,105 @@ namespace LutheRun.ReImport.Tests
         }
 
         #endregion
+
+        #region TryFindSpan (R2-4: whole-file chunk span location)
+
+        [TestMethod]
+        public void TryFindSpan_WellFormed_File_Returns_Parsed_Spans()
+        {
+            string input = JoinLines(WellFormedLines);
+            XenonMarkerParseResult r = XenonMarkerParser.Parse(input);
+
+            // el-0001: start line 7 (WellFormedLines[6]), end line 10 (WellFormedLines[9]).
+            int start, end;
+            Assert.IsTrue(XenonMarkerParser.TryFindSpan(input, "el-0001", out start, out end));
+            Assert.AreEqual(7, start);
+            Assert.AreEqual(10, end);
+            // Same span as the full parse would report (consistency with ParsedSpan).
+            ParsedSpan parsed = r.Spans.Find(s => s.Marked && s.Chunk != null && s.Chunk.Id == "el-0001");
+            Assert.IsNotNull(parsed);
+            Assert.AreEqual(parsed.StartLine, start);
+            Assert.AreEqual(parsed.EndLine, end);
+
+            // sys:header: start line 2, end line 4.
+            Assert.IsTrue(XenonMarkerParser.TryFindSpan(input, "sys:header", out start, out end));
+            Assert.AreEqual(2, start);
+            Assert.AreEqual(4, end);
+        }
+
+        [TestMethod]
+        public void TryFindSpan_PrefixId_Never_Matches_LongerId()
+        {
+            // The id is matched as a quoted attribute value: id="el-0012" is not id="el-001".
+            string input = "/// @lsb-import v1 id=\"el-0012\"" + Environment.NewLine
+                + "body" + Environment.NewLine
+                + "/// @lsb-import /v1 id=\"el-0012\"";
+
+            int start, end;
+            Assert.IsFalse(XenonMarkerParser.TryFindSpan(input, "el-001", out start, out end),
+                "a shorter prefix id must not match a longer chunk id");
+            Assert.AreEqual(0, start);
+            Assert.AreEqual(0, end);
+
+            Assert.IsTrue(XenonMarkerParser.TryFindSpan(input, "el-0012", out start, out end));
+            Assert.AreEqual(1, start);
+            Assert.AreEqual(3, end);
+        }
+
+        [TestMethod]
+        public void TryFindSpan_MissingStartMarker_False()
+        {
+            string orphanEnd = "/// @lsb-import /v1 id=\"el-0001\"";
+            int start, end;
+            Assert.IsFalse(XenonMarkerParser.TryFindSpan(orphanEnd, "el-0001", out start, out end),
+                "an end marker without its start marker is not a span");
+            Assert.IsFalse(XenonMarkerParser.TryFindSpan("plain text", "el-0001", out start, out end));
+            Assert.IsFalse(XenonMarkerParser.TryFindSpan(null, "el-0001", out start, out end));
+            Assert.IsFalse(XenonMarkerParser.TryFindSpan("/// @lsb-import v1 id=\"el-0001\"", "", out start, out end),
+                "an empty id never matches");
+        }
+
+        [TestMethod]
+        public void TryFindSpan_UnterminatedChunk_False()
+        {
+            // A malformed (unterminated) chunk has no marker pair — the UI falls back to the
+            // stored LineStart/LineEnd hint, so the locator must decline.
+            string unterminated = "/// @lsb-import v1 id=\"el-0001\"" + Environment.NewLine
+                + "body line one" + Environment.NewLine
+                + "body line two";
+            int start, end;
+            Assert.IsFalse(XenonMarkerParser.TryFindSpan(unterminated, "el-0001", out start, out end));
+        }
+
+        [TestMethod]
+        public void TryFindSpan_MismatchedEndMarker_Does_Not_Close()
+        {
+            // An end marker for a different chunk does not close the search (same rule as Parse).
+            string input = "/// @lsb-import v1 id=\"el-0001\"" + Environment.NewLine
+                + "body" + Environment.NewLine
+                + "/// @lsb-import /v1 id=\"el-0002\"" + Environment.NewLine
+                + "/// @lsb-import /v1 id=\"el-0001\"";
+            int start, end;
+            Assert.IsTrue(XenonMarkerParser.TryFindSpan(input, "el-0001", out start, out end));
+            Assert.AreEqual(1, start);
+            Assert.AreEqual(4, end, "the span must close at the matching end marker, not the mismatched one");
+        }
+
+        [TestMethod]
+        public void TryFindSpan_Tolerates_Indentation_And_Mixed_Endings()
+        {
+            // Parse accepts leading/trailing whitespace on marker lines (plan §6.1); so must the locator.
+            string input = "  /// @lsb-import v1 id=\"sys:header\"  \r\n"
+                + "body\n"
+                + "\t/// @lsb-import /v1 id=\"sys:header\"\r\n"
+                + "trailer";
+            int start, end;
+            Assert.IsTrue(XenonMarkerParser.TryFindSpan(input, "sys:header", out start, out end));
+            Assert.AreEqual(1, start);
+            Assert.AreEqual(3, end);
+        }
+
+        #endregion
     }
 }
 

@@ -188,6 +188,69 @@ namespace LutheRun.ReImport
             return result;
         }
 
+        /// <summary>
+        /// R2-4 (ui-improvement): locates the line span of the chunk with <paramref name="id"/>
+        /// in <paramref name="text"/> by scanning for its marker pair — the start marker
+        /// (<c>/// @lsb-import v1 … id="&lt;id&gt;"</c>) and the matching end marker
+        /// (<c>/// @lsb-import /v1 id="&lt;id&gt;"</c>) — so a UI can highlight that chunk inside
+        /// a whole file without splitting the entire text into spans first.
+        /// <para>
+        /// Marker lines are recognized with the exact <see cref="Parse"/> grammar (leading/trailing
+        /// whitespace tolerated, plan §6.1) and the id is matched as a quoted attribute value, so
+        /// searching for <c>el-1</c> never matches a chunk <c>el-12</c>. An end marker with a
+        /// different id does not close the search (same rule as <see cref="Parse"/>).
+        /// </para>
+        /// <para>
+        /// On success returns the 1-based inclusive line numbers in the <see cref="ParsedSpan"/>
+        /// convention (start marker line through end marker line). Returns false when the text is
+        /// null/empty, the id is empty, the start marker is absent, or no matching end marker
+        /// follows it (a malformed chunk — the caller falls back to the stored
+        /// <see cref="ImportChunk.LineStart"/>/<see cref="ImportChunk.LineEnd"/> hint). Never throws.
+        /// </para>
+        /// </summary>
+        public static bool TryFindSpan(string text, string id, out int startLine, out int endLine)
+        {
+            startLine = 0;
+            endLine = 0;
+
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(id))
+            {
+                return false;
+            }
+
+            string[] lines = text.Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None);
+
+            int startIdx = -1;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string trimmed = lines[i].Trim();
+                ImportChunk candidate;
+                if (TryParseStartMarker(trimmed, out candidate) && candidate.Id == id)
+                {
+                    startIdx = i;
+                    break;
+                }
+            }
+
+            if (startIdx < 0)
+            {
+                return false;
+            }
+
+            for (int i = startIdx + 1; i < lines.Length; i++)
+            {
+                string endId;
+                if (TryParseEndMarker(lines[i].Trim(), out endId) && endId == id)
+                {
+                    startLine = startIdx + 1; // 1-based
+                    endLine = i + 1;          // 1-based
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         #region line table
 
         /// <summary>

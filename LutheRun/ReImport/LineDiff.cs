@@ -27,7 +27,7 @@ namespace LutheRun.ReImport
         /// Safety cap on the DP grid (N·M line cells). Past it the chunk bodies are too large for
         /// a fine diff and a single whole-body change hunk is returned instead (degraded mode).
         /// </summary>
-        const long MaxDpCells = 4_000_000;
+        public const long MaxDpCells = 4_000_000;
 
         /// <summary>One line of text plus its original terminator ("" for the last line).</summary>
         struct LineRec
@@ -69,6 +69,131 @@ namespace LutheRun.ReImport
             }
 
             return BuildHunks(o, n, contextLines);
+        }
+
+        /// <summary>
+        /// R2-4: a monotonic line correspondence between two texts — for every line of
+        /// <paramref name="textA"/> (0-based) the index (0-based, clamped into
+        /// <paramref name="textB"/>'s line count) of its best-matching line in
+        /// <paramref name="textB"/>. Equal lines map one-to-one; a line with no counterpart
+        /// (a deletion or insertion relative to the other side) clamps to the nearest
+        /// counterpart, so two panes with different line counts stay aligned — the scroll-sync
+        /// map of the whole-file diff panes (ui-improvement R2-4, "handle deletions so the
+        /// scrolls line up even if the # of source lines differ").
+        /// <para>
+        /// Line semantics are identical to <see cref="Diff"/> (CRLF/LF/CR each one terminator,
+        /// equality ignores the terminator, null/empty → one empty line). Same DP cap as
+        /// <see cref="Diff"/>: past <c>MaxDpCells</c> the map degrades to a proportional
+        /// (position-ratio) correspondence. Never throws.
+        /// </summary>
+        public static int[] MapLines(string textA, string textB)
+        {
+            List<LineRec> a = SplitLines(textA);
+            List<LineRec> b = SplitLines(textB);
+            int N = a.Count, M = b.Count;
+            var map = new int[N];
+
+            if (N == 0)
+            {
+                return map; // defensive — SplitLines always yields ≥ 1 line
+            }
+
+            if (SameLines(a, b))
+            {
+                for (int i = 0; i < N; i++)
+                {
+                    map[i] = i;
+                }
+                return map;
+            }
+
+            if (M == 0)
+            {
+                return map; // defensive — nothing to clamp onto, everything stays at 0
+            }
+
+            if ((long)N * (long)M > MaxDpCells)
+            {
+                // Degraded mode (same cap as Diff): proportional position-ratio correspondence.
+                int denom = N > 1 ? N - 1 : 1;
+                for (int i = 0; i < N; i++)
+                {
+                    map[i] = (int)((long)i * (M - 1) / denom);
+                }
+                return map;
+            }
+
+            int[,] dp = new int[N + 1, M + 1];
+            for (int i = 1; i <= N; i++)
+            {
+                for (int j = 1; j <= M; j++)
+                {
+                    dp[i, j] = string.Equals(a[i - 1].Text, b[j - 1].Text, StringComparison.Ordinal)
+                        ? dp[i - 1, j - 1] + 1
+                        : (dp[i - 1, j] >= dp[i, j - 1] ? dp[i - 1, j] : dp[i, j - 1]);
+                }
+            }
+
+            // Traceback (the same tie-break as <see cref="EditOps"/>): record the counterpart
+            // of every EQUAL pair.
+            for (int i = 0; i < N; i++)
+            {
+                map[i] = -1;
+            }
+
+            int ti = N, tj = M;
+            while (ti > 0 && tj > 0)
+            {
+                if (string.Equals(a[ti - 1].Text, b[tj - 1].Text, StringComparison.Ordinal))
+                {
+                    map[ti - 1] = tj - 1;
+                    ti--;
+                    tj--;
+                }
+                else if (dp[ti - 1, tj] >= dp[ti, tj - 1])
+                {
+                    ti--;
+                }
+                else
+                {
+                    tj--;
+                }
+            }
+
+            // Counterpart-less lines (deletions) inherit the nearest mapped line: the previous
+            // one, walking forward; a deletion before the first equal pair clamps to the
+            // first counterpart (or the top of the file when there are none at all).
+            int carry = -1;
+            for (int i = 0; i < N; i++)
+            {
+                if (map[i] >= 0)
+                {
+                    carry = map[i];
+                }
+                else if (carry >= 0)
+                {
+                    map[i] = carry;
+                }
+            }
+
+            if (map[0] < 0)
+            {
+                int first = 0;
+                for (int i = 0; i < N; i++)
+                {
+                    if (map[i] >= 0)
+                    {
+                        first = map[i];
+                        break;
+                    }
+                }
+                for (int i = 0; i < N && map[i] < 0; i++)
+                {
+                    map[i] = first;
+                }
+            }
+
+            return map;
         }
 
         static bool SameLines(List<LineRec> o, List<LineRec> n)

@@ -5,14 +5,16 @@ namespace LutheRun.ReImport
 {
     /// <summary>
     /// Character-level diff within a modified line pair (ui-improvement R2-2): given the
-    /// reference line (old) and the pane line (new), reports the changed regions of the NEW
-    /// side only — exactly what the re-import diff panes need to render a modified line as
-    /// plain Runs with just the changed characters tinted (e.g. "Hello world!" →
-    /// "Hello ladies world!" highlights only "ladies "; "Hello world!" → "Hello folks!"
-    /// highlights only "folks"). Pure and deterministic — no I/O, no new dependencies (the
-    /// same constraint as <see cref="LineDiff"/>): a classic LCS dynamic program over
-    /// characters with the same backtrack tie-break (on a DP tie the old side is skipped
-    /// first, the rule <see cref="LineDiff"/> and <see cref="ChunkAligner"/> share).
+    /// reference line (old) and the pane line (new), reports the changed regions — the NEW
+    /// side only via <see cref="ChangedRegions"/> (the panes' convenience), or BOTH sides via
+    /// <see cref="ChangedRegionsPaired"/> (R2-2 rework: the pane side's additions and its
+    /// removals, from one shared LCS backtrack) — exactly what the re-import diff panes need
+    /// to render a modified line as plain Runs with just the changed characters tinted (e.g.
+    /// "Hello world!" → "Hello ladies world!" highlights only "ladies "; "Hello world!" →
+    /// "Hello folks!" highlights only "folks"). Pure and deterministic — no I/O, no new
+    /// dependencies (the same constraint as <see cref="LineDiff"/>): a classic LCS dynamic
+    /// program over characters with the same backtrack tie-break (on a DP tie the old side is
+    /// skipped first, the rule <see cref="LineDiff"/> and <see cref="ChunkAligner"/> share).
     /// <para>
     /// Changed fragments separated by ≤ <c>MaxMergeGap</c> unchanged characters merge into
     /// one region, so a reworded word ("world" → "folks", whose shared letters split the
@@ -37,10 +39,10 @@ namespace LutheRun.ReImport
         /// </summary>
         const int MaxMergeGap = 3;
 
-        /// <summary>A changed region of the NEW text: character offset + length.</summary>
+        /// <summary>A changed region within ONE text of the pair: character offset + length (into that text).</summary>
         public sealed class CharRange
         {
-            /// <summary>Offset of the first changed character (0-based, into the new text).</summary>
+            /// <summary>Offset of the first changed character (0-based, into the text the range belongs to).</summary>
             public int Start;
 
             /// <summary>Number of characters in the region.</summary>
@@ -64,39 +66,57 @@ namespace LutheRun.ReImport
         /// </summary>
         public static List<CharRange> ChangedRegions(string oldText, string newText)
         {
+            return ChangedRegionsPaired(oldText, newText).newRanges;
+        }
+
+        /// <summary>
+        /// R2-2 rework: the same diff as <see cref="ChangedRegions"/>, but BOTH sides at
+        /// once — <c>oldRanges</c> covers <paramref name="oldText"/> (the reference line's
+        /// changed/removed characters) and <c>newRanges</c> covers <paramref name="newText"/>
+        /// (the pane line's changed/added characters), computed from ONE shared LCS backtrack
+        /// so the two range sets always describe the same change. This is what lets a Modified
+        /// line tint the pane side's additions (green when the pane is newer, red when older)
+        /// while the paired reference line's removals stay derivable on either side.
+        /// <para>
+        /// Per-side semantics mirror <see cref="ChangedRegions"/>: equal texts → both empty;
+        /// an empty side → that side's list is empty (the other side, when non-empty, is one
+        /// whole-line region); DP-grid cap → one whole-line region per non-empty side (the
+        /// pre-R2-2 whole-line coloring, so display never blocks or crashes). Null texts are
+        /// treated as empty.
+        /// </para>
+        /// </summary>
+        public static (List<CharRange> oldRanges, List<CharRange> newRanges) ChangedRegionsPaired(string oldText, string newText)
+        {
             string o = oldText ?? "";
             string n = newText ?? "";
-            if (n.Length == 0)
-            {
-                return new List<CharRange>();
-            }
-
-            if (o.Length == 0)
-            {
-                return new List<CharRange> { new CharRange(0, n.Length) };
-            }
 
             if (o == n)
             {
-                return new List<CharRange>();
+                return (new List<CharRange>(), new List<CharRange>());
             }
 
             if ((long)o.Length * (long)n.Length > MaxDpCells)
             {
-                // Degraded mode: too big for a fine diff → one whole-line region (the
-                // pre-R2-2 whole-line coloring), so display never blocks or crashes.
-                return new List<CharRange> { new CharRange(0, n.Length) };
+                // Degraded mode: too big for a fine diff → one whole-line region per
+                // non-empty side (the pre-R2-2 whole-line coloring), so display never
+                // blocks or crashes.
+                return (
+                    o.Length == 0 ? new List<CharRange>() : new List<CharRange> { new CharRange(0, o.Length) },
+                    n.Length == 0 ? new List<CharRange>() : new List<CharRange> { new CharRange(0, n.Length) });
             }
 
-            return MergeRegions(ChangedMask(o, n));
+            var masks = ChangedMasks(o, n);
+            return (MergeRegions(masks.oldChanged), MergeRegions(masks.newChanged));
         }
 
         /// <summary>
-        /// LCS over characters; returns the NEW-side mask where <c>true</c> = the character is
-        /// not part of the common subsequence (i.e. changed). Deterministic: on a DP tie the
-        /// old side is skipped first (the same backtrack rule as <see cref="LineDiff"/>).
+        /// LCS over characters; returns the changed mask of BOTH sides where <c>true</c> =
+        /// the character is not part of the common subsequence (i.e. changed on that side).
+        /// Deterministic: on a DP tie the old side is skipped first (the same backtrack rule
+        /// as <see cref="LineDiff"/>), so the new-side mask is bit-for-bit the one the
+        /// pre-R2-2 <c>ChangedMask</c> produced.
         /// </summary>
-        static bool[] ChangedMask(string o, string n)
+        static (bool[] oldChanged, bool[] newChanged) ChangedMasks(string o, string n)
         {
             int N = o.Length;
             int M = n.Length;
@@ -111,7 +131,8 @@ namespace LutheRun.ReImport
                 }
             }
 
-            var changed = new bool[M];
+            var oldChanged = new bool[N];
+            var newChanged = new bool[M];
             int ti = N, tj = M;
             while (ti > 0 && tj > 0)
             {
@@ -122,22 +143,29 @@ namespace LutheRun.ReImport
                 }
                 else if (dp[ti - 1, tj] >= dp[ti, tj - 1])
                 {
-                    ti--; // old char dropped; the new char may still match an earlier old char
+                    oldChanged[ti - 1] = true; // old char dropped; the new char may still match an earlier old char
+                    ti--;
                 }
                 else
                 {
-                    changed[tj - 1] = true;
+                    newChanged[tj - 1] = true;
                     tj--;
                 }
             }
 
+            while (ti > 0)
+            {
+                oldChanged[ti - 1] = true; // old chars with no counterpart in the new text
+                ti--;
+            }
+
             while (tj > 0)
             {
-                changed[tj - 1] = true;
+                newChanged[tj - 1] = true;
                 tj--;
             }
 
-            return changed;
+            return (oldChanged, newChanged);
         }
 
         /// <summary>

@@ -187,5 +187,128 @@ namespace LutheRunTests.ReImport
             Assert.AreEqual(o, h.CurrentText, "degraded mode returns the whole body verbatim");
             Assert.AreEqual(n, h.NewText);
         }
+
+        // --- R2-4: MapLines (whole-file scroll-sync line correspondence) -----------------
+
+        [TestMethod]
+        public void MapLines_IdenticalTexts_IdentityMap()
+        {
+            CollectionAssert.AreEqual(new[] { 0, 1, 2 }, LineDiff.MapLines("a\nb\nc", "a\nb\nc"));
+            CollectionAssert.AreEqual(new[] { 0, 1 }, LineDiff.MapLines("x\ny", "x\r\ny"));
+            CollectionAssert.AreEqual(new[] { 0 }, LineDiff.MapLines("", ""));
+        }
+
+        [TestMethod]
+        public void MapLines_InsertionOnOtherSide_EqualLinesMapPastIt()
+        {
+            // B gained a line between a and b: a → 0, b → 2.
+            CollectionAssert.AreEqual(new[] { 0, 2 }, LineDiff.MapLines("a\nb", "a\nx\nb"));
+            // The insertion at the top shifts everything: a → 1, b → 2.
+            CollectionAssert.AreEqual(new[] { 1, 2 }, LineDiff.MapLines("a\nb", "x\na\nb"));
+            // The insertion at the end does not shift: a → 0, b → 1.
+            CollectionAssert.AreEqual(new[] { 0, 1 }, LineDiff.MapLines("a\nb", "a\nb\nx"));
+        }
+
+        [TestMethod]
+        public void MapLines_DeletionOnThisSide_ClampsToNearestCounterpart()
+        {
+            // x has no counterpart in B: it clamps to the nearest mapped line.
+            int[] map = LineDiff.MapLines("a\nx\nb", "a\nb");
+            Assert.AreEqual(0, map[0], "a → 0");
+            Assert.AreEqual(1, map[2], "b → 1");
+            Assert.IsTrue(map[1] >= 0 && map[1] <= 1, "the deleted line clamps into B's range");
+            Assert.IsTrue(map[0] <= map[1] && map[1] <= map[2], "the map stays monotonic");
+
+            // A deletion before the first equal pair clamps to the first counterpart.
+            int[] head = LineDiff.MapLines("x\na\nb", "a\nb");
+            Assert.AreEqual(0, head[0], "the head deletion clamps to the first counterpart");
+            Assert.AreEqual(0, head[1]);
+            Assert.AreEqual(1, head[2]);
+        }
+
+        [TestMethod]
+        public void MapLines_NoCommonLines_ClampsIntoRange()
+        {
+            int[] map = LineDiff.MapLines("p\nq", "x\ny");
+            Assert.AreEqual(2, map.Length);
+            for (int i = 0; i < map.Length; i++)
+            {
+                Assert.IsTrue(map[i] >= 0 && map[i] <= 1, "every entry clamps into B's line count");
+            }
+        }
+
+        [TestMethod]
+        public void MapLines_MixedChanges_StayMonotonicAndClamped()
+        {
+            string a = "k1\na\nx1\nb\nc\nx2\nd";
+            string b = "k1\nb\ny1\nc\nd\ny2";
+
+            int[] map = LineDiff.MapLines(a, b);
+
+            Assert.AreEqual(b.Split('\n').Length, 6);
+            for (int i = 0; i < map.Length; i++)
+            {
+                Assert.IsTrue(map[i] >= 0 && map[i] <= 5, "every entry clamps into B's line count");
+                if (i > 0)
+                {
+                    Assert.IsTrue(map[i] >= map[i - 1], "the map stays monotonic");
+                }
+            }
+
+            Assert.AreEqual(0, map[0], "k1 → k1");
+            Assert.AreEqual(1, map[3], "b → b");
+            Assert.AreEqual(3, map[4], "c → c");
+            Assert.AreEqual(4, map[6], "d → d");
+        }
+
+        [TestMethod]
+        public void MapLines_BothDirections_AgreeOnEqualLines()
+        {
+            string a = "a\nx\nb\nc";
+            string b = "a\nb\nc\ny";
+
+            int[] aToB = LineDiff.MapLines(a, b);
+            int[] bToA = LineDiff.MapLines(b, a);
+
+            // a = a,x,b,c (indices 0..3); b = a,b,c,y (indices 0..3).
+            // a's x is an insertion (maps by carry-forward); b's y likewise.
+            Assert.AreEqual(0, aToB[0], "a's a → b's a");
+            Assert.AreEqual(1, aToB[2], "a's b → b's b");
+            Assert.AreEqual(2, aToB[3], "a's c → b's c");
+            Assert.AreEqual(0, bToA[0], "b's a → a's a");
+            Assert.AreEqual(2, bToA[1], "b's b → a's b (index 2 in a)");
+            Assert.AreEqual(3, bToA[2], "b's c → a's c (index 3 in a)");
+        }
+
+        [TestMethod]
+        public void MapLines_NullAndEmptyTexts_ClampToSingleLine()
+        {
+            int[] fromNull = LineDiff.MapLines(null, "x\ny");
+            Assert.AreEqual(1, fromNull.Length);
+            Assert.IsTrue(fromNull[0] >= 0 && fromNull[0] <= 1);
+
+            int[] intoNull = LineDiff.MapLines("a\nb", null);
+            Assert.AreEqual(2, intoNull.Length);
+            for (int i = 0; i < intoNull.Length; i++)
+            {
+                Assert.AreEqual(0, intoNull[i], "the empty side has one line — everything clamps to it");
+            }
+        }
+
+        [TestMethod]
+        public void MapLines_PastDpCap_DegradesToProportionalMap()
+        {
+            // 2001 x 4002 line cells = 8,008,002 > MaxDpCells → proportional mode
+            // (i · (M-1) / (N-1)), so line i of A maps to ~2i in B.
+            string a = string.Join("\n", Enumerable.Range(0, 2001).Select(i => "a" + i));
+            string b = string.Join("\n", Enumerable.Range(0, 4002).Select(i => "b" + i));
+
+            int[] map = LineDiff.MapLines(a, b);
+
+            Assert.AreEqual(2001, map.Length);
+            Assert.AreEqual(0, map[0]);
+            Assert.AreEqual(4001, map[2000], "the last line maps to B's last line");
+            Assert.AreEqual(2000, map[1000], "the midpoint maps proportionally");
+        }
     }
 }

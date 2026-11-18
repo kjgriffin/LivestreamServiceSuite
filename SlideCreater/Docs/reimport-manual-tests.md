@@ -526,6 +526,8 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ### R21 — ui-improvement item 2b: line coloring + BASE/CURRENT/NEW reference selector
 
+> **Partially superseded (2026-11-18):** the *mechanics* — the Reference selector, each pane diffed against the selected reference, the "(reference)" pane rendering plain with its suffix, the selector persisting across rows, ADDED → all-green / REMOVED → all-red ghosts — still hold (step 1's selector, and steps 4–7). But the *colors and legend text* in steps 1–3 are stale: the R2-2 rework (run **R32**) replaced the pale palette (`#E6FFCC` green / `#CCE0FF` blue modified / `#FFC8C8` red) with the strong KDiff3-like palette (added `#66E266` · removed `#F26B6B` · modified `#FFD24D` amber with changed-character accents `#1E9E1E`/`#C22B2B`), and the legend now reads `added = green · removed = red · modified = amber, changed characters tinted green (pane newer) / red (pane older)`. Use R32 for the color/legend expectations.
+
 **Setup:** a CONFLICT or GENERATED_UPDATED row whose NEW text differs from BASE and CURRENT in at least three ways — one **changed** line, one **added** line, one **deleted** line (hand-crafted source HTML per R15's recipe, e.g. BASE/CURRENT share line 2, NEW rewrites line 2, adds a line after it, and drops line 4).
 
 **Steps:**
@@ -699,6 +701,8 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ### R28 — ui-improvement R2-2: intra-line (character-level) highlighting of modified lines
 
+> **Superseded (2026-11-18):** the R2-2 REWORK replaced the pale `#E6FFCC` character tint with the strong KDiff3-like palette + direction-aware, reference-keyed coloring — run **R32** for the current behavior (the `CharDiff` engine mechanics — LCS, merge gap, DP cap — are unchanged and still apply).
+
 **Setup:** the re-import diff window open, with an element whose new run modified a line by a **small** edit — a word inserted or a word reworded (e.g. a caption line `Hello world!` → `Hello ladies world!`, and one with a reworded word, `Hello world!` → `Hello folks!`). A CONFLICT or USER_EDITED row with such a line in the body is ideal; the same line also appears in the 3-way panes.
 
 **Steps:**
@@ -747,6 +751,86 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ---
 
+### R30 — ui-improvement R2-5 (rework): the previews are actually populated by default
+
+**Setup:** a project where a re-import has produced at least a few **modified or added** elements, open the diff window on one of them (CONFLICT / ADDED / USER_EDITED all work). Best with a source saved via Chrome (so the `<service>_files/*.css` sidecar exists) and, if the service has one, an **unthemed creed** element (a creed not in the themed list) plus one element that is purely **inferred** (auto-generated, no source markup of its own).
+
+**Steps:**
+1. Select an element row. The "Source HTML — rendered (NEW | BASE)" zone appears with the **NEW column populated and rendered** — the element's source markup, styled by the service CSS sidecar. Before this rework the NEW column was **always blank** (the root cause: the NEW-side marker chunks never had their source DOM attached — `chunk.Source` / `chunk.SourceHtmlPreview` had no production writers, the parser's live DOM was discarded after the marker parse — and the in-app WebView2 was also being initialized before the window was shown, which renders blank even when content is present).
+2. The **BASE column** shows the same element's stored snapshot preview (the side the snapshot always had). For elements whose snapshot marker id no longer matches, the BASE column is **still found** (the lookup now joins on the 16-hex `src` fingerprint prefix, the generator's own join key, not only the marker id).
+3. Click **"View raw (debug)…"**: the NEW pane now shows the element's **full serialized markup** (not empty), the BASE pane the stored preview.
+4. Click **"Open in browser…"**: the standalone window shows the NEW column populated as well (it worked before only by luck of ordering; now both windows share one proven ordering).
+5. Select a **purely inferred** element (no source markup): the zone shows the honest placeholder "No source HTML stored for this element — the parser did not capture markup for it (or this element is not HTML)." with both buttons **disabled**. This is the *correct* empty state, not the old always-blank bug.
+6. If the service has an **unthemed creed** element: it now shows its source HTML in the NEW column and the debug window (before the rework the parser never attached source markup to unthemed creeds, so they were always "no source").
+7. Switch between rows quickly: the preview tracks the selection (a generation guard drops stale renders), no blank flash of a previous element lingers.
+8. Everything else — the 3-way panes, R2-4 context windowing, R2-2 highlighting, the decision controls — behaves exactly as before; only the NEW-side content and the BASE lookup changed.
+
+**Expect:**
+- The NEW column is **populated by default** for every element that has source markup — the R2-5 acceptance: "it should be loaded by default" (the browser button working while the in-app pane was blank is no longer possible — both share the attach → show → init → navigate ordering).
+- Elements that genuinely have no source (inferred / auto-generated) show the honest placeholder — the distinction between "no source captured" and "the bug" is now real.
+- The BASE lookup survives a marker-id mismatch via the `src` fingerprint join (the correlation the Import Debugger does).
+- Gates: build **0 errors / 339 warnings** (baseline); tests **379/379** (baseline 370 + 9 new `BridgeSourceElements` engine tests, incl. the fixture end-to-end "NEW-side chunks carry the source DOM" assertion).
+
+**Note:** WPF can't run headless, so this is the manual half of the R2-5 rework; the correlation itself is engine-tested. Mechanism: new production bridge `PipelineRunner.BridgeSourceElements` (keyed on `ElementFingerprinter.ShortSrc` the way the generator keys its markers — skip `FilterFromOutput` / `XenonAutoGen`, 0-based intra-type counter) runs in `RunAsync` where the parser's live `ServiceElements` DOM used to be **discarded**; it sets `chunk.Source` (the live DOM — `OuterHtml` is the rendered NEW preview) and `chunk.SourceHtmlPreview` (4 KB-capped, the snapshot builder's bound). The UI: `RefreshPreview` now **attaches the WebView2 before init** and, on the constructor's pre-`Show()` render, defers init + navigate until the window is visible (`Window_IsVisibleChanged` flushes one pending request, gen-guarded) — mirroring the proven `ShowHtmlInBrowser` ordering. `LookupBasePreview` joins on the `src` prefix (`chunk.SourceFingerprint` vs `se.Fingerprint.Substring(0,16)`). The parser's unthemed-creed branch now sets `SourceElements` (parity with the themed branch), and `ItemAsEnumerable` null-guards.
+
+---
+
+### R31 — ui-improvement R2-4 (rework): whole-file view + cross-pane scroll sync
+
+**Setup:** the re-import diff window open, on a run where at least two of BASE / CURRENT / NEW have whole-file text (any re-import of an existing project — the new run typically produces NEW and CURRENT text, and the snapshot provides BASE). Select an element whose chunk sits **in the middle of the file** (not the first or last element) so there is substantial source above and below it. Ideally the run also has a **REMOVED** row and/or a **USER_OWNED** row (for the per-side span-tint checks in steps 4–5).
+
+**Steps:**
+1. Select the element row. The pane header now starts with a new **View: [Element ▾]** combo (R2-4), followed by the usual **Reference** selector and **Pane context [-10] 10 [+10]** controls, and the always-visible color **legend** — Element mode renders with the strong KDiff3-like reference-keyed coloring (R32) plus the context windowing.
+2. Set **View → Whole file**. The element panes are replaced by one pane **per side that has file text** — typically **BASE (snapshot) — whole file | CURRENT (project) — whole file | NEW (new run) — whole file** — each showing the side's **entire file**: the header block, every element, the boilerplate — not just the selected element's chunk. Scroll to the very top and bottom of a pane: you see the file's first and last lines (before this rework the element's chunk was all you could see).
+3. The selected element's span is tinted **amber** (pale-yellow fill, 2px amber left edge) on every pane where the element can be located — for a marked element present on all sides, the amber block is visible in all three panes, and each pane title reads **"… (element span tinted)"**. The tint is exactly the element's marker range (start marker to end marker), not the whole file.
+4. On a **REMOVED** row (element absent from the new run): the amber tint appears on the **BASE** pane (and CURRENT, where the element still exists) — and **not** on the NEW pane. The tint is never "borrowed" onto a side whose file the stored hint doesn't belong to.
+5. On a **USER_OWNED** row (user-added, unmarked text): the amber tint appears on the **CURRENT** pane only.
+6. Scroll any whole-file pane (mouse wheel or scrollbar): the **other whole-file panes follow** — the line at the top of the pane you scrolled lands at the top of the partner panes (or the nearest equivalent line). Scrolling is stable: no oscillation, no runaway feedback.
+7. With sides of **different line counts** (e.g. the new run dropped a large element, or you added lines in the project): the sync still lines up by **line correspondence**, not pixel offset — equal lines pair 1:1, and deleted/inserted lines clamp to their nearest counterpart. Scroll to the amber span in one pane; the partner panes land on their own span (or nearest line), with the same logical region in view.
+8. In Whole file mode the **Reference** combo and the **Pane context** stepper are **hidden** (they only apply to Element mode); the color **legend** is still visible (the reference-keyed coloring applies in Whole file mode too — R32 step 5) — the header shows the View combo, the legend, and the panes.
+9. Set **View → Element**: the element-mode panes return exactly as before (reference-keyed coloring, context windowing, character highlighting), the Reference/legend/stepper controls reappear, and the element-mode panes do **not** cross-scroll (context-windowed panes have no stable 1:1 line correspondence — sync is a whole-file-mode feature).
+10. Switch rows (and back): the **View** selection persists across rows (window-level, like the Reference selector), the panes rebuild in place, and the classification notes below the panes keep their position.
+11. On a run with **no base snapshot text** (e.g. a first import), Whole file mode shows only the panes that have text (CURRENT | NEW). On a run with **no file text at all**, it shows the note *"No whole-file text to display for this run."*
+
+**Expect:**
+- **Whole-file view** (R2-4 acceptance: "view more source … above/below … to ultimately see the entire file if required"): each side's entire file is viewable in its own pane, with the selected element's span still findable inside it (amber tint, per-side correct — the exact marker range where the markers exist, the side-keyed stored hint otherwise, and no tint on a side where the element is absent).
+- **Cross-pane scroll sync** (acceptance: "scrolling 1 view scrolls the other") with a line-count-tolerant mapping: equal lines pair 1:1; deletions/insertions clamp to the nearest counterpart; unequal line counts never break the sync (engine: `LineDiff.MapLines`, pure and total — degrades to a proportional map past the DP cell cap rather than throwing).
+- Element mode is untouched (the toggle only swaps the pane grid and the header controls), and the reference-keyed coloring / context windowing / R2-2 character highlight all behave exactly as before in Element mode.
+- Gates: build **0 errors / 339 warnings** (baseline); tests **393/393** (baseline 379 + 8 new `LineDiff.MapLines` tests + 6 new `XenonMarkerParser.TryFindSpan` tests — the two pure engine pieces behind this item).
+
+**Note:** WPF can't run headless, so this is the manual half of the R2-4 rework; the line correspondence and span location are engine-tested (`LineDiffTests.MapLines_*`, `XenonMarkerParserTests.TryFindSpan_*`). Mechanism: window-level `_paneView` (`PaneView.Element | WholeFile`) driven by `MakeViewCombo` / `ViewCombo_SelectionChanged`; `RebuildPaneGrid` dispatches `MakeWholeFilePanes` vs `MakeElementPanes` and swaps the grid in place (the classification notes below keep their row); the element-mode header controls are wrapped in `_elementHeaderControls` and collapsed in Whole file mode. `MakeWholeFilePane` renders the side's entire file **1:1 — exactly one `Border` child per line** (Consolas 11, wrapped, `MinHeight` 15), so a rendered-row index is a file-line index; the amber span tint (`ChunkSpanBrush` `#FFF1B8` fill + `ChunkSpanEdgeBrush` `#E0B84F` 2px left edge) comes from `XenonMarkerParser.TryFindSpan` on that side's own text (exact marker range; the id is matched as a quoted attribute, so `el-1` never matches `el-12`), falling back to the chunk's stored `LineStart/LineEnd` **only on the side that hint was parsed from** (`StoredHintAppliesTo`: USER_OWNED → CURRENT, REMOVED → BASE, PAIRED/ADDED → NEW). Sync: `WholePane_ScrollChanged` (whole-file mode, ≥ 2 panes) finds the top visible line of the scrolled pane (`TopLineAt` walking the host children), converts it to each partner's line through the precomputed `LineDiff.MapLines` maps (`_syncMaps[i*4+j]`), and scrolls the partners to `OffsetOfLine(...)` under the re-entry guard `_syncLock` (skipping panes not yet measured — `ViewportHeight <= 0`); element-mode rebuilds clear `_syncPanes` / `_syncMaps`.
+
+---
+
+### R32 — ui-improvement R2-2 (rework): strong KDiff3-like palette + direction-aware reference-keyed coloring
+
+**Setup:** the re-import diff window open. An element is needed whose selected side contains at least one **modified line** (present on both the pane and the reference, different text), at least one **pane-only line**, and at least one **reference-only line** — a GENERATED_UPDATED / CONFLICT element typically has all three. It also helps to have a second reference to switch to (e.g. BASE vs NEW) so the direction can be watched flipping.
+
+**Steps:**
+1. **Element mode** (View: Element). Select a GENERATED_UPDATED element with **Reference: BASE** (the default).
+   - The **BASE** pane is the reference itself: all plain (no line coloring, no ghosts) — its own text only, and its title carries the **"(reference)"** suffix.
+   - In the **NEW** pane (newer than BASE): pane-only lines (NEW has, BASE doesn't) are **strong green** whole-line (fill `#66E266`); reference-only (ghost) lines (BASE has, NEW dropped) are **strong red** whole-line (`#F26B6B`, showing BASE's text); modified lines are **strong amber** (`#FFD24D`) with ONLY the changed characters tinted a **dark green** (`#1E9E1E`) — e.g. `int x = 10;` vs `int x = 20;` shows the `20` region dark green on the amber line, the rest of the line plain.
+   - The **CURRENT** pane (also newer than BASE) colors in the same direction: green pane-only lines, red ghost lines, amber modified with dark-green character accents.
+2. **Switch Reference → NEW**: the NEW pane becomes plain with the **"(reference)"** suffix; the BASE and CURRENT panes are now both OLDER than the reference and their direction flips — a line they have and NEW does not (pane-only) is **strong red** (removed going to the newer reference — the old code showed these green, as if added: the "logic doesn't quite seem right" bug), ghost lines (NEW's additions) are **strong green**, and modified lines are amber with the changed characters tinted **dark red** (`#C22B2B`) — from the older pane's side those characters are what was removed. The panes rebuild in place; nothing freezes or throws.
+3. **The two original plan examples still hold** (R28's acceptance, now in the new palette): `"Hello world!"` → `"Hello ladies world!"` tints **only the inserted word (plus one space)**; `"Hello world!"` → `"Hello folks!"` tints **`folks` as one region** (the shared letters do not split it into `f` + `ks`) — in a newer pane both accents are the dark green on an amber line.
+4. **Whole file mode** (View: Whole file — R31's panes): the reference-keyed coloring now **applies here too** (plan: "The R2-2 reference-keyed coloring applies in both modes"):
+   - Each whole-file pane is colored against the **selected reference's whole file**: added lines = strong green, removed = strong red, modified = amber + direction-aware character tint — e.g. with Reference BASE, the NEW whole-file pane shows every line NEW added since BASE green, every line it dropped red, and modified lines amber with dark-green accents.
+   - The element **span tint** (pale amber `#FFF1B8` + 2px left edge, R31) is still visible: on plain (context) lines it keeps its full amber fill; on colored (green/red/amber) lines the **diff class owns the background** and the span keeps only the **2px amber left edge** — the element stays findable without hiding the diff color.
+   - **Scroll sync (R31) is unaffected** — the coloring adds no lines: each whole-file pane is still strictly 1:1 with its own file's lines (reference-only lines are skipped in whole-file mode, not ghosted), so a rendered-row index is still a file-line index.
+5. **Whole-file coloring guard:** on a run where the selected reference side has **no whole file** (e.g. a first import with no BASE file), the whole-file panes render **uncolored** (plain white; span tint, scroll sync, and everything else still works) rather than guessing. Likewise, a file pair whose line-count product exceeds the engine's 4M-cell DP cap renders uncolored instead of painting a wall of amber on a huge file.
+6. **Legend:** the header row (visible in **both** modes) reads: `each pane = its lines vs the reference — added = green · removed = red · modified = amber, changed characters tinted green (pane newer) / red (pane older)`. In Whole file mode the legend stays visible even though the Reference combo and Pane context stepper are hidden (the legend now describes both modes).
+
+**Expect:**
+- **Strong palette** (the complaint: "the colors are too mild"): added lines unmistakably green (`#66E266`), removed unmistakably red (`#F26B6B`), modified strong amber (`#FFD24D`) with only the changed characters tinted darker — green accent when the pane is newer than the reference (`#1E9E1E`), red accent when older (`#C22B2B`).
+- **Direction logic correct** (the complaint: "the logic doesn't quite seem right"): a pane older than the reference shows its extra lines as **removed (red)**, not added (green); switching the reference combo re-keys the direction (plan acceptance).
+- The original intra-line examples (`"ladies"` insertion, `"folks"` rewording) still highlight only the changed characters (merged across ≤ 3 unchanged characters).
+- The coloring is reference-keyed in **both** Element and Whole file modes (plan: "The R2-2 reference-keyed coloring applies in both modes"); the span tint never hides a diff class; scroll sync and 1:1 whole-file rendering are unaffected.
+- Gates: build **0 errors / 339 warnings** (baseline); tests **403/403** (baseline 393 + 10 new `CharDiff.ChangedRegionsPaired` tests — the paired old+new character regions behind the direction-aware tinting).
+
+**Note:** WPF can't run headless, so this is the manual half of the R2-2 rework. Mechanism: palette = `LineAddedBrush` `#66E266` / `LineDeletedBrush` `#F26B6B` / `LineModifiedBrush` `#FFD24D` (new — now the Modified line background via `LineClassBrush`) + character accents `AddedCharBrush` `#1E9E1E` / `DeletedCharBrush` `#C22B2B`. Direction = the ordinal rule in `MergedAgainstReference(reference, pane, paneOrdinal, referenceOrdinal, includeReferenceOnly)` (BASE=0 / CURRENT=1 / NEW=2; the `WholeSide` and `ReferenceSide` ordinals agree): a pane-only line is Added iff pane ordinal > reference ordinal (else Deleted), a reference-only line the opposite. Modified-line character tint = the pane line's `newRanges` from the pure engine `CharDiff.ChangedRegionsPaired(refLine, paneLine)` — one shared LCS backtrack returning BOTH sides' changed regions (per-side merge across ≤ 3 unchanged chars; 4M-cell DP cap → one whole-line region per non-empty side; null/empty inputs → empty side list; never throws), rendered by `AppendCharHighlightedRuns` with the accent chosen by direction (`oldRanges` is exposed by the engine for completeness/pinning but never rendered — the pane line is always the NEW side of its own pair). Whole file: `MakeWholeFilePane` calls the same merge with `includeReferenceOnly: false` so the output is exactly the pane's own lines (1:1 — R31's `TopLineAt` / `OffsetOfLine` scroll-sync math relies on it); span tint vs diff-class precedence: the diff class owns the background, the span keeps its left-edge accent on colored lines and tints context lines only. The legend moved out of the element-only header controls (which collapse in Whole file mode) into the always-visible header row. Engine tests: `CharDiffTests.ChangedRegionsPaired_*` (10 new; the class is 21/21 green).
+
+---
+
 ## 4. Deferred items visible in this matrix (for the log, not failures)
 
 - **W5.1 options-delta review panel (plan §10.3, row :482):** still deferred — see R7's v1-rule note. The W5.1 *progress* fragment (status-bar phase labels) **is** in this build (R17).
@@ -789,5 +873,14 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R21 item-2b line coloring + BASE/CURRENT/NEW reference selector | | | |
 | R22 item-5 default-action bubble on sidebar rows | | | |
 | R23 item-3 hover preview on asset thumbnails | | | |
+| R24 ui-improvement R2-1: splitter visible + both panes | | | |
+| R25 ui-improvement R2-6: merge defaults (unedited→REMOVE, user-edited→CONFLICT) | | | |
+| R26 ui-improvement R2-5: rendered HTML main display + raw-debug button | | | |
+| R27 ui-improvement R2-4: scrollable panes + context ±10 | | | |
+| R28 ui-improvement R2-2: intra-line character highlighting | | | |
+| R29 ui-improvement R2-3: magnifier cursor + click-to-open asset preview | | | |
+| R30 ui-improvement R2-5 (rework): previews populated by default | | | |
+| R31 ui-improvement R2-4 (rework): whole-file view + cross-pane scroll sync | | | |
+| R32 ui-improvement R2-2 (rework): strong KDiff3-like palette + direction-aware reference-keyed coloring | | | |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.
