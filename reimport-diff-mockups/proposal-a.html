@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Proposal A — Diff-first tabs · mockup</title>
+<link rel="stylesheet" href="shared.css">
+</head>
+<body>
+  <div class="mocknote"><span class="badge">PROPOSAL A</span> Diff-first tabs · <a href="index.html">← all mockups</a></div>
+
+  <div class="win">
+    <div class="tbar">
+      <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <span class="ttl">Re-Import Diff — Proposal A mockup</span>
+      <span class="winbtns"><span>–</span><span>□</span><span>✕</span></span>
+    </div>
+
+    <div id="sb"></div>
+
+    <div class="main">
+      <div class="side" id="side"></div>
+      <div class="detail">
+        <div id="head"></div>
+        <div class="tabs" id="tabs"></div>
+        <div class="tabbody" id="body"></div>
+      </div>
+    </div>
+
+    <div id="foot"></div>
+  </div>
+
+  <script src="shared.js"></script>
+  <script>
+    const ui = {
+      el: mock.ELEMENTS[0],
+      tab: "diff",
+      filter: null,
+      closed: new Set(["UNCHANGED"]),
+    };
+
+    const $ = id => document.getElementById(id);
+
+    function renderStatus() {
+      mock.status($("sb"), cls => {
+        ui.filter = (ui.filter === cls) ? null : cls;
+        renderSidebar();
+        mock.markChips($("sb"), ui.filter);
+      });
+    }
+    function renderSidebar() {
+      mock.sidebar($("side"), ui, select);
+      mock.markChips($("sb"), ui.filter);
+    }
+    function select(el) {
+      ui.el = el;
+      if (ui.tab === "preview" && !el.html) ui.tab = "diff";
+      render();
+    }
+    function renderHeader() { mock.header($("head"), ui.el); }
+
+    function renderTabs() {
+      const tabs = [["diff", "Diff"]];
+      if (ui.el.html) tabs.push(["preview", "Preview"]);
+      tabs.push(["details", "Details"]);
+      const bar = $("tabs");
+      bar.innerHTML = "";
+      for (const [id, label] of tabs) {
+        const b = document.createElement("button");
+        b.className = "tab" + (ui.tab === id ? " on" : "");
+        b.textContent = label;
+        b.onclick = () => { ui.tab = id; renderTabs(); renderBody(); };
+        bar.appendChild(b);
+      }
+    }
+    function renderBody() {
+      const body = $("body");
+      body.innerHTML = "";
+      const panel = document.createElement("div");
+      panel.className = "tabpanel";
+      body.appendChild(panel);
+      if (ui.tab === "diff") mock.diff(panel, ui.el);
+      else if (ui.tab === "preview") mock.preview(panel, ui.el);
+      else mock.details(panel, ui.el);
+    }
+
+    function render() {
+      renderSidebar();
+      renderHeader();
+      renderTabs();
+      renderBody();
+    }
+
+    renderStatus();
+    render();
+    mock.foot($("foot"));
+  </script>
+</body>
+</html>

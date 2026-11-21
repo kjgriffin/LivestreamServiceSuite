@@ -163,8 +163,19 @@ namespace LutheRun.ReImport
                 return result;
             }
 
+            // --- Carry-forward (R6): the project's PRIOR snapshot, still intact — the write
+            //     below overwrites it, and the post-merge snapshot IS the BASE the NEXT
+            //     re-import diffs against. Its elements' stored markup (FULL base HTML + 4 KB
+            //     preview) is carried into the new entries where it still describes them —
+            //     otherwise the next diff's BASE preview would be empty for every element
+            //     (the merged text carries no element-only data). Absent on a project that has
+            //     never imported (or lost the snapshot): a silent no-op (the entries simply
+            //     fall back to the run's NEW-side markup or empty).
+            ImportSnapshot prior = null;
+            ImportSnapshotCodec.TryReadFromProject(project, out prior, out string priorError);
+
             // --- Build the snapshot (elements[]/regions[] from the merged text's markers). ---
-            ImportSnapshot snapshot = BuildSnapshot(parse.Chunks, run, targetFile, appVersion, importedAtUtc, result);
+            ImportSnapshot snapshot = BuildSnapshot(parse.Chunks, run, targetFile, appVersion, importedAtUtc, prior, result);
 
             // --- Write it (mechanism A: the two reserved xtra/* entries, plan §D3 / §10.7). ---
             try
@@ -188,7 +199,10 @@ namespace LutheRun.ReImport
         /// the run's header fields (source-HTML identity, options) — the post-merge twin of
         /// <see cref="ImportSnapshotBuilder.Build"/>. The <c>BaseText</c> itself is NOT set here:
         /// <see cref="ImportSnapshotCodec.WriteToProject"/> takes it as its own parameter and the
-        /// reader repopulates it when it pairs the two zip entries (plan §D3).
+        /// reader repopulates it when it pairs the two zip entries (plan §D3). Each element's
+        /// stored source markup (the next diff's BASE side) is carried forward by
+        /// <see cref="ResolveStoredMarkup"/> from the prior snapshot (kept elements) or this
+        /// run's NEW-side chunks (adopted ones) — R6.
         /// </summary>
         static ImportSnapshot BuildSnapshot(
             List<ImportChunk> chunks,
@@ -196,6 +210,7 @@ namespace LutheRun.ReImport
             string targetFile,
             string appVersion,
             DateTimeOffset? importedAtUtc,
+            ImportSnapshot prior,
             PostMergeSnapshotResult result)
         {
             var snapshot = new ImportSnapshot
@@ -231,7 +246,9 @@ namespace LutheRun.ReImport
 
                 if ((chunk.Id ?? "").StartsWith("el-", StringComparison.Ordinal))
                 {
-                    snapshot.Elements.Add(ToSnapshotElement(chunk, assetNamesById, result));
+                    // R6: carry the element's stored markup into the entry (kept → the prior
+                    // snapshot's; adopted → this run's NEW-side; neither → empty, the pre-R6 shape).
+                    snapshot.Elements.Add(ToSnapshotElement(chunk, assetNamesById, ResolveStoredMarkup(chunk, prior, run), result));
                 }
                 else if ((chunk.Id ?? "").StartsWith("sys:", StringComparison.Ordinal))
                 {
@@ -250,13 +267,16 @@ namespace LutheRun.ReImport
 
         /// <summary>
         /// One <c>elements[]</c> entry from its merged-text marker chunk (identity, order,
-        /// baseChunk) — the G4-degraded twin of
-        /// <see cref="ImportSnapshotBuilder.ToSnapshotElement"/> (empty <c>sourceHtml</c>,
-        /// marker <c>src</c> as the stored fingerprint).
+        /// baseChunk) — the post-merge twin of
+        /// <see cref="ImportSnapshotBuilder.ToSnapshotElement"/> (marker <c>src</c> as the stored
+        /// fingerprint). R6: <paramref name="sourceHtml"/> carries the element's stored source
+        /// markup (resolved by <see cref="ResolveStoredMarkup"/> from the prior snapshot or this
+        /// run's NEW-side chunks) — empty when nothing is resolvable, the pre-R6 degraded shape.
         /// </summary>
         static SnapshotElement ToSnapshotElement(
             ImportChunk chunk,
             Dictionary<string, List<string>> assetNamesById,
+            SnapshotElementSourceHtml sourceHtml,
             PostMergeSnapshotResult result)
         {
             string id = chunk.Id ?? "";
@@ -275,10 +295,11 @@ namespace LutheRun.ReImport
                 AddedByInference = chunk.Inferred,
                 FilteredFromOutput = false, // el- chunks are by definition emitted
                 Generator = chunk.Generator ?? "",
-                // G4 degradation: the element-only preview data is not recoverable from the merged
-                // text — the next run's differ falls back to its options heuristic when the base
-                // side carries no preview (ThreeWayChunkDiffer.ComputeReason).
-                SourceHtml = new SnapshotElementSourceHtml(),
+                // R6: the element's stored source markup (full + preview + sha) carried forward
+                // by ResolveStoredMarkup — the prior snapshot's for kept elements, this run's
+                // NEW-side for adopted ones, empty when nothing is resolvable (the next run's
+                // differ then falls back to its options heuristic, the pre-R6 behavior).
+                SourceHtml = sourceHtml ?? new SnapshotElementSourceHtml(),
                 BaseChunk = new SnapshotElementBaseChunk
                 {
                     LineCount = CountLines(chunk.XenonCode),
@@ -315,6 +336,143 @@ namespace LutheRun.ReImport
             }
 
             return element;
+        }
+
+        /// <summary>
+        /// R6: the element's stored source markup (full + preview + sha) for the NEXT diff's
+        /// BASE side, resolved by the element's identity key (marker <c>src</c> — 16 hex, the
+        /// same key the differ and the aligner use — then id) against, in order:
+        /// <list type="number">
+        /// <item>the project's PRIOR snapshot (the one the write overwrites) — a KEPT element
+        /// keeps its BASE id/src, which is the key the prior snapshot was written under, so this
+        /// finds the element's original markup; an adopted element's fresh THEIRS id/src is NOT
+        /// in the prior snapshot (that is the point of the fingerprint), so step 1 misses it;</item>
+        /// <item>this run's <see cref="ReImportResult.NewElements"/> — an adopted element's
+        /// fresh id/src IS this run's, and the pipeline bridged its full source markup
+        /// (<see cref="ImportChunk.SourceHtml"/>) from the live DOM onto it;</item>
+        /// <item>nothing — an empty <see cref="SnapshotElementSourceHtml"/> (the pre-R6 shape; the
+        /// next run's differ falls back to its options heuristic for the element).</item>
+        /// </list>
+        /// Order matters: the prior snapshot first — the majority of a merged service is kept
+        /// elements, and their old key is the one the prior snapshot carries. (An adopted
+        /// element that happens to keep its fingerprint — same caption, different body — still
+        /// resolves here to the prior markup; a defensible degradation, since the next diff
+        /// pairs the two by exact fingerprint either way.)
+        /// </summary>
+        static SnapshotElementSourceHtml ResolveStoredMarkup(ImportChunk chunk, ImportSnapshot prior, ReImportResult run)
+        {
+            if (chunk == null)
+            {
+                return new SnapshotElementSourceHtml();
+            }
+
+            // 1. The prior snapshot, by the chunk's identity key.
+            SnapshotElement priorElement = LookupPriorElement(prior?.Elements, chunk);
+            if (priorElement?.SourceHtml != null &&
+                (!string.IsNullOrEmpty(priorElement.SourceHtml.FullHtml) ||
+                 !string.IsNullOrEmpty(priorElement.SourceHtml.PreviewHtml)))
+            {
+                return new SnapshotElementSourceHtml
+                {
+                    Sha256 = priorElement.SourceHtml.Sha256 ?? "",
+                    PreviewHtml = priorElement.SourceHtml.PreviewHtml ?? "",
+                    FullHtml = priorElement.SourceHtml.FullHtml ?? "",
+                };
+            }
+
+            // 2. This run's NEW-side chunk (adopted elements), same key.
+            ImportChunk newChunk = LookupNewChunk(run?.NewElements, chunk);
+            if (newChunk != null && !string.IsNullOrEmpty(newChunk.SourceHtml))
+            {
+                string full = newChunk.SourceHtml;
+                string preview = !string.IsNullOrEmpty(newChunk.SourceHtmlPreview)
+                    ? newChunk.SourceHtmlPreview
+                    : (full.Length <= ImportSnapshotBuilder.PreviewHtmlMaxChars
+                        ? full
+                        : full.Substring(0, ImportSnapshotBuilder.PreviewHtmlMaxChars));
+                return new SnapshotElementSourceHtml
+                {
+                    Sha256 = OptionsHasher.Sha256Hex(full),
+                    PreviewHtml = preview,
+                    FullHtml = full,
+                };
+            }
+
+            // 3. Nothing resolvable — the entry keeps the pre-R6 empty shape.
+            return new SnapshotElementSourceHtml();
+        }
+
+        /// <summary>
+        /// The prior snapshot's element with this chunk's identity key (<c>src</c> — 16 hex,
+        /// OrdinalIgnoreCase, the differ's <c>snapshotElBySrc</c> comparison — then id, Ordinal).
+        /// Null when the snapshot is absent or carries no match.
+        /// </summary>
+        static SnapshotElement LookupPriorElement(List<SnapshotElement> elements, ImportChunk chunk)
+        {
+            if (elements == null || chunk == null)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrEmpty(chunk.SourceFingerprint))
+            {
+                foreach (SnapshotElement se in elements)
+                {
+                    if (se != null && string.Equals(se.Fingerprint, chunk.SourceFingerprint, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return se;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(chunk.Id))
+            {
+                foreach (SnapshotElement se in elements)
+                {
+                    if (se != null && string.Equals(se.Id, chunk.Id, StringComparison.Ordinal))
+                    {
+                        return se;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// This run's NEW-side chunk with this chunk's identity key (the same keying as
+        /// <see cref="LookupPriorElement"/>). Null when the run is absent or carries no match.
+        /// </summary>
+        static ImportChunk LookupNewChunk(List<ImportChunk> newElements, ImportChunk chunk)
+        {
+            if (newElements == null || chunk == null)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrEmpty(chunk.SourceFingerprint))
+            {
+                foreach (ImportChunk nc in newElements)
+                {
+                    if (nc != null && string.Equals(nc.SourceFingerprint, chunk.SourceFingerprint, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return nc;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(chunk.Id))
+            {
+                foreach (ImportChunk nc in newElements)
+                {
+                    if (nc != null && string.Equals(nc.Id, chunk.Id, StringComparison.Ordinal))
+                    {
+                        return nc;
+                    }
+                }
+            }
+
+            return null;
         }
 
         /// <summary>

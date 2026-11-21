@@ -412,6 +412,54 @@ namespace LutheRun.ReImport.Tests
         }
 
         [TestMethod]
+        public void Bridge_MultiSourceElement_FullMarkupCarriesAllSources()
+        {
+            // The CopyTitle titlepage shape (Serviceifier.cs:425): ONE element consolidating
+            // several source DOM nodes (date caption + occasion caption + acknowledgments),
+            // no ParentSourceElement. chunk.Source is a single node (the type holds one
+            // IElement) — the FULL markup must therefore live in SourceHtml / SourceHtmlPreview,
+            // which the diff window's NEW-side preview renders. Without that, the NEW column
+            // showed only the first block while the BASE column showed all three.
+            var parser = new HtmlParser();
+            IDocument doc = parser.ParseDocument(
+                "<html><body>" +
+                "<div id=\"date\">15 November 2026</div>" +
+                "<div id=\"occasion\">25th Sunday after Pentecost</div>" +
+                "<div id=\"acks\">Unless otherwise indicated</div>" +
+                "</body></html>");
+            IElement date = doc.All.First(e => e.Id == "date");
+            IElement occasion = doc.All.First(e => e.Id == "occasion");
+            IElement acks = doc.All.First(e => e.Id == "acks");
+
+            BridgeTestElement element = new BridgeTestElement();
+            ParsedLSBElement se = new ParsedLSBElement
+            {
+                ElementOrder = 1,
+                LSBElement = element,
+                Generator = "test",
+                SourceElements = new IElement[] { date, occasion, acks },
+            };
+            ImportChunk chunk = MakeChunk(
+                ElementFingerprinter.ShortSrc(ElementFingerprinter.Fingerprint(element, 0)));
+
+            PipelineRunner.BridgeSourceElements(new[] { chunk }, new[] { se });
+
+            Assert.AreSame(
+                date, chunk.Source,
+                "Source bridges the FIRST source node (a single IElement can't hold three)");
+            Assert.AreEqual(
+                date.OuterHtml + occasion.OuterHtml + acks.OuterHtml,
+                chunk.SourceHtml,
+                "SourceHtml must concatenate ALL source nodes (the titlepage regression)");
+            Assert.AreEqual(
+                chunk.SourceHtml, chunk.SourceHtmlPreview,
+                "below the 4 KB bound the preview is the full markup");
+            Assert.IsTrue(
+                chunk.SourceHtml.IndexOf("Unless otherwise indicated", StringComparison.Ordinal) >= 0,
+                "the third block — the one chunk.Source.OuterHtml drops — must be in the captured markup");
+        }
+
+        [TestMethod]
         public void Bridge_NullOrEmptyArguments_NoThrow()
         {
             (ParsedLSBElement se, _, string src) = MakeBridgedElement("a", "x");

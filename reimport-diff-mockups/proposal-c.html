@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Proposal C — Resizable preview drawer · mockup</title>
+<link rel="stylesheet" href="shared.css">
+</head>
+<body>
+  <div class="mocknote"><span class="badge">PROPOSAL C</span> Resizable preview drawer · <a href="index.html">← all mockups</a></div>
+
+  <div class="win">
+    <div class="tbar">
+      <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <span class="ttl">Re-Import Diff — Proposal C mockup</span>
+      <span class="winbtns"><span>–</span><span>□</span><span>✕</span></span>
+    </div>
+
+    <div id="sb"></div>
+
+    <div class="main">
+      <div class="side" id="side"></div>
+      <div class="detail" id="detail">
+        <div id="head"></div>
+        <div id="diff" style="flex:1;min-height:0;display:flex;flex-direction:column"></div>
+        <div class="drawer" id="drawer" style="display:none">
+          <div class="handle" id="handle" title="drag to resize"></div>
+          <div class="dcontent" id="dcontent"></div>
+        </div>
+        <div class="dock" id="dock"></div>
+        <div class="pop" id="pop" style="display:none"></div>
+      </div>
+    </div>
+
+    <div id="foot"></div>
+  </div>
+
+  <script src="shared.js"></script>
+  <script>
+    const ui = {
+      el: mock.ELEMENTS[0],
+      filter: null,
+      closed: new Set(["UNCHANGED"]),
+      drawerOpen: false,
+    };
+
+    const $ = id => document.getElementById(id);
+    let drawerH = 300;
+
+    function renderStatus() {
+      mock.status($("sb"), cls => {
+        ui.filter = (ui.filter === cls) ? null : cls;
+        renderSidebar();
+      });
+    }
+    function renderSidebar() {
+      mock.sidebar($("side"), ui, select);
+      mock.markChips($("sb"), ui.filter);
+    }
+    function select(el) { ui.el = el; render(); }
+
+    function renderDiff() {
+      const d = $("diff");
+      d.innerHTML = "";
+      mock.diff(d, ui.el);
+    }
+
+    function paintDrawer() {
+      const dr = $("drawer");
+      const show = ui.drawerOpen && ui.el.html;
+      dr.style.display = show ? "flex" : "none";
+      if (show) {
+        dr.style.height = drawerH + "px";
+        const c = $("dcontent");
+        c.innerHTML = "";
+        mock.preview(c, ui.el);
+      }
+      const btn = $("drawerbtn");
+      if (btn) btn.textContent = show ? "▼ Hide preview" : "▲ Show preview";
+    }
+
+    function renderDock() {
+      const dock = $("dock");
+      const hasA = ui.el.assets.length > 0;
+      const hasH = ui.el.html;
+      const pop = $("pop");
+      pop.style.display = "none";
+
+      if (!hasA && !hasH) {
+        dock.style.display = "none";
+        paintDrawer();
+        return;
+      }
+      dock.style.display = "flex";
+      dock.innerHTML = "";
+
+      if (hasA) {
+        const lbl = document.createElement("span");
+        lbl.className = "docklbl";
+        lbl.textContent = "assets";
+        dock.appendChild(lbl);
+        mock.assetsStrip(dock, ui.el, 28);
+      }
+
+      const dtb = document.createElement("button");
+      dtb.className = "btn small";
+      dtb.textContent = "Details ▾";
+      dtb.onclick = () => {
+        const open = pop.style.display === "none";
+        pop.style.display = open ? "" : "none";
+        if (open) mock.details(pop, ui.el);
+        dtb.textContent = open ? "Details ▴" : "Details ▾";
+      };
+      dock.appendChild(dtb);
+
+      if (hasH) {
+        const b = document.createElement("button");
+        b.className = "btn small primary";
+        b.id = "drawerbtn";
+        b.onclick = () => { ui.drawerOpen = !ui.drawerOpen; paintDrawer(); };
+        dock.appendChild(b);
+      }
+      paintDrawer();
+    }
+
+    /* drawer drag-to-resize */
+    let dragging = false, startY = 0, startH = 0;
+    $("handle").addEventListener("pointerdown", e => {
+      dragging = true; startY = e.clientY; startH = drawerH;
+      e.target.setPointerCapture(e.pointerId);
+    });
+    $("handle").addEventListener("pointermove", e => {
+      if (!dragging) return;
+      drawerH = Math.max(140, Math.min(560, startH + (startY - e.clientY)));
+      $("drawer").style.height = drawerH + "px";
+    });
+    $("handle").addEventListener("pointerup", () => { dragging = false; });
+
+    function render() {
+      renderSidebar();
+      mock.header($("head"), ui.el);
+      renderDiff();
+      renderDock();
+    }
+
+    renderStatus();
+    render();
+    mock.foot($("foot"));
+  </script>
+</body>
+</html>

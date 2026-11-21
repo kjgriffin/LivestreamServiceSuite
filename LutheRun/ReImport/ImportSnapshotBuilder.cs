@@ -195,6 +195,11 @@ namespace LutheRun.ReImport
                 {
                     Sha256 = sourceHtml == null ? "" : OptionsHasher.Sha256Hex(sourceHtml),
                     PreviewHtml = sourceHtml == null ? "" : Truncate(sourceHtml, PreviewHtmlMaxChars),
+                    // The full, untruncated source markup — the diff window's BASE-side rendered
+                    // preview (LSBReImportDiffUI.LookupBasePreview prefers this over the 4 KB
+                    // PreviewHtml). Without it, elements longer than 4 KB (hymns with images, long
+                    // readings) render cut off in the BASE column.
+                    FullHtml = sourceHtml ?? "",
                 },
                 BaseChunk = new SnapshotElementBaseChunk
                 {
@@ -212,13 +217,43 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// The element's source outer HTML — the concatenation of its source DOM elements'
-        /// <c>OuterHtml</c> (precedent: <c>LutheRun\Wizard\LSBReCompiler.cs:40</c>). Null when the
-        /// element has no source elements (inferred/raw content).
+        /// The element's source outer HTML. Prefers the element's <b>parent</b> source element —
+        /// the full <c>lsb-service-element</c>, including its <c>lsb-caption</c> — when the parser
+        /// set one (precedent: <see cref="LutheRun.ReImport.PipelineRunner.BridgeSourceElements"/>,
+        /// which bridges <c>chunk.Source = se.ParentSourceElement ?? FirstSourceElement(se)</c> and
+        /// captures the same full markup into <c>chunk.SourceHtml</c> — the string the diff
+        /// window's NEW-side preview renders). That keeps the stored BASE markup consistent with
+        /// the NEW markup: a <c>static</c> element (Benediction) is stored as its full element —
+        /// caption included — not just its inner content. Falls back to the concatenation of its
+        /// source DOM elements' <c>OuterHtml</c> (precedent:
+        /// <c>LutheRun\Wizard\LSBReCompiler.cs:40</c>) when no parent was set — for a
+        /// multi-source element (the CopyTitle titlepage) that is EVERY source node. Null when
+        /// the element has no source elements (inferred/raw content).
         /// </summary>
         static string SourceOuterHtml(ParsedLSBElement se)
         {
-            if (se?.SourceElements == null)
+            if (se == null)
+            {
+                return null;
+            }
+
+            if (se.ParentSourceElement != null)
+            {
+                try
+                {
+                    string html = se.ParentSourceElement.OuterHtml;
+                    if (!string.IsNullOrEmpty(html))
+                    {
+                        return html;
+                    }
+                }
+                catch
+                {
+                    // Serialization can throw on exotic trees — fall through to the children.
+                }
+            }
+
+            if (se.SourceElements == null)
             {
                 return null;
             }

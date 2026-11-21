@@ -190,10 +190,16 @@ namespace LutheRun.ReImport
         /// <c>src</c> (<see cref="ImportChunk.SourceFingerprint"/>) via
         /// <see cref="ElementFingerprinter.ShortSrc"/>.
         /// <para>
-        /// For each element chunk that matches, sets <see cref="ImportChunk.Source"/> (the live DOM
-        /// element — its <c>OuterHtml</c> is the diff window's rendered NEW-side preview) and
-        /// <see cref="ImportChunk.SourceHtmlPreview"/> (the concatenated source-element markup,
-        /// truncated at the same 4 KB bound the snapshot builder uses for the BASE-side preview).
+        /// For each element chunk that matches, sets <see cref="ImportChunk.Source"/> (a single
+        /// live source DOM node — the element's parent when the parser set one, otherwise the
+        /// FIRST of its source elements: an element that consolidates several source DOM nodes —
+        /// the CopyTitle titlepage bundles the date caption, the occasion caption and the
+        /// acknowledgments into one element — bridges only its first node, the type being a
+        /// single <c>IElement</c>) and <see cref="ImportChunk.SourceHtml"/> /
+        /// <see cref="ImportChunk.SourceHtmlPreview"/> (the FULL concatenated source-element
+        /// markup — every source node — at the 4 KB bound for the preview). The diff window's
+        /// NEW-side preview renders the FULL markup (<see cref="ImportChunk.SourceHtml"/>), so
+        /// a multi-source element shows every block, matching the BASE column's stored markup.
         /// <c>sys:*</c> chunks and unmatched <c>el-*</c> chunks stay unbridged (no live DOM).
         /// </para>
         /// <para>
@@ -260,7 +266,11 @@ namespace LutheRun.ReImport
                 }
 
                 chunk.Source = se.ParentSourceElement ?? FirstSourceElement(se);
-                chunk.SourceHtmlPreview = SourceHtmlPreviewOf(se);
+                string sourceHtml = SourceOuterHtmlOf(se);
+                chunk.SourceHtmlPreview = sourceHtml.Length <= ImportSnapshotBuilder.PreviewHtmlMaxChars
+                    ? sourceHtml
+                    : sourceHtml.Substring(0, ImportSnapshotBuilder.PreviewHtmlMaxChars);
+                chunk.SourceHtml = sourceHtml;
             }
         }
 
@@ -284,14 +294,44 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// R2-5: the element's source outer HTML — the concatenation of its source DOM
-        /// elements' <c>OuterHtml</c> (the Import Debugger's display; the same value the snapshot
-        /// builder stores as the BASE-side preview, truncated at 4 KB). Empty string when there
-        /// is nothing to serialize (never throws).
+        /// R2-5: the element's source outer HTML. Prefers the element's <b>parent</b> source
+        /// element — the full <c>lsb-service-element</c>, including its <c>lsb-caption</c> — when
+        /// the parser set one (the same node this method's caller bridges onto
+        /// <see cref="ImportChunk.Source"/>: <c>se.ParentSourceElement ?? FirstSourceElement(se)</c>).
+        /// Keeps a <c>static</c> element (Benediction) captured as its full element — caption
+        /// included — not just its inner content. Falls back to the concatenation of its source
+        /// DOM elements' <c>OuterHtml</c> when no parent was set — for a MULTI-SOURCE element
+        /// (the CopyTitle titlepage: date caption + occasion caption + acknowledgments bundled
+        /// into one element, <c>ParentSourceElement</c> unset) that is EVERY source node, so the
+        /// captured <see cref="ImportChunk.SourceHtml"/> carries the full element even though
+        /// <see cref="ImportChunk.Source"/> holds only its first node — the markup the diff
+        /// window's NEW-side preview renders. UNTRUNCATED — the 4 KB preview bound is applied by
+        /// the caller. Empty string when there is nothing to serialize (never throws).
         /// </summary>
-        static string SourceHtmlPreviewOf(ParsedLSBElement se)
+        static string SourceOuterHtmlOf(ParsedLSBElement se)
         {
-            if (se == null || se.SourceElements == null)
+            if (se == null)
+            {
+                return "";
+            }
+
+            if (se.ParentSourceElement != null)
+            {
+                try
+                {
+                    string html = se.ParentSourceElement.OuterHtml;
+                    if (!string.IsNullOrEmpty(html))
+                    {
+                        return html;
+                    }
+                }
+                catch
+                {
+                    // Serialization can throw on exotic trees — fall through to the children.
+                }
+            }
+
+            if (se.SourceElements == null)
             {
                 return "";
             }
@@ -312,9 +352,7 @@ namespace LutheRun.ReImport
                 // Serialization can throw on exotic trees — an empty preview is a legal fallback.
             }
 
-            const int maxChars = 4 * 1024; // ImportSnapshotBuilder.PreviewHtmlMaxChars
-            string html = sb.ToString();
-            return html.Length <= maxChars ? html : html.Substring(0, maxChars);
+            return sb.ToString();
         }
 
         /// <summary>

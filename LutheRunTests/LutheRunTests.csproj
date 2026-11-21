@@ -33,6 +33,15 @@
     <None Update="ReImport\Fixtures\*.xenon">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- Round 6: the real "Twenty-fifth Sunday after Pentecost" re-import demo (base HTM + edited
+         HTM + their &lt;name&gt;_files sidecars, ~20 MB / 946 files) — the static-asset pair the
+         ReImportDiffPreviewTests run against. The HTM's relative asset refs (percent-encoded
+         "%20" spaces) resolve against the co-located _files folder, so the whole tree must be
+         copied verbatim to the test output (LoadWebAssets resolves local files relative to the
+         HTM's directory). -->
+    <None Update="ReImport\Fixtures\reimport-demo\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
 </Project>

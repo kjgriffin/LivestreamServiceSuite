@@ -653,6 +653,8 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ### R26 — ui-improvement R2-5: rendered HTML is the main display; raw markup is a debug button
 
+> **Superseded (2026-11-18):** R3-2 (case **R34**) swapped the preview column order to **BASE | NEW** — the zone header, the in-app columns, and the raw-debug window now read BASE (left) | NEW (right). Steps 1/3 below quote the order that was in force when this case was written.
+
 **Setup:** the re-import diff window open, with at least one element that has source HTML (any typical generated element) and, ideally, one element with no stored source HTML (e.g. a plain text element). Best with a source saved via Chrome so the `<service>_files/*.css` sidecar exists (the styled case).
 
 **Steps:**
@@ -753,6 +755,8 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ### R30 — ui-improvement R2-5 (rework): the previews are actually populated by default
 
+> **Note (2026-11-18):** R3-2 (case **R34**) later swapped the column order to **BASE | NEW** — step 1 quotes the pre-R3-2 zone header; the populated-by-default behavior this case verifies is unchanged.
+
 **Setup:** a project where a re-import has produced at least a few **modified or added** elements, open the diff window on one of them (CONFLICT / ADDED / USER_EDITED all work). Best with a source saved via Chrome (so the `<service>_files/*.css` sidecar exists) and, if the service has one, an **unthemed creed** element (a creed not in the themed list) plus one element that is purely **inferred** (auto-generated, no source markup of its own).
 
 **Steps:**
@@ -776,6 +780,8 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 ---
 
 ### R31 — ui-improvement R2-4 (rework): whole-file view + cross-pane scroll sync
+
+> **Note (2026-11-18):** R3-1 (case **R37**) later removed the **View: Element | Whole file** combo — the panes are now always whole-file, windowed around the element's span by the Pane context stepper (steps 1, 2, and 8–11 quote the removed combo and its two modes; the Reference combo and the stepper are now always visible in every classification). The behaviors this case verifies — the per-side span tint (exact marker range, side-keyed hint, never borrowed) and the cross-pane scroll sync — carry into R37.
 
 **Setup:** the re-import diff window open, on a run where at least two of BASE / CURRENT / NEW have whole-file text (any re-import of an existing project — the new run typically produces NEW and CURRENT text, and the snapshot provides BASE). Select an element whose chunk sits **in the middle of the file** (not the first or last element) so there is substantial source above and below it. Ideally the run also has a **REMOVED** row and/or a **USER_OWNED** row (for the per-side span-tint checks in steps 4–5).
 
@@ -804,6 +810,8 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ### R32 — ui-improvement R2-2 (rework): strong KDiff3-like palette + direction-aware reference-keyed coloring
 
+> **Note (2026-11-18):** R3-1 (case **R37**) later removed the **View: Element | Whole file** combo — steps 1, 4, and 6 describe the coloring in the two modes as separate views; the panes are now always whole-file and reference-keyed (exactly the Whole file mode coloring this case verified, now the only mode, windowed around the element's span). The reference-keyed coloring this case verifies is unchanged.
+
 **Setup:** the re-import diff window open. An element is needed whose selected side contains at least one **modified line** (present on both the pane and the reference, different text), at least one **pane-only line**, and at least one **reference-only line** — a GENERATED_UPDATED / CONFLICT element typically has all three. It also helps to have a second reference to switch to (e.g. BASE vs NEW) so the direction can be watched flipping.
 
 **Steps:**
@@ -828,6 +836,296 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 - Gates: build **0 errors / 339 warnings** (baseline); tests **403/403** (baseline 393 + 10 new `CharDiff.ChangedRegionsPaired` tests — the paired old+new character regions behind the direction-aware tinting).
 
 **Note:** WPF can't run headless, so this is the manual half of the R2-2 rework. Mechanism: palette = `LineAddedBrush` `#66E266` / `LineDeletedBrush` `#F26B6B` / `LineModifiedBrush` `#FFD24D` (new — now the Modified line background via `LineClassBrush`) + character accents `AddedCharBrush` `#1E9E1E` / `DeletedCharBrush` `#C22B2B`. Direction = the ordinal rule in `MergedAgainstReference(reference, pane, paneOrdinal, referenceOrdinal, includeReferenceOnly)` (BASE=0 / CURRENT=1 / NEW=2; the `WholeSide` and `ReferenceSide` ordinals agree): a pane-only line is Added iff pane ordinal > reference ordinal (else Deleted), a reference-only line the opposite. Modified-line character tint = the pane line's `newRanges` from the pure engine `CharDiff.ChangedRegionsPaired(refLine, paneLine)` — one shared LCS backtrack returning BOTH sides' changed regions (per-side merge across ≤ 3 unchanged chars; 4M-cell DP cap → one whole-line region per non-empty side; null/empty inputs → empty side list; never throws), rendered by `AppendCharHighlightedRuns` with the accent chosen by direction (`oldRanges` is exposed by the engine for completeness/pinning but never rendered — the pane line is always the NEW side of its own pair). Whole file: `MakeWholeFilePane` calls the same merge with `includeReferenceOnly: false` so the output is exactly the pane's own lines (1:1 — R31's `TopLineAt` / `OffsetOfLine` scroll-sync math relies on it); span tint vs diff-class precedence: the diff class owns the background, the span keeps its left-edge accent on colored lines and tints context lines only. The legend moved out of the element-only header controls (which collapse in Whole file mode) into the always-visible header row. Engine tests: `CharDiffTests.ChangedRegionsPaired_*` (10 new; the class is 21/21 green).
+
+---
+
+### R33 — fix-ui R3-3: in-app preview tracks selection (P0)
+
+**Setup:** the re-import diff window open, with **at least three** elements that each have stored source HTML (any CONFLICT / ADDED / USER_EDITED / GENERATED_UPDATED row works — ideally three with *visibly different* rendered content, e.g. different headings or images, so "A vs B" is unmistakable). The in-app preview zone ("Source HTML — rendered") must be showing a rendered page for the first selection.
+
+**Steps:**
+1. Select **element A**: the rendered preview shows A's content (cross-check against "View raw (debug)…" and "Open in browser…" for the same selection — all three agree on A).
+2. Select **element B**: the in-app preview **changes to B's content**. Before this fix this was the P0 bug — the pane kept showing A (the same temp-file URI re-navigation is a no-op / served from WebView2's session cache; the "Open in browser…" button, which allocates a fresh GUID page per call, always showed the right element).
+3. Select **element C**, then back to **A**: the pane tracks every click — C then A — each cross-checked against the raw-debug window and the browser window for the same selection.
+4. **Rapid clicking** A → B → C → B in quick succession: the pane **converges on the last clicked element** (B) — no stale render of an earlier element, no blank pane, no init crash (the generation guard still drops in-flight stale renders).
+5. **Deferred first-render path:** close and reopen the window so an element is selected **before** the window is visible (the `Window_IsVisibleChanged` flush path): the preview still populates for that element, and then tracks subsequent selections per steps 2–4.
+6. **Temp-file hygiene:** while the window is open, check `%TEMP%` — only the **current** `lsbreimportdiff-main-*.html` page plus the CSS sidecar copies exist. Each superseded page is deleted best-effort on navigation; closing the window deletes the last page and the CSS copies (the `Preview_Closing` cleanup, unchanged in shape). No `lsbreimportdiff-main-*.html` accumulation over a session of switching rows.
+7. Everything else — the 3-way panes (R31/R32), the decision controls, the raw-debug window, "Open in browser…" — behaves exactly as before; only the in-app navigation leg changed.
+
+**Expect:**
+- Select A → preview shows A; select B → preview shows B (the R3-3 acceptance pair; cross-checked against the raw-markup debug window and "Open in browser…" for the same selection).
+- Rapid A→B→C clicking converges on the last clicked element — no stale render, no blank pane, no init crash.
+- The deferred first-render path (element selected before the window is visible) still populates.
+- No temp-file accumulation: only the current page + CSS sidecars in `%TEMP%` while the window is open.
+- Gates: build **0 errors / 339 warnings** (baseline); tests **403/403** (unchanged — R3-3 is WPF-UI-only, no engine code).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: `ShowPreviewInWebView` now allocates a **fresh temp page per navigation** (`lsbreimportdiff-main-<new GUID>.html` per call — the same per-call GUID pattern `ShowHtmlInBrowser` already used, which is exactly why "Open in browser…" never exhibited the bug), navigates to the new URI, then deletes the **previous** page best-effort; the `_previewTempPage` field always holds the current page so `Preview_Closing`'s cleanup semantics are unchanged. On a failed temp write the previous page (if any) is retained and the navigation degrades to `NavigateToString` (the old page, if still loaded, stays visible). The `_previewGen` guard, the `_pendingPreview` / `Window_IsVisibleChanged` deferred flush, and the `ShowPreviewFallback` host all stay as-is.
+
+---
+
+### R34 — fix-ui R3-2: preview column order BASE | NEW
+
+**Setup:** the re-import diff window open, with an element that has source HTML on **both** sides (a CONFLICT / GENERATED_UPDATED row from a re-import of an existing project — the BASE side needs a stored snapshot preview and the NEW side needs captured markup). An element with **no** stored source HTML (a placeholder row) is useful for step 5.
+
+**Steps:**
+1. Select the element. The zone header reads **"Source HTML — rendered (BASE | NEW)"** — the pre-R3-2 order ("NEW | BASE") is gone.
+2. The in-app preview shows **two columns: left = "BASE (snapshot) — rendered"**, **right = "NEW (this run) — rendered"** — cross-check each column's content against the raw-markup debug window for the same selection: the left column shows the stored snapshot preview, the right the element's this-run markup.
+3. Click **"View raw (debug)…"**: the debug window now shows **left = "BASE (snapshot) — stored preview"**, **right = "NEW (this run) — full element markup"** (the pre-R3-2 window had NEW left / BASE right).
+4. Click **"Open in browser…"**: the standalone window renders the **same BASE | NEW order** (it shares `BuildPreviewPage` — the order change is free there), with the same left/right labels.
+5. An element with no stored source HTML still shows the placeholder with both buttons disabled (unchanged by the order swap).
+6. With the WebView2 runtime unavailable (or forced by the fallback path), the read-only raw view in the host lists the **BASE section first, then the NEW section**, each under its header (matching the new order).
+7. **No "NEW | BASE" string remains** in the UI: the zone header, the page `<title>` ("Source HTML — rendered (BASE | NEW)"), the column headers, and the raw-debug window labels all read BASE-first. (Historical test records R26/R30 quote the old order and carry superseded-notes.)
+8. Everything else — the 3-way panes, the decision controls, per-selection tracking (R33), asset thumbnails — behaves exactly as before; only the column order and the labels changed.
+
+**Expect:**
+- In-app preview: left column header "BASE (snapshot) — rendered", right "NEW (this run) — rendered", content verified against the raw-markup debug window for the same selection (the R3-2 acceptance pair).
+- "Open in browser…" window: same order (it shares `BuildPreviewPage`).
+- Raw-debug window: left = BASE raw, right = NEW raw. No "NEW | BASE" string remains anywhere in the UI.
+- Gates: build **0 errors / 339 warnings** (baseline); tests **403/403** (unchanged — R3-2 is WPF-UI-only, no engine code).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: `BuildPreviewPage` emits the BASE column first and the NEW column second (both callers — the main display and "Open in browser…" — are free); the zone title (`RefreshPreview`), the page `<title>`, the `ShowPreviewFallback` raw view (BASE section first, then NEW, each with a header), and the `PreviewRaw_Click` debug grid (left = BASE, right = NEW) all flipped to match; the two XAML layout comments and the class/`RefreshPreview` doc comments were updated to the new order. No behavior beyond order/labels changed.
+
+---
+
+### R35 — fix-ui R3-4: preview images render from the import's on-disk assets
+
+> **Note (2026-11-18):** the user's 2026-11-18 report found images still broken on the real service file — this case's shape (plain unencoded `src=`) was the only one the R3-4 helper handled: `<picture>`/`srcset` references were never rewritten, and `%20`-encoded sidecar folder names did not resolve (full diagnosis — three bugs — in `fix-preview-images.plan.md`). Case **R38** superseded the mechanism: the engine's `LutheRun.ReImport.HtmlAssetRefs` rewrites `src`/`srcset`/`url(…)` with the percent-decode fallback. R35's verified shape is unchanged and still works (the raw candidate is tried first) — re-verified under R38.
+
+**Setup:** the re-import diff window open, with at least one element whose source markup references an **image** that exists on disk relative to the source file — ideally a Chrome-saved source where the image sits in the `<service>_files/` sidecar or an `images/` folder next to the source HTML (a hymn with a background image or an `<img>` in a caption element). Also have one element **without** images (a text element), and, if possible, one whose image reference points at a file that does **not** exist.
+
+**Steps:**
+1. Select the element with a real image. The rendered preview shows the **image rendered** (no broken-image icon) in whichever column carries the markup — cross-check the same element in "Open in browser…": the image renders there too (both windows share the page builder).
+2. Inspect the element's raw markup ("View raw (debug)…" or the stored preview text): its image reference is **relative** (e.g. `service_files/photo.png` or `images/logo.png`). In the rendered pane the browser has resolved it — the file exists next to the source HTML, so the rewrite produced an absolute `file:///` URI for it.
+3. Select an element **without** images: it renders exactly as before — no new 404s, no layout shift; the CSS sidecar styling still applies (the `<link>` path is untouched by the image rewrite).
+4. Select an element whose image file is **missing** (reference present, file not on disk — e.g. the import folder was cleaned up mid-session): the pane degrades to the **broken-image icon** (today's state — the floor, not a regression), with **no exception and no dialog**.
+5. References that are already absolute (`http(s)://…`, `file:///…`), protocol-relative (`//cdn…`), root-relative (`/…`), or `data:` URIs are **untouched** — a hymn with a network image or an inline base64 image renders exactly as before.
+6. An inline `style` background (`url(…)`) that references an existing sidecar file also renders (the rewrite covers `url(…)` as well as `src=…`).
+7. Switching rows (R33) and the column order (R34) are unaffected — the rewrite happens per page build in `BuildPreviewPage` for both columns.
+
+**Expect:**
+- An element whose image file exists in the import's sidecar directory renders the image in **both** the in-app preview and "Open in browser…" (the R3-4 acceptance pair).
+- Elements without images are unchanged (no new 404s, no layout shift); CSS styling still applies (the sidecar `<link>` path is untouched).
+- If the sidecar file is missing, the pane degrades to today's broken image — no exception, no dialog.
+- Gates: build **0 errors / 339 warnings** (baseline); tests **403/403** (unchanged — R3-4 is WPF-UI-only, no engine code).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: new static `RewriteImageRefs(html, sourceDir)` next to `BuildPreviewPage` — a small attribute-level regex over `src="…"`/`src='…'` and `url(…)` (acceptable under the R2-5 untrusted-local-HTML trade-off, documented in the helper's XML comment) that rewrites a reference to `new Uri(fullPath).AbsoluteUri` **only** when it is relative (not a scheme/drive-letter/protocol-relative/root-relative/`data:` ref), after stripping `#fragment`/`?query`, and only when `File.Exists` on `Path.GetFullPath(Path.Combine(sourceDir, ref))`; everything else is left alone and the helper never throws. `BuildPreviewPage` (still static) gains a `sourceDir` parameter and rewrites **both** columns' HTML before emission (the `<details>` raw-markup dedupe check runs on the pre-rewrite strings so a rewrite can never make a duplicate section visible); the instance helper `PreviewSourceDir()` derives the directory from `_sourceHtmlPath` (null → refs untouched) and both call sites (the main display and "Open in browser…") pass it. Per the user: the import folder outlives the window, so the assets are **referenced on disk**, not copied.
+
+---
+
+### R36 — fix-ui R3-5: diff-color picker (Added / Modified / Removed)
+
+> **Note (2026-11-18):** R3-1 (case **R37**) later removed the **View** combo — step 1 quotes a header that still includes `View: …`; the header now reads `Reference: … · Pane context: [-10] 10 [+10] · <legend> · [Colors…]`. The picker behavior this case verifies is unchanged.
+
+**Setup:** the re-import diff window open, with a selected element whose panes show at least one **added line**, one **modified line** (so the character accents are visible), and one **removed (ghost) line** — a GENERATED_UPDATED / CONFLICT row (the R32 setup works). The default palette must be in force: added `#66E266` · removed `#F26B6B` · modified `#FFD24D` · character accents `#1E9E1E` (newer pane) / `#C22B2B` (older pane).
+
+**Steps:**
+1. The pane header row now ends with a **`Colors…`** button, right of the color legend (the row reads `View: … · Reference: … · Pane context: [-10] 10 [+10] · <legend> · [Colors…]`). Click it.
+2. A **non-modal** window titled **"Diff colors"** opens centered on the diff window; the diff window stays fully usable behind it (selecting rows, scrolling). Caption: `Tints the pane lines and the changed characters inside Modified lines. Not persisted — the palette resets when this window closes.`
+3. Three rows, one per role: **Added** / **Modified** / **Removed** — each with a **swatch** (a small button showing the current color) and a **Consolas hex box** pre-populated with the current values: `#66E266` / `#FFD24D` / `#F26B6B`. Click a swatch: the adjacent hex box gains focus with its text selected.
+4. **Apply a distinguishable modified color** (the plan's concrete ask — the amber-on-amber collision with the span tint `#FFF1B8`): set the Modified box to e.g. `#FF9E9E` (or any hue clearly distinct from the pale span amber), leave the other two boxes untouched, click **Apply** → the picker closes and the **current panes re-render immediately**: Modified lines now carry the new hue; added lines stay green; the changed-character accents inside Modified lines take the **Added box's hue** for a newer pane and the **Removed box's hue** for an older pane (here unchanged — `#1E9E1E` / `#C22B2B`). No row switch, no pane identity change.
+5. **Reset to defaults:** open the picker again (it pre-populates with the **current** palette — the Modified box shows `#FF9E9E` and its swatch matches) → click **Reset to defaults** → the picker closes and the panes re-render with all five defaults restored (`#66E266` / `#FFD24D` / `#F26B6B` / accents `#1E9E1E` / `#C22B2B`).
+6. **Invalid input is rejected quietly:** open the picker, type garbage in one box (e.g. `#XYZ`, or clear it to empty), click **Apply** → the picker **stays open**, the panes are **unchanged** (no half-applied palette), and no exception or dialog appears. Fix the box and Apply again → it applies normally.
+7. **One picker at a time:** with the picker open, click **Colors…** in the diff window again → the existing picker is brought to the front (no second window). Close it (Cancel or X): the palette is unchanged, the panes unchanged; a later **Colors…** builds a fresh window pre-populated with the then-current palette.
+8. **Nothing else is affected:** the Reference combo, the Pane context ±10 stepper, cross-pane scroll sync, the decisions / hunk cards, the asset panel, and the source-HTML preview all behave exactly as before; the legend wording is unchanged and stays role-based (`added = green · removed = red · modified = amber, …`) — it stays accurate under user-chosen colors.
+
+**Expect:**
+- "Colors…" opens a non-modal picker pre-populated with the current palette (the R3-5 acceptance pair).
+- Picking a new added/modified/removed color re-renders the current panes immediately, including the character-level accents inside Modified lines; "Reset to defaults" restores the five defaults.
+- Invalid hex input is rejected without an exception or a half-updated palette.
+- A modified color visibly distinguishable from the span amber can be chosen — the amber-on-amber collision is user-resolvable.
+- Reference combo, context stepper, scroll sync, decisions, assets, preview: all unaffected.
+- No persistence in v1 (the caption says so): the palette is per-window and per-session — closing the diff window and reopening starts from the defaults.
+- Gates: build **0 errors / 339 warnings** (baseline); tests **403/403** (unchanged — R3-5 is WPF-UI-only, no engine code).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: the five diff brushes are **instance `SolidColorBrush` fields** (per-window — one diff window tuning its palette never bleeds into another) with five static default `Color` constants (`#66E266` / `#FFD24D` / `#F26B6B` / `#1E9E1E` / `#C22B2B`); `MakeLinePane` / `AppendCharHighlightedRuns` / `LineClassBrush` resolve them as instance methods. The span tint (`ChunkSpanBrush` `#FFF1B8` + `ChunkSpanEdgeBrush` `#E0B84F`) and the omitted-line markers stay static — the span amber is a "where the element is" marker, not a diff color, and stays fixed in v1. The picker is a non-modal `Window` (house style: `Owner = this`, `ShowInTaskbar = false`, `CenterOwner`, `NoResize`, `SizeToContent.Height`, width 360), one at a time — a live picker is re-activated in place (`ColorsButton_Click`), a closed one is discarded and a fresh window is built pre-populated from the current brushes (swatch `Background = brush`, hex via `BrushToHex` → uppercase `#RRGGBB`). `Apply` validates **all three boxes first** (`TryParseHexColor`: `ColorConverter` parse with quiet rejection of `FormatException` / `ArgumentException`; null/whitespace → invalid) so a bad box leaves the picker open with nothing half-applied; then `ApplyDiffColors` sets the three line brushes **and** the two character accents (added hue → `AddedCharBrush`, removed hue → `DeletedCharBrush`) and re-renders via `RebuildPaneGrid(_currentEntry)` — the same in-place pattern as `PaneContextStep_Click`.
+
+---
+
+### R37 — fix-ui R3-1: context stepping extends past the element's bounds (Element | Whole file toggle removed)
+
+**Setup:** the re-import diff window open, on a run where at least two of BASE / CURRENT / NEW have whole-file text (any re-import of an existing project — the run supplies CURRENT and NEW, the snapshot supplies BASE). Select an element whose chunk sits **in the middle of the file** — with at least ~10 lines of source above and below it (a first or last element is also handy, to watch the clamp at the file edge). A **REMOVED** row (element absent from the new run) is needed for step 7.
+
+**Steps:**
+1. Select the element row. There is **no View combo** (the Element | Whole file toggle is gone): the header reads `Reference: … · Pane context: [-10] 10 [+10] · <legend> · [Colors…]` in **every** classification. Each shown side's pane renders that side's **whole file** (the element's chunk text only on a side that has no whole file at all), colored against the selected reference (R32), and the element's **span is tinted amber** (pale fill + 2px left edge) with the pane title carrying **"(element span tinted)"** — the same per-side span rules as R31 steps 3–5 (exact marker range where the markers exist; the stored-hint fallback only on the side it was parsed from; no tint on a side where the element is absent).
+2. **Context 0 ≈ the old Element mode:** step the stepper down to **0** (one −10 from the default 10): the visible lines are exactly the element's own lines (span-tinted, colored against the reference) — the view the old Element mode gave, except the file's outside lines now sit collapsed in "… N lines hidden" markers above and below instead of simply not existing.
+3. **Extend past the element's own code:** step back up to **10**: ~10 **file lines** appear above the span top and ~10 below the span bottom — lines that live **outside the element's own text**, which the old Element mode could never show. Pane identity is unchanged (same titles, same coloring) — no mode switch.
+4. Click **+10** again: the window extends further in both directions (~20 context lines each side). On an element near the file's top or bottom, the extension **clamps at the file edge** (you can't pull lines past line 1 or the last line) while the other side keeps extending.
+5. Click **−10** twice: the window **shrinks back toward the element**, landing exactly where step 2 left it. At every setting, the only "… N lines hidden — click +10 to reveal" markers are **outside** the requested window (at the file edges) — never inside it.
+6. **Scroll sync survives the windowing:** scroll any pane (wheel or scrollbar) — the partner panes follow, landing on their own corresponding lines (R31's line-correspondence mapping) — stable, no oscillation — in the extended view and after repeated +10 / −10.
+7. **Unlocatable side (fallback windowing):** on a **REMOVED** row (element absent from the new run), the **NEW pane has no span to anchor on** (its title carries no "(element span tinted)" flag) and still renders **without a crash** — the change-run-anchored windowing: its added/removed/modified lines with the context around them, "… N lines hidden" markers outside — while the BASE / CURRENT panes show the span-anchored extended context from step 3.
+8. **Row switching:** the stepper value (like the Reference selection) persists across rows (window-level) — switch to another element and back: the context is where you left it, the panes rebuild in place, and the classification notes below keep their position.
+9. Everything else is unaffected: the Reference combo re-keys the coloring in place (R32), the decision controls / hunk cards, the item-2a hunk-context combo (CONFLICT hunk cards — a distinct control, R19), the asset panel, and the source-HTML preview (R33 / R34 / R35) all behave exactly as before.
+
+**Expect:**
+- The Element | Whole file combo is **gone**; the header shows Reference + Pane context ±10 + legend (and Colors…) in every classification (R3-1 acceptance).
+- Selecting an element shows its lines (span-tinted) in each shown side, colored against the selected reference — at context 0 this matches the old Element mode.
+- **+10 extends the visible range past the element's own code bounds** — ~10 file lines above the span top and ~10 below the span bottom, clamped at the file's edges; repeated clicks extend further; **−10 shrinks back toward the element only** — with no mode switch, no pane identity change, and no "hidden" markers inside the requested range (R3-1 acceptance pair).
+- Cross-pane scroll sync works in the extended view (line-correspondence mapping, stable); the reference combo, context stepper, decisions / hunk cards, assets, and preview are all unaffected.
+- A side where the element can't be located renders without a crash (fallback windowing on its change runs).
+- Gates: build **0 errors / 339 warnings** (baseline); tests **403/403** (unchanged — R3-1 is WPF-UI-only; the two pure engine pieces it builds on, `LineDiff.MapLines` and `XenonMarkerParser.TryFindSpan`, are already covered by R31's engine tests).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: the `PaneView` enum, the `_paneView` field, `MakeViewCombo` / `ViewCombo_SelectionChanged`, the `RebuildPaneGrid` mode branch, and the `_elementHeaderControls` collapse are all deleted — the header row (Reference combo + ±10 stepper + legend + Colors…) is the same for every classification. `MakePanes` (replacing `MakeElementPanes` / `MakeWholeFilePanes`) renders one pane per shown side via `MakePane(entry, pane)`: the pane text is that side's **whole file** (`WholeTextFor`, chunk text fallback), the span is located by `XenonMarkerParser.TryFindSpan` (exact marker range, 1-based) with the chunk's stored `LineStart/LineEnd` hint applied **only on the side that hint was parsed from** (`StoredHintAppliesTo`: USER_OWNED → CURRENT, REMOVED → BASE, PAIRED / ADDED → NEW). Coloring is reference-keyed on whole files via `MergedAgainstReference(refText, text, paneOrdinal, refOrdinal, includeReferenceOnly: false)` against `ReferenceTextFor(entry)` (the reference side's whole file, else its chunk text), with the 4M-cell DP-cap guard (uncolorable → no line coloring and no change-run windowing); the "(reference)" title flag is simply `pane.Side == _referenceSide`. Windowing: `SpanWindowRows(lines, spanStart, spanEnd, _paneContext)` keeps `[spanStart − N, spanEnd + N]` (clamped into the file) and collapses each outside stretch into one marker row (`PaneRow { Line = -1, Hidden = count }`, rendered via `OmittedText`: "… N lines hidden — click +10 to reveal"); when the span can't be located on a side, `ChangeRunWindowRows` — the old R2-4 change-run windowing ported onto the full line array (every change line plus N context lines either side; the whole file when nothing is colorable or nothing changed) — takes over. Each pane records a visible-row → file-line map at render time (`SyncPane.RowToLine`, −1 for marker rows) that rewrites `TopLineAt` (first real file line at/after the viewport top, via `FirstRealLineAtOrAfter`, `LastRealLine` fallback) and `OffsetOfLine` (accumulated row heights up to the first row whose mapped line ≥ the target — WPF clamps the offset when the target line sits outside the pane's window) — so `Pane_ScrollChanged` (guarded by `_syncLock || _syncPanes.Count < 2`, single-pane classifications bail) stays correct across the inserted marker rows, on the precomputed `LineDiff.MapLines` ordered-pair maps. `_paneContext` starts at 10, steps ±10, clamps at 0 (`PaneContextStep_Click` → `RebuildPaneGrid(_currentEntry)` in place, so the notes below the panes keep their row). `LineClass.Omitted` remains the marker class (enum + `LineClassBrush` fallback only). The item-2a hunk-context combo (CONFLICT hunk cards) is a distinct control and is untouched.
+
+---
+
+### R38 — fix-preview-images R4-1: preview images from `<picture>`/`srcset` and `%20`-encoded sidecars
+
+**Setup:** the re-import diff window open on the user's actual failing service file (the 2026-11-18 report) — a hymn element whose source markup is `<picture>`-based: `<source srcset="My%20Service_files/…">` entries (folder name with a real space on disk, percent-encoded in the saved HTML) plus an `<img src="…">` fallback — and at least one plain `<img src="My%20Service_files/…">` element (no `<picture>`). The sidecar images exist on disk next to the source file. Also have, ideally, one element whose image reference points at a file that does **not** exist, and one element with a network image (`http(s)://…`).
+
+**Steps:**
+1. Select the hymn element. The rendered preview shows the **image rendered** (no broken-image icon) in whichever column carries the markup — the browser renders the matching `<source srcset>` entry (not just the `<img src>` fallback), and that entry now resolves. Cross-check the same element in "Open in browser…": it renders there too (both windows share `BuildPreviewPage`).
+2. Select the plain `<img src="My%20Service_files/…">` element (no `<picture>`): the image renders — the percent-encoded folder name resolves to the on-disk folder with the real space.
+3. Inspect the emitted page (the raw-markup view or the browser's devtools): the `src`/`srcset` values are absolute `file:///` URIs, and the `srcset` **descriptors (`1x`/`2x`/`w`) are preserved** after each resolved URL.
+4. Select the element whose image file is **missing**: the pane degrades to the **broken-image icon** — no exception, no dialog.
+5. Elements with network (`http(s)://…`), protocol-relative (`//cdn…`), root-relative (`/…`), or `data:` images render **exactly as before** — those references are untouched by the rewrite.
+6. Text elements, CSS sidecar styling, row switching (R33), and column order (R34) are unaffected.
+
+**Expect:**
+- A `<picture>` hymn with `%20`-encoded `srcset` renders **its image** (no broken-image icon) in **both** the in-app pane and "Open in browser…" — the R4-1 acceptance pair (both windows share `BuildPreviewPage`).
+- A plain `<img src="My%20Service_files/…">` (no `<picture>`) also renders.
+- A missing file degrades to the broken-image icon — no exception, no dialog.
+- `http(s)://…`, `//cdn…`, `/…`, `data:…` refs are untouched (a network image renders exactly as before); `srcset` descriptors (`1x`/`2x`/`w`) are preserved in the emitted page.
+- Text elements, CSS sidecar styling, row switching (R33), and column order (R34) are unaffected.
+- Gates: build **0 errors / 339 warnings** (baseline); tests **416/416** (403 baseline + 13 new `HtmlAssetRefsTests`).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: the R3-4 private `RewriteImageRefs` is deleted and replaced by the engine's static `LutheRun.ReImport.HtmlAssetRefs` (`LutheRun\ReImport\HtmlAssetRefs.cs` — pure string/file logic, never throws, no WPF, no new dependencies). `RewriteLocalRefs(html, baseDir)` covers `src`/`srcset`/`url(…)` (quoted or bare) and captures/echoes the `src=`/`srcset=`/`url()` wrappers, so only the reference value is ever replaced. Resolution mirrors the engine's hymn-image rule (`LSBElementHymn.ResolveLocalImageFile`): strip `#fragment`/`?query`; skip scheme/drive/root-relative refs; try the raw reference first, then its `Uri.UnescapeDataString` form — so `My%20Service_files/…` resolves to the on-disk `My Service_files`, and a file literally named `a%20b.png` still wins over `a b.png`. `srcset` entries are split on commas, each URL resolved, descriptors preserved, re-joined. The helper only ever replaces a reference whose file actually exists — a rewrite can only make a reference resolve, never break one. `BuildPreviewPage` rewires its two call sites to the new helper (the `<details>` dedupe check still runs on the pre-rewrite strings). Unit coverage: `LutheRunTests\HtmlAssetRefsTests.cs` (13 tests: raw/encoded/literal-candidate/absolute/fragment resolution; src/srcset/url rewrites including the hymn `<picture>` fixture shape; missing-file and null no-throw guards).
+
+---
+
+### R39 — fix-preview-images R4-2: sidecar-CSS `url(…)` assets (backgrounds/fonts) render in the preview
+
+**Setup:** the re-import diff window open, with a service whose Chrome-save sidecar CSS (`<service>_files/*.css`) uses `url(…)` for a **background image** or a **font**, with that file inside the sidecar folder (e.g. `style.css` → `url(img/bg.png)`, or `@font-face { src: url(fonts/MyFont.woff2); }`) — and one stylesheet with **no** `url(…)` at all (to confirm the plain copy stands).
+
+**Steps:**
+1. Select an element whose styling comes from the sidecar CSS that uses `url(…)`: the preview shows the **background image / font rendered** in both the in-app pane and "Open in browser…".
+2. Find the temp copy of that CSS (the window writes `lsbreimportdiff-*.css` files into the OS temp dir): the `url(…)` values that resolve on disk are absolute `file:///` URIs; the ones that don't (missing file, network URL) are **untouched**.
+3. Select an element styled by a CSS **without** `url(…)`: the preview renders exactly as before, and that temp CSS copy is **byte-identical** to the source file (the rewrite only runs when the CSS contains `url(`).
+4. A network (`http(s)://…`) `url(…)` reference is untouched — it loads exactly as before.
+
+**Expect:**
+- A service whose sidecar CSS uses `url(…)` for a background image or font renders it in the preview (both windows) — the R4-2 acceptance.
+- A CSS without `url(…)` is byte-identical to today's copy.
+- Missing-file and network `url(…)` refs are left as-is; no exception, no dialog.
+- Gates: build **0 errors / 339 warnings** (baseline); tests **416/416** (the `url(…)` rewrite is covered by `HtmlAssetRefsTests` — the same helper R38 exercises).
+
+**Note:** WPF can't run headless, so this is manual-only. Mechanism: `CollectCssFiles` still copies each sidecar CSS to a unique temp path (the wizard's pattern — the temp copies sit next to the temp preview page, so the file:// stylesheet links resolve), and now, when the CSS contains `url(`, rewrites it via the engine's `HtmlAssetRefs.RewriteLocalRefs(cssText, <service>_files dir)` and writes the result over the temp copy — the `url(…)` values resolve against the CSS file's own directory (CSS-relative), so `url(img/x.png)` finds `<service>_files/img/x.png`. When nothing resolves — or the read fails — the plain copy stands, and any failure is swallowed (an unstyled preview is a valid acceptance outcome). The helper never throws and leaves unresolvable refs alone, so this can only improve a ref, never break one.
+
+---
+
+### R40 — round 6: BASE | NEW previews show the full source markup for every element (real service pair)
+
+**Setup:** a project imported from a real LSB service whose source HTML later changes — the test pair is the "Twenty-fifth Sunday after Pentecost" demo pair (base HTM + edited HTM + both `<name>_files` sidecars; the same files ship as the `LutheRunTests\ReImport\Fixtures\reimport-demo` fixture the unit tests run). Import the BASE file (save the project), then re-import with the EDITED file. The diff window is open on the run. The pair's real shape (census ground truth): the edited service swaps opening hymn **915** for **509**, edits hymn **671** and the **Epistle** reading, and drops the Eucharistic block (Sanctus, Agnus Dei, hymns **611/618**, …) — so REMOVED, ADDED, and GENERATED_UPDATED rows are all long hymn elements (15–22 KB of markup — far past the 4 KB stored-preview bound).
+
+**Steps:**
+1. Select hymn **915** (REMOVED — the old opening hymn). The **BASE** column of the "Source HTML — rendered" zone shows the **full hymn** — image plus the complete verse list — not a fragment cut off mid-markup. Cross-check with "View raw (debug)…": the BASE pane shows the **full stored markup (~17.9 KB)**, not a 4 KB truncation.
+2. Select hymn **509** (ADDED — the new opening hymn): the **NEW** column shows the **full** markup (~15 KB) — image and every verse.
+3. Select hymn **671** (GENERATED_UPDATED): both columns are full — BASE ~21.4 KB, NEW ~22 KB — the edit is visible in the rendered content, and the "why did this change?" note reads **source changed** (not options changed).
+4. Select the **Epistle** reading (GENERATED_UPDATED): both columns full (the reading is under the 4 KB bound — before the fix it could still show via the stored preview, now it comes from the full markup — identical content).
+5. Select the **Sanctus** (REMOVED), hymn **611**, hymn **618** (REMOVED): the BASE column shows each element's **full** markup (4–21 KB) and the NEW side is absent (REMOVED rows). (Agnus Dei is dropped too, but the parser decomposes it into small sub-elements — no single row carries it — so the Sanctus is the clean single-element REMOVED probe.)
+6. The "why did this change?" for **every** changed/removed/added element in this run is the **source change** — no spurious "options changed" (this run has zero options changes).
+7. Everything else — the 3-way panes, row tracking (R33), column order (R34), image rendering (R38), the decision controls — behaves exactly as before.
+
+**Expect:**
+- Every element with a BASE side (paired or REMOVED) shows the **full** stored markup in the BASE preview — byte-equal to the snapshot's `FullHtml` — including hymns whose markup is far past the 4 KB bound (the exact regression: the stored-preview path returned the 4 KB-truncated `PreviewHtml` for every element).
+- Every element with a NEW side (paired or ADDED) shows the **full** this-run source markup in the NEW preview — the untruncated twin of the 4 KB `SourceHtmlPreview`.
+- The "why did this change?" reason is computed from the **full markup**, not two 4 KB previews (before the fix, long elements whose first 4 KB happened to match were misread as unchanged).
+- Gates: build **0 errors / 339 warnings** (baseline); tests **419/419** (416 baseline + 3 new `ReImportDiffPreviewTests` — `Run_DemoPair_BasePreviews_CarryFullSourceMarkup`, `Run_DemoPair_NewPreviews_CarryFullSourceMarkup`, `Run_DemoPair_ChangedElements_CarrySourceChangedReason` — end to end on this exact pair).
+
+**Note:** unlike every earlier case, the engine half of this item is **unit-tested against the real service pair** (WPF still can't run headless, so the rendered-column half stays manual). Mechanism: `ImportChunk.SourceHtml` (the full NEW-side markup — the untruncated twin of `SourceHtmlPreview`, populated by `PipelineRunner.BridgeSourceElements` from the parser's source outer HTML); `ElementDiff.BaseSourceHtml` (the full BASE-side markup, resolved by `ThreeWayChunkDiffer.MakePairEntry` / `MakeRemovedEntry` from the snapshot's stored `FullHtml`); `ComputeReason` rewritten to compare the **full** markup (it previously compared the two 4 KB previews); and the UI `BasePreviewOf` prefers `entry.BaseSourceHtml` over the stored preview.
+
+---
+
+### R41 — round 7: the multi-source titlepage (CopyTitle) shows ALL its source blocks in the NEW preview
+
+**Setup:** the same "Twenty-fifth Sunday after Pentecost" demo pair as R40 (base + edited HTM + sidecars). This service starts with two captions — **15 November 2026** (date) and **25th Sunday after Pentecost** (occasion) — plus an `<acknowledgments>` block ("Unless otherwise indicated, Scripture quotations are from the ESV…"). With the default `UseCopyTitle = true`, the parser consolidates those **three source elements into ONE element** (the CopyTitle titlepage — `Serviceifier.cs:420`; the original captions and the acknowledgments are filtered out of the service, so no other row carries them).
+
+**Steps:**
+1. Re-import the EDITED file against the BASE project (the R40 setup).
+2. In the diff window, select the **titlepage** row (the element whose caption/title is "25th Sunday after Pentecost").
+3. The **NEW** column of the "Source HTML — rendered" zone shows **all three blocks**: the date caption, the occasion caption, and the acknowledgments text — not just the first one.
+4. The **BASE** column shows the same three blocks (it was already correct — this is the asymmetry the user reported: "the base is correct, showing them all, but the new only shows the first").
+5. Cross-check with "View raw (debug)…": the NEW pane shows the full concatenated markup (all three blocks).
+
+**Expect:**
+- The NEW preview shows the **whole** titlepage (date + occasion + acknowledgments) — matching the BASE column. Before the fix it showed only the first block (the date caption).
+- Gates: build **0 errors / 339 warnings** (baseline); tests **422/422** (420 + 2 new: `Bridge_MultiSourceElement_FullMarkupCarriesAllSources` — the bridge captures the full concatenated markup on `chunk.SourceHtml` while `chunk.Source` is only the first node; `Run_DemoPair_Titlepage_NewMarkup_CarriesAllThreeSources` — end to end on this exact pair, pinning the NEW-side markup to all three blocks and the first-only asymmetry of `chunk.Source.OuterHtml`).
+
+**Note:** root cause — the CopyTitle element consolidates three source DOM nodes into one `ParsedLSBElement` with `ParentSourceElement` unset, so `PipelineRunner.BridgeSourceElements` bridges `chunk.Source = se.ParentSourceElement ?? FirstSourceElement(se)` = **only the first node** (the type holds a single `IElement`), while `chunk.SourceHtml` carries the **full concatenation** of all source nodes. The diff window's `FullNewHtml` rendered `chunk.Source.OuterHtml` (first-only) — the fix makes it render `chunk.SourceHtml` (the captured full markup, the same string the differ's "source changed?" test compares), falling back to `chunk.Source.OuterHtml` only when no captured markup exists. The engine-side capture was already correct — this is a render-side fix. (The Benediction caption fix in the same round — BASE/NEW both prefer the element's parent source element — is the same class: a single source node that is the full element.)
+
+---
+
+### R42 — Proposal A: the diff-first rework (grouped sidebar · decision bar · status-bar chips · tabbed detail · preview)
+
+**Supersedes (diff window only):** §2's *Filter* combo description (the `All | Conflicts | Updated | Added | Removed` dropdown is gone — replaced by group headers + status-bar chips), the *Detail zone* ordering bullets (the classification-first header, the 11-field metadata grid, and the in-pane asset / source-HTML zones — now in the **Diff / Preview / Details** tabs), and the old exact decision-label strings (now de-jargoned — see (e) below). The §2 strings still apply to the step-1 dialog and the result window. The apply pipeline (step 1/2 confirms, `Apply defaults…` / `Apply selection…` semantics, Undo) is unchanged.
+
+**Setup:** the same "Twenty-fifth Sunday after Pentecost" demo pair as R40/R41 (base + edited HTM + sidecars). This run: **126 elements — 53 unchanged · 13 updated · 5 added · 55 removed, no conflicts, no option changes**. Re-import the edited file against the base project; let the diff window open.
+
+**(a) S5 — status bar (exact shape):**
+1. The top line reads **`126 elements`**, then one rounded pill per *populated* group in the fixed order — here `13 updated` · `5 added` · `55 removed` (zero-count groups earn no chip; on a run with conflicts the order is always conflicts → updated → edited → added → removed → user-owned → unchanged).
+2. Right of the chips: **`126 of 126 shown`**.
+3. The muted line below: **`Source HTML changed since the import (sha <first 12 hex>… → <first 12 hex>…) · options: no changes`** (the sha pair only when both shas are stored). No click behavior while options are unchanged.
+4. On a run **with** option changes (e.g. toggle `UseCopyTitle` between runs): the line ends `… · options: 2 changed` and gets a hand cursor — clicking it expands an indented per-option list beneath (`    UseCopyTitle: True → False`, plus `   (changes the element count)` when the option affects the element count); clicking again collapses it.
+
+**(b) Chip filter + "Showing" hint row:**
+1. Click the **`5 added`** chip → it fills solid (group color, white text); the sidebar shows **Added rows only**; the count reads `5 of 126 shown`; the first line of the list is **`Showing: Added`** plus a **`✕ all`** button (tooltip `This list is filtered — click ✕ all to show every group`).
+2. Click **`✕ all`** → the filter clears, every group returns, the chip unfills, the count is back to `126 of 126 shown`.
+3. Click an *active* chip again → toggles off (tooltip: `Show only added (click again to clear)`).
+4. The same filter is reachable from the list side: click the **Removed** group *header* (anywhere except its chevron) → the identical filtered state; click the header again to clear.
+
+**(c) S1 — grouped sidebar rows:**
+1. Group headers top-to-bottom: `Updated` · `Added` · `Removed` · `Unchanged` (no conflicts/edited/user-owned in this run) — each a colored dot + bold singular label + gray count + chevron. **Unchanged starts collapsed** (chevron `▶`, no rows); the others expanded.
+2. Click the Unchanged chevron → its 53 rows expand (chevron flips to `▼`); click again → collapses. A chevron click **does not** filter (no `Showing:` row, no chip fills — the swallow works).
+3. Row cards: a 3px accent bar in the group color at the left edge; line 1 = element name (semibold, ellipsized) + a default-action pill at the right — here `→ NEW` (updated and added) and `- remove` (removed); line 2 = the muted sub line, ` · `-joined parts that apply: the change reason, `N asset(s)` (a hymn with an image shows `… · 1 asset`), and `no html` when the parser stored no markup (a caption).
+4. Hover any row: the tooltip carries the demoted metadata — type · block · `inferred` / `malformed (never auto-merged)` / `identity guess` (as present), a `change reason: …` line, and the source indicator `✓ same` / `— user text` / `⚙ generator` / `✎ source`.
+5. Keyboard-selecting a group header or the hint row does **not** blank the detail pane — the selection bounces back to the last real row (the detail zone stays intact).
+6. **Alt+↓ / Alt+↑** (with the list focused) jumps between *decidable* elements only — updated/added/removed here; unchanged rows are skipped — wrapping at the end of the list. Plain ↑/↓ still steps row by row.
+
+**(d) S2 — detail header + Details tab:**
+1. Select an UPDATED hymn: the header row = name (bold 14px) + a white-on-blue **`Updated`** chip + the human reason (`source changed` for this hymn — the `ChangeReason`, or the class sentence when the entry has none) + **`▣ 1 asset`** at the right.
+2. The 11-field metadata grid (id · type · block · order · inferred · marked · malformed · generator · fingerprint · lines, plus the `change reason` row when present) is **not** in the header — it is on the **Details tab**, above the asset section: `1 asset referenced by this element:` + the thumbnail row with its status.
+3. A zero-asset element (a caption): no `▣ N assets` label in the header and **no asset section at all** in the Details tab (the old `This element references no image assets.` sentence is gone).
+4. Warning chips, when present, sit under the header row: `⚠ MALFORMED — never auto-merged (plan §7 R2); if you choose Adopt NEW, the engine forces Keep Current` / `identity resolved by the fallback alignment (a guess — verify this is the right element)`.
+
+**(e) S4 — decision bar (top of the detail, above the tabs) + de-jargoned status:**
+1. UPDATED element: status **`Default: Adopt NEW — change with the buttons`**; buttons `[Adopt NEW]` (solid-blue primary) `[Keep current]` `[Hand-merge…]`. Click `Adopt NEW` → `Decision: ADOPT NEW — applied to this element`; `Keep current` → `Decision: KEEP CURRENT — new changes discarded`; `Hand-merge…` → `Decision: HAND-MERGED — the text you edited is used verbatim`, and the hand-merge panel (editable box + `Paste CURRENT` / `Paste NEW`) opens below the panes in the Diff tab.
+2. ADDED element: status `Default: ADD to project — change with the buttons`; buttons `[Add to project]` (primary) `[Exclude]`; click `Exclude` → `Decision: EXCLUDE — the element will not be added`.
+3. REMOVED element: status `Default: REMOVE from project — change with the buttons`; buttons `[Remove from project]` (primary) `[Keep in project]`; click `Keep in project` → `Decision: KEEP in project`.
+4. UNCHANGED: no buttons, status `Decision: none — display only`. (USER_OWNED: `Decision: none — your element, display only`. USER_EDITED: `Decision: keep your edit (the new run made no change here) — display only` — display-only, no buttons.)
+5. CONFLICT (a run with conflicts — e.g. the R15 hand-crafted case): the bar is `[Adopt NEW]` (primary) `[Keep current]` `[Hand-merge…]` **plus** the `Remove from project` checkbox (R2-6); the per-hunk `adopt NEW` checkboxes + hunk cards stay in the Diff tab below the panes (the `Per-hunk decisions` section). Status in the Auto state: `Decision: none yet — tick the hunks, or pick an action`; with `Remove from project` ticked: `Decision: REMOVE from project` (the checkbox wins over the content mode).
+6. The Diff tab shows the class note under the panes: UPDATED `NEW differs from CURRENT — the generator changed this element.` · CONFLICT `1 hunk disagrees — decide per hunk below, then act on the whole element.` (or `N hunks disagree …`) · ADDED `New element — not present in BASE or CURRENT.` · REMOVED `Dropped by the new run. The default removes it from the project.` · USER_EDITED `CURRENT holds your edit; NEW (regenerated) would drop it.` · USER_OWNED `You own this element — the generator never touched it.` · UNCHANGED `Identical across all three runs — nothing to decide.`
+
+**(f) Preview tab (S3):**
+1. The **Preview tab is present** for elements with stored HTML, and the element's source HTML renders into a fresh temp page (WebView2) **the moment the row is selected** — the rendered page is the default display; `View raw (debug)…` is a secondary button, off by default.
+2. Toolbar: `BASE | NEW` (active, bold) / `NEW only` mode buttons + `View raw (debug)…` + `Open in browser…`; the title reads `Source HTML — rendered (BASE | NEW)`; both columns render **full height** (the old 420px shell cap is gone — long hymns scroll inside their column).
+3. Click **`NEW only`** → the page re-renders with the NEW column alone at full width; the title becomes `Source HTML — rendered (NEW only)`; the button states swap (NEW only bold). Click **`BASE | NEW`** to revert. The mode persists across later element selections and applies to the `Open in browser…` window too.
+4. An element with **no stored HTML**: the **Preview tab is hidden entirely** (the tab strip reads `Diff | Details`), and if the Preview tab was on show the window switches back to the **Diff** tab first. Selecting an element that *has* stored HTML re-shows the tab.
+5. `Open in browser…` renders the same page (mode respected) in the standalone 900×700 window.
+
+**Gates:** build **0 errors / 339 warnings** (baseline); tests **422/422**. This case is WPF-only (rendering + interaction) — the engine behavior it depends on (classification, defaults, decisions) is already pinned by R14/R25/R30/R40/R41.
+
+**Note:** `reimport-diff-ui-proposals.md` Proposal A, §8 defaults locked: the 3-way diff gets the most real estate (the **Diff** tab is the default — panes in the Star row, the hunk/decision controls scroll-capped at 420px); the decision bar sits at the top of the detail; the preview renders the element in context (BASE | NEW side-by-side default + NEW-only toggle) via a fresh-GUID temp page per navigation with the sidecar CSS cached for the window's lifetime (cleaned up on `Closing`); the classification word leaves the row body (the accent bar + group header carry it); the metadata grid + assets demote to the Details tab; the status bar is one muted line (source + options; click to expand the option list when options changed).
+
+### R43 — S1 enhancement: sidebar sort-mode toggle (Grouped ↔ Source order)
+
+**Adds to R42(c):** an `Order:` row above the sidebar list — `[Grouped]` (the default, bold) / `[Source order]` — switches the list arrangement. The report's `Elements` list already IS the display order (new (THEIRS) document order, then REMOVED, then USER_OWNED — see the `BuildContent` comment), so source-order mode is simply that natural order with no group headers.
+
+**Setup:** the same "Twenty-fifth Sunday after Pentecost" demo pair as R40–R42 (126 elements — 53 unchanged · 13 updated · 5 added · 55 removed). Re-import the edited file against the base project; let the diff window open.
+
+**(a) The toggle row:**
+1. Above the sidebar list: `Order:` label + `[Grouped]` (bold = active) + `[Source order]` buttons, same segment pattern as the Preview tab's `BASE | NEW` / `NEW only`. Tooltips: `Grouped` → `Group rows by classification (Conflicts · Updated · Edited · Added · Removed · User-owned · Unchanged)`; `Source order` → `Rows in the order they appear in the source file (new document order, then Removed, then User-owned)`.
+2. Click **`Source order`** → all 126 rows in report order: the 71 present-in-NEW elements (unchanged · updated · added) in the new file's document order, then the 55 Removed rows, then User-owned (none in this run). **No group headers.** `Source order` goes bold; `Grouped` returns to normal weight.
+3. Click **`Grouped`** → the grouped view returns with its previous collapse state (e.g. Unchanged still collapsed if collapsed under R42(c)).
+4. Toggling mid-review **keeps the current selection**: select a middle Updated hymn, switch to Source order — that hymn is still selected and the detail zone is unchanged; switch back — still selected. (If the current element were filtered out, the selection falls back to the first visible row, as before.)
+
+**(b) Everything else keeps working in source-order mode:**
+1. Chip filter: click the **`5 added`** chip → the `Showing: Added` + `✕ all` hint row at the top, Added rows only (in document order), `5 of 126 shown`; `✕ all` clears it.
+2. **Alt+↓ / Alt+↑** still jumps between decidable rows (updated/added/removed here) through the flat list, wrapping at the end.
+3. Row cards are identical to R42(c): 3px accent bar, name + default-action pill, muted sub line, hover tooltip with the demoted metadata.
+4. Group collapse state is **not lost** across a round trip (it is re-applied when Grouped returns).
+
+**Gates:** build **0 errors / 339 warnings** (baseline); tests **422/422**.
+
+**Note:** keeping the selection across a list re-render is a small `RefreshList` addition that also applies to chip-filter round trips — if the currently selected element is inside the filtered group, it stays selected instead of the list jumping to that group's first row.
 
 ---
 
@@ -882,5 +1180,15 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R30 ui-improvement R2-5 (rework): previews populated by default | | | |
 | R31 ui-improvement R2-4 (rework): whole-file view + cross-pane scroll sync | | | |
 | R32 ui-improvement R2-2 (rework): strong KDiff3-like palette + direction-aware reference-keyed coloring | | | |
+| R33 fix-ui R3-3: in-app preview tracks selection (P0) | | | |
+| R34 fix-ui R3-2: preview column order BASE \| NEW | | | |
+| R35 fix-ui R3-4: preview images render from the import's on-disk assets | FAIL | 2026-11-18 | real service: images broken — &lt;picture&gt;/srcset and %20-encoded folder names unresolved (diagnosis in fix-preview-images.plan.md); fixed by R4-1, re-verified in R38 (R35's shape — plain unencoded src= — was the only shape the old code handled) |
+| R36 fix-ui R3-5: diff-color picker (Added / Modified / Removed) | | | |
+| R37 fix-ui R3-1: context stepping past element bounds (Element \| Whole file toggle removed) | | | |
+| R38 fix-preview-images R4-1: preview images from &lt;picture&gt;/srcset and %20-encoded sidecars | | | |
+| R39 fix-preview-images R4-2: sidecar-CSS url(…) refs (backgrounds/fonts) render in the preview | | | |
+| R40 round 6: BASE \| NEW previews show the full source markup for every element (real service pair) | | | engine half unit-tested: 3/3 `ReImportDiffPreviewTests` on the `reimport-demo` pair (419/419 suite) |
+| R41 round 7: multi-source titlepage (CopyTitle) shows ALL source blocks in the NEW preview | | | engine half unit-tested: `Bridge_MultiSourceElement_FullMarkupCarriesAllSources` + `Run_DemoPair_Titlepage_NewMarkup_CarriesAllThreeSources` (422/422 suite); render-side fix in `FullNewHtml` (WPF, manual) |
+| R42 Proposal A: diff-first rework (grouped sidebar · decision bar · chips · tabs · preview) | | | WPF-only (render + interaction); gates: build 0/339, tests 422/422 |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

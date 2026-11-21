@@ -7,22 +7,24 @@
         Title="Re-Import LSB Service — Diff" Height="800" Width="1280" MinHeight="520" MinWidth="960"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
     <DockPanel Margin="12">
-        <!-- Zone 1 (plan §5.2): the summary bar (N elements / options / source HTML) + the
-             filter row for the element list. -->
-        <StackPanel DockPanel.Dock="Top">
-            <TextBlock x:Name="txtSummary" FontSize="14" FontWeight="Bold" TextWrapping="Wrap" />
-            <TextBlock x:Name="txtOptions" Margin="0,2,0,0" TextWrapping="Wrap" />
-            <TextBlock x:Name="txtSourceHtml" Margin="0,2,0,8" TextWrapping="Wrap" />
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                <TextBlock Text="Filter:" VerticalAlignment="Center" Margin="0,0,6,0" />
-                <ComboBox x:Name="filterBox" Width="130" VerticalAlignment="Center"
-                          SelectionChanged="FilterBox_SelectionChanged" />
-                <TextBlock x:Name="txtFilterCount" VerticalAlignment="Center" Margin="10,0,0,0" />
+        <!-- S5 status bar (Proposal A): "N elements" + one clickable count chip per populated
+             group (a chip click toggles that group's filter) + a single muted line combining the
+             source-HTML status and the options delta (click it to expand the option list when it
+             exists). Replaces the old filter combo + separate options / source-HTML lines. -->
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock x:Name="txtSummary" FontSize="14" FontWeight="Bold" VerticalAlignment="Center" />
+                <StackPanel x:Name="chipHost" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0" />
+                <TextBlock x:Name="txtFilterCount" FontSize="12" Foreground="#666666"
+                           VerticalAlignment="Center" Margin="12,0,0,0" />
             </StackPanel>
+            <TextBlock x:Name="txtMerged" FontSize="12" Foreground="#666666" TextWrapping="Wrap"
+                       Margin="0,3,0,0" Cursor="Hand" />
+            <TextBlock x:Name="txtOptionsExpanded" FontSize="12" Foreground="#444444"
+                       TextWrapping="Wrap" Margin="0,2,0,0" Visibility="Collapsed" />
         </StackPanel>
 
-        <!-- Bottom bar: the plan §5.2 button row (Apply defaults… · Apply selection… ·
-             Export report (HTML) · Cancel). -->
+        <!-- Bottom bar: Apply defaults… · Apply selection… · Export report (HTML) · Cancel. -->
         <StackPanel x:Name="buttonPanel" DockPanel.Dock="Bottom" Orientation="Horizontal"
                     HorizontalAlignment="Right" Margin="0,12,0,0">
             <Button x:Name="ApplyDefaultsButton" Content="Apply defaults…" MinWidth="130" Margin="0,0,8,0"
@@ -35,96 +37,142 @@
                     Padding="10,4" IsCancel="True" Click="CancelButton_Click" />
         </StackPanel>
 
-        <!-- Zone 2 + zone 3 (plan §5.2): a two-column Grid + GridSplitter (ui-improvement
-             item 1, R2-1): the sidebar is the resizable column (default 320px, min 220px —
-             clamped in Splitter_DragCompleted) and the detail column is Star (fills the
-             rest). The visible splitter bar sits at the left edge of the detail column;
-             dragging it trades width between the sidebar and the 3-way diff (R2-1).
-             The detail column is a four-row Grid: an auto top zone (identity + meta +
-             decision label), a Star pane row (min 240px — the 3-pane diff fills it and grows
-             with the window instead of the old fixed 220px), a Star rendered-preview zone
-             (min 140px, R2-5 — the live WebView2 NEW | BASE render, the MAIN display of the
-             source HTML), and an auto bottom zone (hunk/decision controls, assets). FitDetailZones caps the auto
-              zones so the Star rows always keep their minimums and nothing clips. -->
+        <!-- Two-column layout: a resizable sidebar (the element list, grouped by classification)
+             and a Star detail column. The detail column is now tabbed (Proposal A): Diff is the
+             default and keeps the most real estate (the 3-way pane diff up top, the
+             hunk/decision controls below it); Preview renders the element in a browser-like
+             WebView2 (BASE | NEW by default); Details holds the metadata grid + asset thumbs. -->
         <Grid x:Name="centerGrid">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition x:Name="sidebarColumn" Width="320" MinWidth="220" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
-            <!-- Zone 2 (plan §5.2): the element list — one row per aligned element/region in
-                 new (THEIRS) document order. Rows are built in code-behind (house style: no
-                 XAML bindings — the DTOs are the source of truth). -->
-            <ListBox x:Name="elementList" Grid.Column="0" SelectionMode="Single"
-                     Margin="0,0,4,0" SelectionChanged="ElementList_SelectionChanged" />
-
-            <Grid x:Name="detailArea" Grid.Column="1" Margin="12,0,0,0"
-                  SizeChanged="DetailArea_SizeChanged">
+            <!-- S1: the sidebar — a sort-mode toggle row (Grouped by classification = the
+                 Proposal A default; Source order = the report's natural order, i.e. the
+                 order the elements appear in the source file) above the element list
+                 (built in code-behind; house style: no XAML bindings). Alt+Up/Alt+Down
+                 jump between decidable elements (Conflict / Updated / Added / Removed). -->
+            <Grid Grid.Column="0" Margin="0,0,4,0">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" MinHeight="240" />
-                    <RowDefinition Height="*" MinHeight="140" />
-                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <!-- Zone 3 top (plan §5.2): the selected element's identity + classification
-                     + the decision label. -->
-                <ScrollViewer x:Name="topScroll" Grid.Row="0" MaxHeight="190"
-                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                    <StackPanel x:Name="topPanel" />
-                </ScrollViewer>
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                    <TextBlock Text="Order:" FontSize="11" Foreground="#666666"
+                               VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <Button x:Name="btnSortGrouped" Content="Grouped" Padding="8,2" FontSize="12"
+                            FontWeight="Bold" Margin="0,0,6,0" Click="SortGrouped_Click"
+                            ToolTip="Group rows by classification (Conflicts · Updated · Edited · Added · Removed · User-owned · Unchanged)" />
+                    <Button x:Name="btnSortSource" Content="Source order" Padding="8,2" FontSize="12"
+                            Click="SortSource_Click"
+                            ToolTip="Rows in the order they appear in the source file (new document order, then Removed, then User-owned)" />
+                </StackPanel>
 
-                <!-- Zone 3 center: the 3-pane BASE | CURRENT | NEW diff (W5.3) — the panes
-                     fill this Star row (they grow with the window; ui-improvement item 1).
-                     Grid (R2-4): row 0 = the reference + pane-context header, row 1 = the pane grid
-                     (Star, so the panes' inner ScrollViewers actually scroll), row 2 = the
-                     classification notes. Bounded rows instead of an unbounded StackPanel. -->
-                <Grid x:Name="panesHost" Grid.Row="1" Margin="2">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                </Grid>
-
-                <!-- R2-5: the source HTML rendered live (WebView2) — the MAIN display of the
-                     selected element's source HTML (NEW | BASE side-by-side), visible as soon
-                     as a row is selected. The persistent WebView2 is created in code-behind
-                     (house style: no XAML bindings); the raw markup moves to the "View raw
-                     (debug)…" window; "Open in browser…" keeps the standalone rendered window
-                     (ui-improvement item 4). -->
-                <Grid Grid.Row="2" Margin="2,0,2,0">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" MinHeight="100" />
-                    </Grid.RowDefinitions>
-                    <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,4">
-                        <TextBlock x:Name="txtPreviewTitle" FontSize="12" FontWeight="Bold"
-                                   VerticalAlignment="Center" Margin="0,0,10,0" />
-                        <Button x:Name="btnPreviewRaw" Content="View raw (debug)…"
-                                Padding="8,2" Margin="0,0,8,0" FontSize="12"
-                                Click="PreviewRaw_Click" />
-                        <Button x:Name="btnPreviewBrowser" Content="Open in browser…"
-                                Padding="8,2" FontSize="12" Click="PreviewBrowser_Click" />
-                        <TextBlock x:Name="txtPreviewStatus" FontSize="11" Foreground="#666666"
-                                   VerticalAlignment="Center" Margin="10,0,0,0" />
-                    </StackPanel>
-                    <Grid x:Name="previewHost" Grid.Row="1" Background="#FFFFFF"
-                          ClipToBounds="True" />
-                </Grid>
-
-                <!-- Zone 3 bottom (plan §5.2): the hunk/decision controls (W5.3), the asset
-                     thumbnails (W5.4). -->
-                <ScrollViewer x:Name="bottomScroll" Grid.Row="3" MaxHeight="240"
-                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                    <StackPanel x:Name="detailBottom" />
-                </ScrollViewer>
+                <ListBox x:Name="elementList" Grid.Row="1" SelectionMode="Single"
+                         SelectionChanged="ElementList_SelectionChanged"
+                         KeyDown="ElementList_KeyDown" />
             </Grid>
 
-            <!-- R2-1: the visible, grabbable splitter bar. Declared last so it sits on top
-                 of the detail grid cell. It lives at the left edge of the Star detail column
-                 and resizes the sidebar column (col 0) — the canonical WPF resizable-sidebar
-                 pattern — so dragging trades width between the sidebar and the 3-way diff. -->
+            <Grid x:Name="detailArea" Grid.Column="1" Margin="12,0,0,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <!-- S2 detail header: the element's name + classification chip + a human
+                     one-line reason + any warnings + the asset count. The 11-field metadata
+                     grid is demoted to the Details tab. -->
+                <StackPanel x:Name="detailHeader" Grid.Row="0" Margin="0,0,0,8" />
+
+                <!-- S4 decision bar: the per-class action buttons (Adopt NEW / Keep current /
+                     Hand-merge…, Add to project / Exclude, Remove from project / Keep in
+                     project) + the de-jargoned status label. UNCHANGED / USER_OWNED show a
+                     display-only note instead of buttons. -->
+                <StackPanel x:Name="decisionBar" Grid.Row="1" Orientation="Horizontal"
+                            Margin="0,0,0,8" />
+
+                <TabControl x:Name="mainTabs" Grid.Row="2" Background="Transparent"
+                            BorderThickness="0">
+                    <!-- Diff tab (default): THE 3-way diff gets the most real estate. Row 0 is
+                         the panes (Star, min 200) and row 1 is the hunk/decision controls
+                         (Auto, scroll-capped so the panes always keep the majority of the space). -->
+                    <TabItem x:Name="tabDiff" Header="Diff">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" MinHeight="200" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <!-- The 3-pane BASE | CURRENT | NEW zone: an inner 3-row grid
+                                 (Auto header / Star body / Auto notes) that RebuildPaneGrid
+                                 fills in code-behind. It must sit in a Star row so the
+                                 panes' inner ScrollViewers scroll instead of expanding fully. -->
+                            <Grid x:Name="panesHost" Grid.Row="0" Margin="2">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                            </Grid>
+
+                            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled" MaxHeight="420">
+                                <StackPanel x:Name="diffExtrasHost" Margin="0,8,0,0" />
+                            </ScrollViewer>
+                        </Grid>
+                    </TabItem>
+
+                    <!-- Preview tab: the ACTUAL rendered page (a browser-like WebView2), the
+                         element's source HTML rendered in context — BASE | NEW side-by-side by
+                         default, NEW-only on demand. "View raw (debug)" is a secondary option;
+                         "Open in browser…" keeps the standalone rendered window. The whole tab
+                         is hidden when the element has no stored HTML. -->
+                    <TabItem x:Name="tabPreview" Header="Preview">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" MinHeight="120" />
+                            </Grid.RowDefinitions>
+
+                            <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
+                                <TextBlock x:Name="txtPreviewTitle" FontSize="12" FontWeight="Bold"
+                                           VerticalAlignment="Center" Margin="0,0,12,0" />
+                                <Button x:Name="btnPreviewSbs" Content="BASE | NEW" Padding="8,2"
+                                        Margin="0,0,6,0" FontSize="12" FontWeight="Bold"
+                                        Click="PreviewSbs_Click" />
+                                <Button x:Name="btnPreviewNewOnly" Content="NEW only" Padding="8,2"
+                                        Margin="0,0,12,0" FontSize="12" Click="PreviewNewOnly_Click" />
+                                <Button x:Name="btnPreviewRaw" Content="View raw (debug)…"
+                                        Padding="8,2" Margin="0,0,6,0" FontSize="12"
+                                        Click="PreviewRaw_Click" />
+                                <Button x:Name="btnPreviewBrowser" Content="Open in browser…"
+                                        Padding="8,2" FontSize="12" Click="PreviewBrowser_Click" />
+                                <TextBlock x:Name="txtPreviewStatus" FontSize="11" Foreground="#666666"
+                                           VerticalAlignment="Center" Margin="12,0,0,0" />
+                            </StackPanel>
+
+                            <Grid x:Name="previewHost" Grid.Row="1" Background="#FFFFFF"
+                                  ClipToBounds="True" />
+                        </Grid>
+                    </TabItem>
+
+                    <!-- Details tab: the 11-field metadata grid, the change-reason line, and the
+                         asset thumbnails (the "▣ N assets" target in the header). -->
+                    <TabItem x:Name="tabDetails" Header="Details">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="detailsPanel" Margin="2" />
+                        </ScrollViewer>
+                    </TabItem>
+                </TabControl>
+            </Grid>
+
+            <!-- The visible, grabbable splitter bar. Declared last so it sits on top of the
+                 detail grid cell. It resizes the sidebar column (col 0) — the canonical WPF
+                 resizable-sidebar pattern — trading width between the sidebar and the diff. -->
             <GridSplitter x:Name="splitter" Grid.Column="1" HorizontalAlignment="Left"
                           Width="7" Background="#C8C8C8" Margin="1,0,0,0"
                           DragCompleted="Splitter_DragCompleted" />

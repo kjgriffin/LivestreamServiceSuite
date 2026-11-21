@@ -67,6 +67,21 @@ namespace LutheRun.ReImport
         public string NewText { get; set; } = "";
 
         /// <summary>
+        /// The BASE-side element's FULL source markup — the snapshot's
+        /// <see cref="SnapshotElementSourceHtml.FullHtml"/> (the 4 KB <c>PreviewHtml</c> as
+        /// fallback for snapshots written before that field existed), resolved by
+        /// <see cref="ThreeWayChunkDiffer"/> against the BASE chunk's snapshot element.
+        /// <para>
+        /// Authoritative for the diff window's BASE preview: the lookup is keyed by the BASE
+        /// chunk, so it also resolves on elements whose fingerprint changed between runs (a
+        /// hymn number change, an edited reading) — the cases where the entry's own chunk
+        /// (its THEIRS copy) no longer matches any snapshot element. Empty when the element
+        /// has no BASE counterpart (ADDED) or the snapshot predates the full-markup field.
+        /// </para>
+        /// </summary>
+        public string BaseSourceHtml { get; set; } = "";
+
+        /// <summary>
         /// Line-level hunks within the chunk (plan §D5) — for display and for hunk-level adopt/keep
         /// decisions on CONFLICT / GENERATED_UPDATED (advanced "Decide per hunk" mode).
         /// </summary>

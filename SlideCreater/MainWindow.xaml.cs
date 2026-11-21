@@ -1933,7 +1933,7 @@ namespace SlideCreater
             //#if DEBUG
             OpenFileDialog ofd = new OpenFileDialog();
             ofd.Title = "Import from save of Lutheran Service Bulletin";
-            ofd.Filter = "LSB Service (*.html)|*.html";
+            ofd.Filter = "LSB Service (*.html,*.htm)|*.html;*.htm";
             if (ofd.ShowDialog() == true)
             {
                 //WebViewUI webViewUI = new WebViewUI(ofd.FileName, CreateProjectFromImportWizard);
@@ -1949,7 +1949,7 @@ namespace SlideCreater
 #if DEBUG
             OpenFileDialog ofd = new OpenFileDialog();
             ofd.Title = "Import from save of Lutheran Service Bulletin";
-            ofd.Filter = "LSB Service (*.html)|*.html";
+            ofd.Filter = "LSB Service (*.html,*.htm)|*.html;*.htm";
             if (ofd.ShowDialog() == true)
             {
                 AdvImportTool ui = new AdvImportTool(ofd.FileName, options);

@@ -55,8 +55,13 @@ namespace LutheRun.ReImport
         public string XenonCode { get; set; } = "";
 
         /// <summary>
-        /// The live source DOM element this chunk was generated from. Pipeline-only (not part of the
-        /// snapshot, which stores a <see cref="SourceHtmlPreview"/> instead).
+        /// A single live source DOM node this chunk was generated from — the element's parent
+        /// source element when the parser set one, otherwise the FIRST of its source elements.
+        /// An element that consolidates several source DOM nodes (the CopyTitle titlepage: date
+        /// + occasion captions + acknowledgments) bridges only its first node here; its FULL
+        /// concatenated markup lives in <see cref="SourceHtml"/> (and the 4 KB
+        /// <see cref="SourceHtmlPreview"/>). Pipeline-only (not part of the snapshot, which
+        /// stores a <see cref="SourceHtmlPreview"/> instead).
         /// </summary>
         public IElement Source { get; set; }
 
@@ -85,6 +90,16 @@ namespace LutheRun.ReImport
         /// (plan §D5, G4).
         /// </summary>
         public string SourceHtmlPreview { get; set; } = "";
+
+        /// <summary>
+        /// The element's FULL source outer HTML (untruncated) — the untruncated twin of
+        /// <see cref="SourceHtmlPreview"/>. Pipeline-only: populated by
+        /// <see cref="PipelineRunner.BridgeSourceElements"/> from the live DOM. The differ's
+        /// "source changed?" test compares it with the snapshot's
+        /// <see cref="SnapshotElementSourceHtml.FullHtml"/> — the two 4 KB previews alone
+        /// misclassify long elements (hymns with images, long readings) whose first 4 KB match.
+        /// </summary>
+        public string SourceHtml { get; set; } = "";
 
         /// <summary>
         /// The diff outcome, assigned by the three-way differ (plan §D5). Not meaningful before a diff runs.

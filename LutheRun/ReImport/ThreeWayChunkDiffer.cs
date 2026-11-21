@@ -26,11 +26,12 @@ namespace LutheRun.ReImport
     /// </para>
     /// <para>
     /// G4 "why did this change?" (plan §D5): for aligned elements, the snapshot's
-    /// <c>sourceHtml.previewHtml</c> is compared with the new run's
-    /// <see cref="ImportChunk.SourceHtmlPreview"/> — different → <see cref="ReasonSourceChanged"/>,
-    /// equal → <see cref="ReasonNoSourceChange"/>. For ADDED / REMOVED entries one side has no
-    /// element at all, so the options delta decides: options changed →
-    /// <see cref="ReasonNoSourceChange"/> (e.g. a filter toggle), otherwise
+    /// <c>sourceHtml.fullHtml</c> (the 4 KB <c>previewHtml</c> for pre-full-field snapshots) is
+    /// compared with the new run's untruncated <see cref="ImportChunk.SourceHtml"/> — different →
+    /// <see cref="ReasonSourceChanged"/>, equal → <see cref="ReasonNoSourceChange"/>. (Comparing
+    /// the two 4 KB previews instead misreads long elements whose first 4 KB match.) For
+    /// ADDED / REMOVED entries one side has no element at all, so the options delta decides:
+    /// options changed → <see cref="ReasonNoSourceChange"/> (e.g. a filter toggle), otherwise
     /// <see cref="ReasonSourceChanged"/>. System regions are generator-driven and always get
     /// <see cref="ReasonNoSourceChange"/>.
     /// </para>
@@ -145,7 +146,7 @@ namespace LutheRun.ReImport
                 }
                 else
                 {
-                    entries.Add(MakeAddedEntry(t, snapshotElById, snapshotElBySrc, optionsChanged));
+                    entries.Add(MakeAddedEntry(t, optionsChanged));
                 }
             }
 
@@ -295,6 +296,12 @@ namespace LutheRun.ReImport
             bool hasOurs = TryGetOurs(oursById, b?.Id, t?.Id, out ImportChunk o);
             string oo = hasOurs ? o.XenonCode ?? "" : null;
 
+            // The element's snapshot entry, resolved against the BASE chunk — this is what finds
+            // it on a fingerprint change (a hymn number change): the BASE chunk still carries
+            // the fingerprint the snapshot was written under, while the entry's own chunk (the
+            // THEIRS copy) does not.
+            SnapshotElement baseSe = LookupSnapshotElement(b, snapshotElById, snapshotElBySrc);
+
             // Plan §D5 over (B, O, T); O absent = the user deleted the chunk (class doc).
             ChunkClassification cls;
             if (hasOurs)
@@ -338,18 +345,17 @@ namespace LutheRun.ReImport
                 BaseText = bo,
                 CurrentText = hasOurs ? oo : "",
                 NewText = to,
+                BaseSourceHtml = StoredBaseHtml(baseSe),
                 Hunks = (cls == ChunkClassification.CONFLICT || cls == ChunkClassification.GENERATED_UPDATED)
                     ? LineDiff.Diff(hasOurs ? oo : "", to)
                     : new List<Hunk>(),
-                ChangeReason = ComputeReason(cls, b, t, snapshotElById, snapshotElBySrc, optionsChanged),
+                ChangeReason = ComputeReason(cls, b, t, baseSe, optionsChanged),
                 Decision = decision,
             };
         }
 
         static ElementDiff MakeAddedEntry(
             ImportChunk t,
-            Dictionary<string, SnapshotElement> snapshotElById,
-            Dictionary<string, SnapshotElement> snapshotElBySrc,
             bool optionsChanged)
         {
             ChunkDecision decision = ChunkDecision.AdoptNew;
@@ -367,7 +373,8 @@ namespace LutheRun.ReImport
                 BaseText = "",
                 CurrentText = "",
                 NewText = t.XenonCode ?? "",
-                ChangeReason = ComputeReason(ChunkClassification.ADDED, null, t, snapshotElById, snapshotElBySrc, optionsChanged),
+                // No BASE counterpart — no stored base markup (BaseSourceHtml stays empty).
+                ChangeReason = ComputeReason(ChunkClassification.ADDED, null, t, null, optionsChanged),
                 Decision = decision,
             };
         }
@@ -394,6 +401,11 @@ namespace LutheRun.ReImport
                 o.Classification = cls;
             }
 
+            // The entry's chunk IS the BASE chunk — its fingerprint is the one the snapshot was
+            // written under, so the stored base markup resolves here (the UI's BASE preview for
+            // a removed element is this element's own full markup).
+            SnapshotElement baseSe = LookupSnapshotElement(b, snapshotElById, snapshotElBySrc);
+
             return new ElementDiff
             {
                 Chunk = b,
@@ -401,7 +413,8 @@ namespace LutheRun.ReImport
                 BaseText = b.XenonCode ?? "",
                 CurrentText = hasOurs ? o.XenonCode ?? "" : "",
                 NewText = "",
-                ChangeReason = ComputeReason(cls, b, null, snapshotElById, snapshotElBySrc, optionsChanged),
+                BaseSourceHtml = StoredBaseHtml(baseSe),
+                ChangeReason = ComputeReason(cls, b, null, baseSe, optionsChanged),
                 Decision = DefaultDecision(cls),
             };
         }
@@ -431,12 +444,25 @@ namespace LutheRun.ReImport
             }
         }
 
+        /// <summary>
+        /// Why the chunk changed (G4, plan §D5): compare the element's FULL source markup on
+        /// both sides — the snapshot's <see cref="SnapshotElementSourceHtml.FullHtml"/> (the
+        /// 4 KB <c>PreviewHtml</c> only as a fallback for snapshots written before that field
+        /// existed) against the new run's untruncated <see cref="ImportChunk.SourceHtml"/>
+        /// (its <c>SourceHtmlPreview</c> as fallback). Different → <see cref="ReasonSourceChanged"/>;
+        /// equal → <see cref="ReasonNoSourceChange"/>. Comparing the two 4 KB previews instead
+        /// misreads long elements (hymns with images, long readings) whose first 4 KB happened
+        /// to be identical as "no source change". For ADDED / REMOVED entries one side has no
+        /// element at all, so the options delta decides: options changed →
+        /// <see cref="ReasonNoSourceChange"/> (e.g. a filter toggle), otherwise
+        /// <see cref="ReasonSourceChanged"/>. System regions are generator-driven and always get
+        /// <see cref="ReasonNoSourceChange"/>.
+        /// </summary>
         static string ComputeReason(
             ChunkClassification cls,
             ImportChunk baseChunk,
             ImportChunk theirsChunk,
-            Dictionary<string, SnapshotElement> snapshotElById,
-            Dictionary<string, SnapshotElement> snapshotElBySrc,
+            SnapshotElement baseSe,
             bool optionsChanged)
         {
             if (cls == ChunkClassification.UNCHANGED)
@@ -450,22 +476,60 @@ namespace LutheRun.ReImport
                 return ReasonNoSourceChange;
             }
 
-            SnapshotElement se = LookupSnapshotElement(baseChunk, snapshotElById, snapshotElBySrc);
-            string basePreview = se != null
-                ? se.SourceHtml?.PreviewHtml ?? ""
+            string baseHtml = baseSe != null
+                ? (string.IsNullOrEmpty(baseSe.SourceHtml?.FullHtml)
+                    ? baseSe.SourceHtml?.PreviewHtml ?? ""
+                    : baseSe.SourceHtml.FullHtml)
                 : baseChunk?.SourceHtmlPreview ?? "";
-            string newPreview = theirsChunk?.SourceHtmlPreview ?? "";
-
-            // Compare only when both sides actually carry a preview; otherwise fall back to the
-            // options heuristic (a missing new-side preview must not read as "source changed").
-            if (basePreview.Length > 0 && newPreview.Length > 0)
+            string newHtml = theirsChunk?.SourceHtml ?? "";
+            if (newHtml.Length == 0)
             {
-                return string.Equals(basePreview, newPreview, StringComparison.Ordinal)
+                newHtml = theirsChunk?.SourceHtmlPreview ?? "";
+            }
+
+            // Compare only when both sides actually carry markup; otherwise fall back to the
+            // options heuristic (a missing new-side preview must not read as "source changed").
+            if (baseHtml.Length > 0 && newHtml.Length > 0)
+            {
+                // A pre-full-field snapshot stores only the 4 KB preview: compare like-for-like
+                // (the leading portion of the new markup of that length) to keep the old
+                // preview-vs-preview verdicts.
+                string newSide = newHtml;
+                if (baseSe == null || string.IsNullOrEmpty(baseSe.SourceHtml?.FullHtml))
+                {
+                    if (newSide.Length > baseHtml.Length)
+                    {
+                        newSide = newSide.Substring(0, baseHtml.Length);
+                    }
+                }
+
+                return string.Equals(baseHtml, newSide, StringComparison.Ordinal)
                     ? ReasonNoSourceChange
                     : ReasonSourceChanged;
             }
 
             return optionsChanged ? ReasonNoSourceChange : ReasonSourceChanged;
+        }
+
+        /// <summary>
+        /// The element's stored FULL source markup — <see cref="SnapshotElementSourceHtml.FullHtml"/>
+        /// with the 4 KB <c>PreviewHtml</c> as fallback (snapshots written before the full-markup
+        /// field decode to an empty <c>FullHtml</c>). Empty string when the element is absent or
+        /// carries no stored markup.
+        /// </summary>
+        static string StoredBaseHtml(SnapshotElement se)
+        {
+            if (se?.SourceHtml == null)
+            {
+                return "";
+            }
+
+            if (!string.IsNullOrEmpty(se.SourceHtml.FullHtml))
+            {
+                return se.SourceHtml.FullHtml;
+            }
+
+            return se.SourceHtml.PreviewHtml ?? "";
         }
 
         static bool IsRegion(ImportChunk chunk)

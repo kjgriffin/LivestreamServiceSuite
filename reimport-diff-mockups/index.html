@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Re-Import Diff — UI Mockups</title>
+<link rel="stylesheet" href="shared.css">
+<style>
+  .hero { width:min(1100px, 96vw); display:flex; flex-direction:column; align-items:center; gap:10px; margin-bottom:30px; }
+  h1 { font-size:27px; margin:0; letter-spacing:-.01em; }
+  .sub { color:var(--muted); margin:0; text-align:center; max-width:660px; font-size:14px; line-height:1.55; }
+  .cards { display:flex; gap:20px; flex-wrap:wrap; justify-content:center; width:min(1160px, 97vw); }
+  .card {
+    width:350px; background:#fff; border:1px solid var(--border); border-radius:14px;
+    box-shadow:0 1px 2px rgba(16,24,40,.05), 0 10px 28px rgba(16,24,40,.07);
+    padding:22px; display:flex; flex-direction:column; gap:10px; text-decoration:none; color:inherit;
+    transition:transform .15s ease, box-shadow .15s ease;
+  }
+  .card:hover { transform:translateY(-3px); box-shadow:0 2px 4px rgba(16,24,40,.06), 0 18px 36px rgba(16,24,40,.12); }
+  .tag {
+    align-self:flex-start; font-size:11px; font-weight:700; letter-spacing:.05em; text-transform:uppercase;
+    color:var(--accent); background:#eff6ff; border:1px solid #bfdbfe; border-radius:999px; padding:3px 10px;
+  }
+  .card.reco .tag { color:#166534; background:#f0fdf4; border-color:#bbf7d0; }
+  .card h2 { margin:2px 0 0; font-size:19px; }
+  .card p { margin:0; color:var(--muted); font-size:13.5px; line-height:1.55; flex:1; }
+  .go { font-size:13px; font-weight:700; color:var(--accent); }
+  .note { width:min(1100px,96vw); margin-top:26px; background:#fff; border:1px solid var(--border); border-radius:12px; padding:14px 18px; color:var(--muted); font-size:13px; line-height:1.6; }
+  .note b { color:var(--ink); }
+</style>
+</head>
+<body>
+  <div class="mocknote"><span class="badge">MOCKUPS</span> static sample data · interactive · <a href="../reimport-diff-ui-proposals.md">read the full proposal →</a></div>
+
+  <div class="hero">
+    <h1>Re-Import Diff — UI redesign mockups</h1>
+    <p class="sub">Three proposals from <code>reimport-diff-ui-proposals.md</code>, rendered as working windows.
+    Click a card, then use the sidebar, tabs, buttons and thumbnails — everything reacts.
+    All data is invented sample data.</p>
+  </div>
+
+  <div class="cards">
+    <a class="card reco" href="proposal-a.html">
+      <span class="tag">Proposal A · recommended</span>
+      <h2>Diff-first tabs</h2>
+      <p>The 3-way diff owns the whole window. Preview gets 100% of the height with a single scroll;
+      the tab is hidden entirely when an element has no stored HTML. Metadata + assets sit one click away
+      in Details.</p>
+      <span class="go">Open mockup →</span>
+    </a>
+    <a class="card" href="proposal-b.html">
+      <span class="tag">Proposal B</span>
+      <h2>Diff + preview column</h2>
+      <p>Diff on the left (~60% width), rendered preview in a full-height column on the right with the
+      asset rail tucked into its footer. The column disappears when there's no HTML.</p>
+      <span class="go">Open mockup →</span>
+    </a>
+    <a class="card" href="proposal-c.html">
+      <span class="tag">Proposal C</span>
+      <h2>Resizable preview drawer</h2>
+      <p>Diff at 100% by default; a DevTools-style drawer slides up for the preview (drag to resize),
+      with assets + Details in a dock bar that vanishes when there's nothing to show.</p>
+      <span class="go">Open mockup →</span>
+    </a>
+  </div>
+
+  <div class="note">
+    <b>Try in each mockup:</b> click <b>sys:header</b> (conflict, per-hunk cards) · <b>#scope(upnext-hymn)</b>
+    (updated, long preview) · <b>#scope(amenity)</b> and <b>#scope(read-2)</b> (the "no HTML / no assets"
+    elements — watch the wasted space disappear) · the decision buttons · an asset thumbnail (large
+    preview) · the count chips in the status bar (they filter the sidebar) · expand the collapsed
+    <b>Unchanged</b> group.
+  </div>
+</body>
+</html>

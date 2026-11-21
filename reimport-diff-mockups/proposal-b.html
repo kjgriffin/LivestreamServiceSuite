@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Proposal B — Diff + preview column · mockup</title>
+<link rel="stylesheet" href="shared.css">
+</head>
+<body>
+  <div class="mocknote"><span class="badge">PROPOSAL B</span> Diff + preview column · <a href="index.html">← all mockups</a></div>
+
+  <div class="win">
+    <div class="tbar">
+      <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <span class="ttl">Re-Import Diff — Proposal B mockup</span>
+      <span class="winbtns"><span>–</span><span>□</span><span>✕</span></span>
+    </div>
+
+    <div id="sb"></div>
+
+    <div class="main">
+      <div class="side" id="side"></div>
+      <div class="detail">
+        <div id="head"></div>
+        <div class="split">
+          <div class="diffcol">
+            <div id="diff" style="flex:1;min-height:0;display:flex;flex-direction:column"></div>
+            <div class="strip" id="strip"></div>
+            <div class="metahost" id="metahost" style="display:none"></div>
+          </div>
+          <div class="prevc" id="prevc"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="foot"></div>
+  </div>
+
+  <script src="shared.js"></script>
+  <script>
+    const ui = {
+      el: mock.ELEMENTS[0],
+      filter: null,
+      closed: new Set(["UNCHANGED"]),
+    };
+
+    const $ = id => document.getElementById(id);
+
+    function renderStatus() {
+      mock.status($("sb"), cls => {
+        ui.filter = (ui.filter === cls) ? null : cls;
+        renderSidebar();
+      });
+    }
+    function renderSidebar() {
+      mock.sidebar($("side"), ui, select);
+      mock.markChips($("sb"), ui.filter);
+    }
+    function select(el) { ui.el = el; render(); }
+
+    function renderDiffCol() {
+      const d = $("diff");
+      d.innerHTML = "";
+      mock.diff(d, ui.el);
+
+      const strip = $("strip");
+      strip.innerHTML = "";
+      const hint = document.createElement("span");
+      hint.style.cssText = "font-size:12px;color:var(--muted)";
+      hint.textContent = "metadata tucked out of the way — one click to expand";
+      strip.appendChild(hint);
+      const dtb = document.createElement("button");
+      dtb.className = "btn small";
+      dtb.textContent = "Details ▾";
+      strip.appendChild(dtb);
+      const mh = $("metahost");
+      mh.style.display = "none";
+      mh.innerHTML = "";
+      dtb.onclick = () => {
+        const open = mh.style.display === "none";
+        mh.style.display = open ? "" : "none";
+        if (open) mock.details(mh, ui.el);
+        dtb.textContent = open ? "Details ▴" : "Details ▾";
+      };
+    }
+
+    function renderPrevCol() {
+      const pc = $("prevc");
+      if (!ui.el.html) {
+        pc.style.display = "none";
+        return;
+      }
+      pc.style.display = "flex";
+      pc.innerHTML = "";
+      const h = document.createElement("div");
+      h.className = "pvh";
+      h.textContent = "PREVIEW — rendered";
+      pc.appendChild(h);
+      const wrap = document.createElement("div");
+      wrap.className = "pvwrap";
+      pc.appendChild(wrap);
+      mock.preview(wrap, ui.el);
+      const rail = document.createElement("div");
+      rail.className = "rail";
+      const lbl = document.createElement("span");
+      lbl.className = "raillbl";
+      lbl.textContent = "assets";
+      rail.appendChild(lbl);
+      if (ui.el.assets.length) ui.el.assets.forEach(a => rail.appendChild(mock.thumb(a, ui.el, 30, 9)));
+      else {
+        const n = document.createElement("span");
+        n.className = "railnone";
+        n.textContent = "no assets";
+        rail.appendChild(n);
+      }
+      pc.appendChild(rail);
+    }
+
+    function render() {
+      renderSidebar();
+      mock.header($("head"), ui.el);
+      renderDiffCol();
+      renderPrevCol();
+    }
+
+    renderStatus();
+    render();
+    mock.foot($("foot"));
+  </script>
+</body>
+</html>

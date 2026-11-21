@@ -115,7 +115,21 @@ namespace LutheRun.ReImport
     public class SnapshotElementSourceHtml
     {
         public string Sha256 { get; set; } = "";
+
+        /// <summary>
+        /// The 4 KB-truncated display preview (plan §6.2: "truncated to 4 KB") — kept for backward
+        /// compatibility and as a fallback when <see cref="FullHtml"/> is absent (old snapshots).
+        /// </summary>
         public string PreviewHtml { get; set; } = "";
+
+        /// <summary>
+        /// The element's FULL source outer HTML (untruncated) — the diff window's BASE-side rendered
+        /// preview for elements whose source markup exceeds the 4 KB preview bound (hymns with
+        /// images, long readings). Old snapshots (pre-this-field) decode to an empty string; the
+        /// reader/UI falls back to <see cref="PreviewHtml"/> in that case. POCO round-trips with no
+        /// schema/version change (plan §6.2 backward-compat: readers accept a missing field as empty).
+        /// </summary>
+        public string FullHtml { get; set; } = "";
     }
 
     /// <summary>JSON "elements[].baseChunk" object.</summary>
