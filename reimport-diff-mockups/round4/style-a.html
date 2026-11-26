@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Round 4 · Style A — kdiff3 classic · mockup</title>
+<link rel="stylesheet" href="../shared.css">
+<link rel="stylesheet" href="diff.css">
+</head>
+<body>
+  <div class="mocknote"><span class="badge">ROUND 4 · STYLE A</span> kdiff3 classic — every row, no folding · <a href="index.html">← all round-4 styles</a></div>
+
+  <div class="win">
+    <div class="tbar">
+      <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <span class="ttl">Re-Import Diff — Round 4 · Style A (kdiff3 classic)</span>
+      <span class="winbtns"><span>–</span><span>□</span><span>✕</span></span>
+    </div>
+
+    <div id="sb"></div>
+
+    <div class="main">
+      <div class="side" id="side"></div>
+      <div class="detail">
+        <div id="head"></div>
+        <div id="body" class="r4body"></div>
+      </div>
+    </div>
+
+    <div id="foot"></div>
+  </div>
+
+  <script src="r4.js"></script>
+  <script>
+    const STYLE = { fold:false, hunkHeaders:false, decisionCards:false, adaptive:false };
+    const ui = {
+      el: r4.ELEMENTS[0],
+      filter: null,
+      closed: new Set(["UNCHANGED"]),
+      state: { ref:"base", context:3, hue:"purple", charMarks:true, showAll:false, open:new Set() },
+    };
+    const $ = id => document.getElementById(id);
+    const opts = Object.assign({}, STYLE, { rerender: renderBody });
+
+    function renderStatus() {
+      r4.status($("sb"), cls => { ui.filter = (ui.filter === cls) ? null : cls; renderSidebar(); });
+    }
+    function renderSidebar() {
+      r4.sidebar($("side"), ui, select);
+      r4.markChips($("sb"), ui.filter);
+    }
+    function select(el) {
+      const same = ui.el && ui.el.id === el.id;
+      ui.el = el;
+      if (!same) ui.state.open = new Set();
+      renderAll();
+    }
+    function renderBody() {
+      r4.renderViewer($("body"), ui.el, opts, ui.state);
+    }
+    function renderAll() {
+      renderSidebar();
+      r4.header($("head"), ui.el);
+      renderBody();
+    }
+
+    renderStatus();
+    renderAll();
+    r4.foot($("foot"));
+  </script>
+</body>
+</html>

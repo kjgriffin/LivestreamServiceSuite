@@ -1,0 +1,186 @@
+/* ============================================================
+   Re-Import Diff — ROUND 4 (3-way display redesign)
+   kdiff3/Bitbucket-quality 3-way viewer.
+
+   Color semantics (user-specified, Round 4):
+     red    = deleted   (a line present in the reference, absent in this pane)
+     green  = added     (a line absent in the reference, present in this pane)
+     purple = modified  (a line present in both but changed — default hue)
+     blue   = modified  (alternative hue, toggled)
+     grey   = context   (equal to the reference)
+   Element-source vs. surrounding context is shown with a NEUTRAL
+   GREY horizontal separator rule — never with a tint.
+
+   Reuses ../shared.css for the window chrome (.win/.sb/.side/.head/.foot/.btn/.chip).
+   ============================================================ */
+
+/* ---- palette (toggleable Modified hue via .hue-blue on the grid) ---- */
+.dgrid {
+  --ctx-bg:#fbfcfd;   --ctx-fg:#374151;
+  --gap-bg:#f4f5f7;   --gap-fg:#c3c9d1;
+  --add-bg:#e7f6ed;   --add-fg:#14532d; --add-edge:#22c55e; --add-mark:#d7f0df; --add-mark-fg:#166534;
+  --del-bg:#fdecec;   --del-fg:#7f1d1d; --del-edge:#ef4444; --del-mark:#fbe0e0; --del-mark-fg:#b91c1c;
+  --mod-bg:#f4f0fb;   --mod-fg:#3b2a5a; --mod-edge:#7c3aed; --mod-mark:#e4d9f7; --mod-mark-fg:#5b21b6;
+  --conf-edge:#ef4444;
+  --sep:#c9ccd1;
+}
+.dgrid.hue-blue {
+  --mod-bg:#eef4fd; --mod-fg:#1e3a5f; --mod-edge:#2563eb; --mod-mark:#d8e6fb; --mod-mark-fg:#1d4ed8;
+}
+
+/* ---- the row grid ---- */
+.r4body { flex:1; min-height:0; display:flex; flex-direction:column; }
+.dwrap { flex:1; min-height:0; display:flex; flex-direction:column; background:#fff; }
+.dtoolbar {
+  flex:none; display:flex; align-items:center; gap:12px; flex-wrap:wrap;
+  padding:8px 14px; border-bottom:1px solid var(--border); background:#fcfcfd; font-size:12.5px; color:var(--muted);
+}
+.dtoolbar .tlabel { font-weight:700; color:var(--ink); }
+.dtoolbar .group { display:inline-flex; align-items:center; gap:6px; }
+.dtoolbar select, .dtoolbar .seg { font:12.5px "Segoe UI",sans-serif; }
+.seg { display:inline-flex; border:1px solid #d1d5db; border-radius:7px; overflow:hidden; background:#fff; }
+.seg button { border:none; background:transparent; padding:4px 10px; font:600 12.5px "Segoe UI",sans-serif; color:#4b5563; cursor:pointer; border-right:1px solid #eee; }
+.seg button:last-child { border-right:none; }
+.seg button.on { background:#eff6ff; color:#1d4ed8; }
+.legend { display:flex; gap:11px; align-items:center; margin-left:auto; flex-wrap:wrap; }
+.legend .li { display:inline-flex; gap:5px; align-items:center; font-size:11.5px; color:var(--muted); }
+.legend .sw { width:11px; height:11px; border-radius:3px; display:inline-block; border:1px solid rgba(0,0,0,.08); }
+.sw.ctx{background:#f3f4f6} .sw.add{background:#c7ecd4} .sw.del{background:#f6c9c9} .sw.mod{background:#d9c9f2}
+.sw.mod.blue{background:#c3d8f6}
+.sw.sep{background:#e1e3e7}
+
+/* small toolbar buttons + context stepper */
+.dtoolbar .btn.small { padding:3px 9px; font-size:11.5px; border-radius:6px; }
+.dtoolbar .btn.small.on { background:#eff6ff; border-color:#93c5fd; color:#1d4ed8; }
+.dctxnum { min-width:1.4em; text-align:center; font-weight:700; color:var(--ink); font-variant-numeric:tabular-nums; }
+.dtoolbar select.dselect, .dtoolbar select { padding:3px 6px; border-radius:6px; border:1px solid #d1d5db; background:#fff; }
+
+/* Bitbucket-style hunk header bar */
+.dhunkhdr {
+  grid-column:1 / -1;
+  background:#2f3540; color:#e5e7eb; padding:3px 14px;
+  font:600 10.5px "Segoe UI",sans-serif; letter-spacing:.05em;
+  display:flex; align-items:center; gap:5px; flex-wrap:wrap;
+}
+.dhunkhdr .hl { color:#fbbf24; font-weight:800; }
+.dhunkhdr .hsep { margin-left:8px; color:#9ca3af; letter-spacing:.03em; }
+.dhunkhdr .splitbtn {
+  border:1px solid #4b5563; background:#3b4252; color:#e5e7eb;
+  border-radius:5px; padding:0 7px; font:700 10px "Segoe UI",sans-serif;
+  cursor:pointer; line-height:1.6;
+}
+.dhunkhdr .splitbtn:hover { background:#4b5563; border-color:#6b7280; }
+.dhunkhdr .splitbtn.reset { color:#fbbf24; border-color:#8a6d1a; }
+.dhunkhdr .splitbtn.reset:hover { background:#8a6d1a33; }
+
+.dbody { flex:1; min-height:0; overflow:auto; }
+.dgrid { display:grid; gap:1px; background:#e6e8eb; font:12.5px/1.62 ui-monospace,"Cascadia Mono",Consolas,monospace; }
+
+/* row wrapper: cells are the grid items, not the wrapper */
+.drow { display:contents; }
+.dgrid-3 { grid-template-columns: 1fr 1fr 1fr; }
+.dgrid-2 { grid-template-columns: 1fr 1fr; }
+.dgrid-1 { grid-template-columns: 1fr; }
+
+/* one cell of a data row */
+.dcell {
+  display:flex; align-items:baseline; background:var(--ctx-bg); min-height:1.62em; padding:1.5px 0;
+  color:var(--ctx-fg);
+}
+.dcell .gut {
+  flex:none; width:2.9em; text-align:right; padding-right:7px;
+  color:#b3b9c2; user-select:none; font-size:11px; font-variant-numeric:tabular-nums;
+}
+.dcell .gut.gap { color:#cdd2d9; }
+.dcell .txt { flex:1; white-space:pre-wrap; word-break:break-word; padding-right:12px; }
+
+/* added (green) */
+.dcell.add { background:var(--add-bg); color:var(--add-fg); box-shadow:inset 3px 0 0 var(--add-edge); }
+.dcell.add .gut { color:#4fa06a; }
+.dcell.add .txt::before { content:"+ "; color:var(--add-edge); font-weight:700; }
+
+/* deleted (red) — ghosted reference text */
+.dcell.del { background:var(--del-bg); color:var(--del-fg); box-shadow:inset 3px 0 0 var(--del-edge); }
+.dcell.del .gut { color:#d98a8a; }
+.dcell.del .txt { text-decoration:line-through; text-decoration-color:#efb0b0; }
+.dcell.del .txt::before { content:"- "; color:var(--del-edge); font-weight:700; text-decoration:none; }
+
+/* modified (purple / blue) */
+.dcell.mod { background:var(--mod-bg); color:var(--mod-fg); box-shadow:inset 3px 0 0 var(--mod-edge); }
+.dcell.mod .gut { color:var(--mod-mark-fg); opacity:.8; }
+.dcell.mod .txt::before { content:"~ "; color:var(--mod-edge); font-weight:700; }
+
+/* absent / gap cell (line not present in this pane) */
+.dcell.gap { background:var(--gap-bg); }
+.dcell.gap .txt { color:var(--gap-fg); font-style:italic; }
+
+/* intra-line changed-character marks (kdiff3/Bitbucket style) */
+.dcell .txt ins { text-decoration:none; background:var(--mod-mark); color:var(--mod-mark-fg); border-radius:2px; padding:0 1px; }
+.dcell .txt del { background:var(--del-mark); color:var(--del-mark-fg); text-decoration:line-through; border-radius:2px; padding:0 1px; }
+.dcell.mod .txt ins { background:var(--mod-mark); color:var(--mod-mark-fg); }
+.dcell.del .txt del { background:var(--del-mark); color:var(--del-mark-fg); }
+
+/* conflict row: modified fill + a distinct red bottom edge + badge */
+.dcell.conflict { box-shadow:inset 3px 0 0 var(--mod-edge), inset 0 -2.5px 0 var(--conf-edge); }
+.dcell.conflict .txt::before { content:"⚡ "; color:var(--conf-edge); font-weight:700; }
+
+/* collapsed "+N" stretch — full-width, clickable */
+.dcollapse {
+  grid-column:1 / -1;
+  display:flex; align-items:center; gap:9px;
+  background:#eef0f3; color:#475569; cursor:pointer; user-select:none;
+  padding:4px 14px; font:600 11.5px "Segoe UI",sans-serif; letter-spacing:.02em;
+}
+.dcollapse:hover { background:#e4e8ee; }
+.dcollapse .plus {
+  width:20px; height:18px; display:inline-flex; align-items:center; justify-content:center;
+  background:#fff; border:1px solid #cbd5e1; border-radius:5px; color:#334155; font-weight:800; flex:none;
+}
+.dcollapse .rule { flex:1; height:1px; background:repeating-linear-gradient(90deg,#c9ccd1 0 6px, transparent 6px 11px); }
+.dcollapse.open { background:#f6f7f9; }
+.dcollapse.open .plus { transform:none; }
+
+/* grey element-source vs. context separator (a neutral rule, NOT a tint) */
+.dsep {
+  grid-column:1 / -1;
+  position:relative; height:15px; background:#f1f2f4;
+}
+.dsep::before { content:""; position:absolute; left:0; right:0; top:7px; height:1.5px; background:var(--sep); }
+.dsep .seplbl {
+  position:absolute; left:12px; top:0; background:#f1f2f4; padding:0 6px;
+  font:700 9.5px "Segoe UI",sans-serif; letter-spacing:.07em; color:#8a8f97; text-transform:uppercase;
+}
+
+/* pane headers (one per column) */
+.dpanes-head { display:grid; gap:1px; background:#e6e8eb; flex:none; }
+.dpanes-head.h3 { grid-template-columns:1fr 1fr 1fr; }
+.dpanes-head.h2 { grid-template-columns:1fr 1fr; }
+.dpanes-head.h1 { grid-template-columns:1fr; }
+.dph {
+  background:#f7f8fa; padding:6px 12px; font-size:11px; font-weight:800; letter-spacing:.07em;
+  color:#6b7280; display:flex; align-items:center; gap:8px;
+}
+.dph .ref { font-size:9px; font-weight:800; letter-spacing:.05em; color:#fff; background:#6b7280; border-radius:4px; padding:1px 6px; }
+.dph .pn { margin-left:auto; font-weight:600; letter-spacing:0; font-size:11px; color:#9ca3af; }
+
+/* foot note under the diff */
+.dnote {
+  flex:none; padding:8px 14px; font-size:12.5px; color:var(--muted);
+  border-top:1px solid var(--border); background:#fcfcfd; line-height:1.5;
+}
+.dnote b { color:var(--ink); }
+.dnote .conf { color:#922820; font-weight:700; }
+
+/* ---- per-hunk decision cards (conflict / updated) — reuses shared.css .hunk ---- */
+.hunks { flex:none; max-height:200px; overflow:auto; display:flex; gap:10px; padding:10px 14px; border-top:1px solid var(--border); background:#fffafa; }
+.hunk { flex:1; min-width:240px; border:1px solid #f2b8b3; background:#fff; border-radius:10px; padding:10px 12px; }
+.hunk .ht { font-weight:700; font-size:12.5px; color:#922820; margin-bottom:7px; display:flex; align-items:center; gap:7px; }
+.hunk .ht .tag { font-size:9.5px; font-weight:800; letter-spacing:.04em; background:#fdeceb; color:#922820; border:1px solid #f2b8b3; border-radius:999px; padding:1px 7px; }
+.hunk label { font-size:12.5px; display:flex; gap:7px; align-items:center; margin-bottom:8px; cursor:pointer; }
+.hunk .hdiff { font:11.5px/1.55 ui-monospace,Consolas,monospace; color:#374151; background:#fff; border:1px solid #f3d5d2; border-radius:6px; padding:6px 8px; white-space:pre; overflow-x:auto; }
+.hunk .hdiff .d { color:#922820; background:#fdeceb; display:block; }
+.hunk .hdiff .a { color:#14532d; background:#e9f9ef; display:block; }
+.hunk .hdiff .m { color:#5b21b6; background:#f4f0fb; display:block; }
+/* card whose adopt-state was set explicitly by the user */
+.hunk.decided { border-color:#b7d9c2; box-shadow:0 0 0 1px #b7d9c2 inset; }
+.hunk.decided .ht .tag { background:#e9f7ee; color:#14532d; border-color:#b7d9c2; }

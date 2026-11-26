@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Round 5 · Variant B — merge result as a bottom panel · mockup</title>
+<link rel="stylesheet" href="../shared.css">
+<link rel="stylesheet" href="diff5.css">
+</head>
+<body>
+  <div class="mocknote"><span class="badge">ROUND 5 · VARIANT B</span> conflict resolution — right-click split · per-hunk BASE/CUR/NEW pick · live editable merge result (bottom panel) · <a href="index.html">← all round-5 mockups</a></div>
+
+  <div class="win">
+    <div class="tbar">
+      <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <span class="ttl">Re-Import Diff — Round 5 · Variant B (merge result as a bottom panel)</span>
+      <span class="winbtns"><span>–</span><span>□</span><span>✕</span></span>
+    </div>
+
+    <div id="sb"></div>
+
+    <div class="main">
+      <div class="side" id="side"></div>
+      <div class="detail">
+        <div id="head"></div>
+        <div id="body" class="r4body"></div>
+      </div>
+    </div>
+
+    <div id="foot"></div>
+  </div>
+
+  <script src="../round4/r4.js"></script>
+  <script src="r5.js"></script>
+  <script>
+    const ui = {
+      el: r4.ELEMENTS[0],
+      filter: null,
+      closed: new Set(["UNCHANGED"]),
+      state: { ref:"base", context:3, hue:"purple", charMarks:true, showAll:false, open:new Set() },
+    };
+    const $ = id => document.getElementById(id);
+    const opts = { layout:"bottom", rerender: renderBodyAndHead };
+
+    function renderStatus() {
+      r4.status($("sb"), cls => { ui.filter = (ui.filter === cls) ? null : cls; renderSidebar(); });
+    }
+    function renderSidebar() {
+      r4.sidebar($("side"), ui, select);
+      r4.markChips($("sb"), ui.filter);
+    }
+    function select(el) {
+      const same = ui.el && ui.el.id === el.id;
+      ui.el = el;
+      if (!same) ui.state.open = new Set();
+      renderAll();
+    }
+    /* the MERGE RESULT pane is always visible, for every element class */
+    function renderBodyAndHead() {
+      const el = ui.el;
+      r5.renderElement($("body"), el, opts, ui.state);
+      r5.header5($("head"), el, ui.state, opts);
+    }
+    function renderAll() { renderSidebar(); renderBodyAndHead(); }
+
+    renderStatus();
+    renderAll();
+    r4.foot($("foot"));
+  </script>
+</body>
+</html>

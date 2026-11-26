@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Re-Import Diff — Round 4 mockups (3-way viewer)</title>
+<link rel="stylesheet" href="../shared.css">
+<style>
+  .hero { width:min(1100px, 96vw); display:flex; flex-direction:column; align-items:center; gap:10px; margin-bottom:30px; }
+  h1 { font-size:27px; margin:0; letter-spacing:-.01em; }
+  .sub { color:var(--muted); margin:0; text-align:center; max-width:700px; font-size:14px; line-height:1.55; }
+  .sub code { background:#eef2ff; border:1px solid #dbeafe; border-radius:4px; padding:1px 5px; font-size:12.5px; }
+  .cards { display:flex; gap:20px; flex-wrap:wrap; justify-content:center; width:min(1160px, 97vw); }
+  .card {
+    width:350px; background:#fff; border:1px solid var(--border); border-radius:14px;
+    box-shadow:0 1px 2px rgba(16,24,40,.05), 0 10px 28px rgba(16,24,40,.07);
+    padding:22px; display:flex; flex-direction:column; gap:10px; text-decoration:none; color:inherit;
+    transition:transform .15s ease, box-shadow .15s ease;
+  }
+  .card:hover { transform:translateY(-3px); box-shadow:0 2px 4px rgba(16,24,40,.06), 0 18px 36px rgba(16,24,40,.12); }
+  .tag {
+    align-self:flex-start; font-size:11px; font-weight:700; letter-spacing:.05em; text-transform:uppercase;
+    color:var(--accent); background:#eff6ff; border:1px solid #bfdbfe; border-radius:999px; padding:3px 10px;
+  }
+  .card.reco .tag { color:#166534; background:#f0fdf4; border-color:#bbf7d0; }
+  .card h2 { margin:2px 0 0; font-size:19px; }
+  .card p { margin:0; color:var(--muted); font-size:13.5px; line-height:1.55; flex:1; }
+  .go { font-size:13px; font-weight:700; color:var(--accent); }
+  .note { width:min(1100px,96vw); margin-top:26px; background:#fff; border:1px solid var(--border); border-radius:12px; padding:14px 18px; color:var(--muted); font-size:13px; line-height:1.65; }
+  .note b { color:var(--ink); }
+  .swatchrow { display:flex; gap:10px; flex-wrap:wrap; margin:8px 0 4px; }
+  .sw { display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:var(--muted); }
+  .sw i { width:11px; height:11px; border-radius:3px; display:inline-block; border:1px solid rgba(0,0,0,.08); }
+</style>
+</head>
+<body>
+  <div class="mocknote"><span class="badge">ROUND 4</span> 3-way viewer redesign · static sample data · <a href="../index.html">round-3 window mockups →</a></div>
+
+  <div class="hero">
+    <h1>Re-Import Diff — Round 4 (3-way viewer)</h1>
+    <p class="sub">Three ways to render the same 3-way, line-aligned diff — pick the one that reads best,
+    then tell me what to change. The engine change it runs on is specified in
+    <code>reimport-diff-engine-spec.md</code> (true BASE-aligned hunks, per-row 3-way model).
+    All data is invented sample data grounded in the <code>fixture1-marked.xenon</code> shape.</p>
+    <div class="swatchrow">
+      <span class="sw"><i style="background:#f3f4f6"></i>context</span>
+      <span class="sw"><i style="background:#c7ecd4"></i>added (green)</span>
+      <span class="sw"><i style="background:#f6c9c9"></i>deleted (red)</span>
+      <span class="sw"><i style="background:#d9c9f2"></i>modified (purple · toggle to blue)</span>
+      <span class="sw"><i style="background:#e1e3e7"></i>element boundary (grey rule)</span>
+    </div>
+  </div>
+
+  <div class="cards">
+    <a class="card" href="style-a.html">
+      <span class="tag">Style A · kdiff3 classic</span>
+      <h2>Every row, no folding</h2>
+      <p>All three panes (BASE · CURRENT · NEW) show every aligned line of the element, top to bottom.
+      Reference selector, changed-character marks and the purple/blue toggle are live.
+      The closest to kdiff3's default experience — nothing hidden, nothing to click.</p>
+      <span class="go">Open mockup →</span>
+    </a>
+    <a class="card reco" href="style-b.html">
+      <span class="tag">Style B · Bitbucket-style</span>
+      <h2>Hunk folding + decision cards</h2>
+      <p>Only changed lines (± context, adjustable) are shown; hidden stretches become clickable
+      <b>+N</b> expanders. Hunk headers number the changed regions and per-hunk
+      “adopt NEW for this hunk” cards sit under the diff for conflicts/updates.</p>
+      <span class="go">Open mockup →</span>
+    </a>
+    <a class="card" href="style-c.html">
+      <span class="tag">Style C · adaptive</span>
+      <h2>Panes collapse to what differs</h2>
+      <p>Panes that are byte-identical collapse into one column: “Updated” shows BASE=CURRENT vs NEW (2 panes),
+      “Added” shows just NEW, “Removed” shows BASE=CURRENT vs an empty NEW.
+      A toggle brings all three panes back. Fewer columns, wider lines.</p>
+      <span class="go">Open mockup →</span>
+    </a>
+  </div>
+
+  <div class="note">
+    <b>What all three share:</b> one 3-way row model (the exact shape <code>ThreeWayLineDiff.Diff</code>
+    will emit) · per-pane line-number gutters · red = deleted / green = added / purple-or-blue = modified,
+    computed against the <b>chosen reference</b> (BASE by default) · intra-line changed-character marks
+    (kdiff3/Bitbucket style) · a neutral <b>grey horizontal rule</b> marking where the element's source begins
+    and ends (replaces the amber span tint) · clickable <b>+N</b> expanders where context is collapsed
+    (replaces the non-clickable “N lines hidden” marker).
+    <br><br>
+    <b>Things to try in each:</b> pick <b>sys:header</b> (conflict — date/time differ in all three, plus a
+    line only CURRENT has) · <b>#scope(upnext-hymn)</b> (updated — one changed line) ·
+    <b>#texthymn(When I Survey)</b> (edited — one verse changed, long element: the folding/expanders shine
+    in Style B) · <b>#reading(Isaiah 53)</b> (added) · <b>#scope(Sermon)</b> (removed) · the
+    <b>Reference</b> selector (recolors every pane against BASE / CURRENT / NEW) · the
+    <b>modified: purple ↔ blue</b> toggle · in Style B the <b>Context ±</b> stepper and the <b>+N</b> rows.
+    <br><br>
+    <a href="../index.html">Round-3 window-layout mockups →</a> ·
+    <a href="../../reimport-diff-engine-spec.md">Round-4 engine spec →</a> ·
+    <a href="../../feature-implementation-plan.md">feature plan →</a>
+  </div>
+</body>
+</html>

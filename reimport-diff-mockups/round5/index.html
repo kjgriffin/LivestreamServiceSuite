@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Re-Import Diff — Round 5 mockups (conflict resolution)</title>
+<link rel="stylesheet" href="../shared.css">
+<style>
+  .hero { width:min(1100px, 96vw); display:flex; flex-direction:column; align-items:center; gap:10px; margin-bottom:30px; }
+  h1 { font-size:27px; margin:0; letter-spacing:-.01em; }
+  .sub { color:var(--muted); margin:0; text-align:center; max-width:760px; font-size:14px; line-height:1.55; }
+  .sub code { background:#eef2ff; border:1px solid #dbeafe; border-radius:4px; padding:1px 5px; font-size:12.5px; }
+  .cards { display:flex; gap:20px; flex-wrap:wrap; justify-content:center; width:min(1160px, 97vw); }
+  .card {
+    width:380px; background:#fff; border:1px solid var(--border); border-radius:14px;
+    box-shadow:0 1px 2px rgba(16,24,40,.05), 0 10px 28px rgba(16,24,40,.07);
+    padding:22px; display:flex; flex-direction:column; gap:10px; text-decoration:none; color:inherit;
+    transition:transform .15s ease, box-shadow .15s ease;
+  }
+  .card:hover { transform:translateY(-3px); box-shadow:0 2px 4px rgba(16,24,40,.06), 0 18px 36px rgba(16,24,40,.12); }
+  .tag {
+    align-self:flex-start; font-size:11px; font-weight:700; letter-spacing:.05em; text-transform:uppercase;
+    color:var(--accent); background:#eff6ff; border:1px solid #bfdbfe; border-radius:999px; padding:3px 10px;
+  }
+  .card h2 { margin:2px 0 0; font-size:19px; }
+  .card p { margin:0; color:var(--muted); font-size:13.5px; line-height:1.55; flex:1; }
+  .go { font-size:13px; font-weight:700; color:var(--accent); }
+  .note { width:min(1100px,96vw); margin-top:26px; background:#fff; border:1px solid var(--border); border-radius:12px; padding:14px 18px; color:var(--muted); font-size:13px; line-height:1.65; }
+  .note b { color:var(--ink); }
+  .swatchrow { display:flex; gap:10px; flex-wrap:wrap; margin:8px 0 4px; justify-content:center; }
+  .sw { display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:var(--muted); }
+  .sw i { width:11px; height:11px; border-radius:3px; display:inline-block; border:1px solid rgba(0,0,0,.08); }
+</style>
+</head>
+<body>
+  <div class="mocknote"><span class="badge">ROUND 5</span> conflict resolution rework · static sample data · <a href="../round4/index.html">round-4 viewer mockups →</a></div>
+
+  <div class="hero">
+    <h1>Re-Import Diff — Round 5 (conflict resolution)</h1>
+    <p class="sub">Two layouts for the new conflict-resolution workflow, both fully playable. The
+    <b>MERGE RESULT</b> pane is <b>always visible — for every element type</b>: what applying your
+    decisions will write into the project (a copy for unchanged elements, struck-through text for
+    removed/excluded ones). For conflicts: <b>right-click a line in a hunk to split it there</b> — the two
+    sub-hunks partition exactly at that line — pick which of the three versions (<b>BASE / CURRENT / NEW</b>)
+    feeds each hunk into the product, and edit the result in place: gold ✎ = your edit (wins over the pick),
+    <b>Enter adds a new line within an edit</b>. All line numbers match what you see in the gutters, at any
+    context level. The design it runs on is specified in <code>diff-conflict.ui.plan.md</code>; both variants
+    share one core (<code>r5.js</code>) over the round-4 row model.</p>
+    <div class="swatchrow">
+      <span class="sw"><i style="background:#f3f5f8;border-color:#64748b"></i>B = from BASE (slate)</span>
+      <span class="sw"><i style="background:#fff9eb;border-color:#d97706"></i>C = from CURRENT (amber)</span>
+      <span class="sw"><i style="background:#f5f1fd;border-color:#7c3aed"></i>N = from NEW (violet)</span>
+      <span class="sw"><i style="background:#fefce8;border-color:#ca8a04"></i>✎ user-modified (gold)</span>
+      <span class="sw"><i style="background:#fef2f2;border-color:#ef4444"></i>⚡ unresolved (red)</span>
+      <span class="sw"><i style="background:#f4f5f7"></i>— dropped from the picked version (struck through)</span>
+    </div>
+  </div>
+
+  <div class="cards">
+    <a class="card" href="variant-a-4th-pane.html">
+      <span class="tag">Variant A · 4th pane</span>
+      <h2>Merge result as a full-height right pane</h2>
+      <p>The 3-pane viewer stays on the left; the <b>MERGE RESULT</b> lives in its own full-height pane on the right
+      (drag the handle to resize) with independent scroll — it always shows the <b>complete product document</b>, even
+      where the source view is folded. The pick controls stay in the hunk headers.</p>
+      <span class="go">Open mockup →</span>
+    </a>
+    <a class="card" href="variant-b-bottom-panel.html">
+      <span class="tag">Variant B · bottom panel</span>
+      <h2>Merge result as a resizable bottom panel</h2>
+      <p>The 3-pane viewer stays full-width on top; the <b>MERGE RESULT</b> editor lives in a full-width panel
+      below it (drag the handle to resize). More room for long lines and for editing — the pick controls stay
+      in the hunk headers above.</p>
+      <span class="go">Open mockup →</span>
+    </a>
+  </div>
+
+  <div class="note">
+    <b>What both variants share:</b> the round-4 3-way row model and viewer (reference selector, context ±,
+    changed-character marks, +N expanders) · a <b>MERGE RESULT pane for every element type</b> — always showing what
+    applying will write: unchanged elements are duplicated, ADDED shows NEW's content (struck-through when excluded),
+    REMOVED shows the deleted text struck-through (amber when kept), USER_EDITED keeps your CURRENT edit · per-hunk
+    <b>BASE / CUR / NEW</b> pick in each hunk header — click the active segment to clear it back to unresolved ·
+    right-click any line inside a hunk for <b>"Split hunk before/after this line"</b> (disabled with an explanation where
+    both halves can't keep a changed line) — after a split, the two sub-hunks <b>partition exactly at that line</b>, no
+    overlapping context · merge lines are editable: typing turns them gold ✎ and wins over the pick
+    (<b>changing a hunk's version clears edits inside it</b>), <b>Enter adds a new line within the edit</b> (multi-line
+    hand edits), right-click to revert or copy ·
+    [Adopt NEW] / [Keep current] bulk-pick every hunk; "Hand-merge…" is gone — the merge display replaces it ·
+    all line numbers (gutters, hunk headers, split buttons, menus) are the same canonical row numbers at any context level.
+    <br><br>
+    <b>Things to try:</b> select <b>sys:header</b> (conflict) and pick NEW on HUNK 1 — the user-added CCLI line becomes a
+    struck-through *dropped* ghost; then <b>right-click that CCLI line → "Split hunk before this line"</b>: HUNK 1 now
+    contains only lines …–9, HUNK 2 only lines 10–… — pick NEW on the first and CUR on the second to keep both. Click a
+    merge line and press <b>Enter</b> mid-edit to make it multi-line (gold ✎). Select <b>#scope(sermon-notes)</b>
+    (two separate conflict hunks) to pick each hunk independently. Then click through the other classes —
+    <b>#reading(Isaiah 53)</b> (added), <b>#scope(Sermon)</b> (removed — try [Keep in project]),
+    <b>#texthymn(When I Survey)</b> (edited — try [Adopt NEW] and watch your edit get dropped),
+    <b>#scope(amenity)</b> (unchanged) — the merge pane always shows the apply result. Toggle <b>Reference</b> — coloring
+    changes, picks and the product don't. Change <b>Context ±</b> — splits invalidate as before, picks survive, and the
+    line numbers in the split menu stay correct at every level.
+    <br><br>
+    <a href="../round4/index.html">Round-4 viewer mockups →</a> ·
+    <a href="../../diff-conflict.ui.plan.md">Round-5 plan (diff-conflict.ui.plan.md) →</a>
+  </div>
+</body>
+</html>

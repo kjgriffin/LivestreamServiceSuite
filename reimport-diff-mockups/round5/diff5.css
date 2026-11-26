@@ -1,0 +1,112 @@
+/* ============================================================
+   Re-Import Diff — ROUND 5 (conflict resolution rework)
+
+   Extends ../round4/diff.css (3-way viewer palette + chrome). Adds:
+     - the per-hunk BASE / CUR / NEW pick segment + status pill in hunk headers
+     - the live MERGE RESULT display: origin-colored lines (B/C/N), red ⚡
+       unresolved, struck-through dropped ghosts, gold ✎ user-modified
+     - the right-click context menu
+     - layout A: full-height MERGE pane on the right (resizable) · layout B: resizable bottom panel
+   ============================================================ */
+@import url("../round4/diff.css");
+
+/* ---- variant A: source viewer left + full-height MERGE pane right ---- */
+.hsplit { flex:1; min-height:0; display:flex; }
+.vhandle {
+  flex:none; width:6px; cursor:col-resize; background:#e5e7eb;
+}
+.vhandle:hover { background:#c9ced6; }
+
+/* merge-pane header badge (unresolved count / resolved) */
+.mbadge { margin-left:auto; font-size:10px; font-weight:800; letter-spacing:.03em; border-radius:999px; padding:2px 9px; white-space:nowrap; }
+.mbadge.bad { background:#fdeceb; color:#922820; border:1px solid #f2b8b3; }
+.mbadge.ok  { background:#e9f7ee; color:#14532d; border:1px solid #b7d9c2; }
+
+/* warning badge — e.g. USER_EDITED with "Adopt NEW" active (edit would be dropped) */
+.mbadge.warn { background:#fef9ec; color:#92600b; border:1px solid #f5d78e; }
+
+/* ---- per-hunk version pick segment + status pill (in the dark hunk header) ---- */
+.pickseg { display:inline-flex; margin-left:auto; border:1px solid #4b5563; border-radius:6px; overflow:hidden; background:#262c37; }
+.pickseg button {
+  border:none; background:transparent; color:#9ca3af; cursor:pointer;
+  font:800 10px "Segoe UI",sans-serif; letter-spacing:.04em; padding:2.5px 9px;
+  border-right:1px solid #4b5563;
+}
+.pickseg button:last-child { border-right:none; }
+.pickseg button:hover { background:#3b4252; color:#e5e7eb; }
+.pickseg button.on { background:#fbbf24; color:#1f2937; }
+
+.hpill { font:800 10px "Segoe UI",sans-serif; letter-spacing:.03em; border-radius:999px; padding:2.5px 9px; white-space:nowrap; }
+.hpill.bad { background:#451a1a; color:#fca5a5; border:1px solid #7f1d1d; }
+.hpill.ok  { background:#14351f; color:#86efac; border:1px solid #166534; }
+
+/* ---- the live merge-result line (shared by both layouts) ---- */
+.ml {
+  display:flex; align-items:baseline; min-height:1.62em; padding:1.5px 0;
+  background:#fbfcfd; color:#374151;
+  font:12.5px/1.62 ui-monospace,"Cascadia Mono",Consolas,monospace;
+}
+.ml .gut {
+  flex:none; width:2.9em; text-align:right; padding-right:7px;
+  color:#b3b9c2; user-select:none; font-size:11px; font-variant-numeric:tabular-nums;
+}
+.ml .otag { flex:none; width:1.5em; margin-right:4px; text-align:center; font-weight:800; font-size:10.5px; user-select:none; }
+.ml .mtxt {
+  flex:1; white-space:pre-wrap; word-break:break-word; padding-right:12px;
+  outline:none; border-radius:2px; cursor:text; min-width:0; min-height:1.6em;
+}
+/* multi-line edits: Enter inserts block children inside the line — keep them styled */
+.ml .mtxt div { white-space:pre-wrap; }
+.ml .mtxt[contenteditable="false"] { cursor:default; }
+.ml .mtxt:focus { box-shadow:0 0 0 2px #93c5fd; background:#f8fbff; }
+
+/* active decision button in the element header bar */
+.dbar .btn.on { background:#1d4ed8; border-color:#1e3a8a; color:#fff; }
+
+/* origin styles — which version the line came from */
+.ml.from-base   { background:#f3f5f8; box-shadow:inset 3px 0 0 #64748b; } .ml.from-base .otag   { color:#64748b; }
+.ml.from-current{ background:#fff9eb; box-shadow:inset 3px 0 0 #d97706; } .ml.from-current .otag{ color:#d97706; }
+.ml.from-new    { background:#f5f1fd; box-shadow:inset 3px 0 0 #7c3aed; } .ml.from-new .otag    { color:#7c3aed; }
+
+/* user-modified — the new style for lines edited in the merge display */
+.ml.user        { background:#fefce8; box-shadow:inset 3px 0 0 #ca8a04; } .ml.user .otag       { color:#ca8a04; }
+
+/* unresolved — changed line inside a hunk with no pick yet (reference-side text) */
+.ml.unresolved  { background:#fef2f2; box-shadow:inset 3px 0 0 #ef4444, inset 0 -2.5px 0 #ef4444; }
+.ml.unresolved .otag { color:#ef4444; }
+
+/* dropped — the picked version has no line here (ghost of another side's text) */
+.ml.dropped     { background:#f4f5f7; color:#9aa1ab; }
+.ml.dropped .mtxt { text-decoration:line-through; text-decoration-color:#c3c9d1; font-style:italic; cursor:text; }
+
+/* ---- right-click context menu ---- */
+.ctxmenu {
+  position:fixed; z-index:200; min-width:230px; padding:4px;
+  background:#fff; border:1px solid #d1d5db; border-radius:8px;
+  box-shadow:0 12px 32px rgba(16,24,40,.22);
+}
+.ctxmenu button {
+  display:block; width:100%; text-align:left; cursor:pointer;
+  border:none; background:none; padding:6px 10px; border-radius:5px;
+  font:500 12.5px "Segoe UI",sans-serif; color:#111827;
+}
+.ctxmenu button:hover:not(:disabled) { background:#eff6ff; }
+.ctxmenu button:disabled { color:#9ca3af; cursor:default; }
+
+/* ---- variant B: viewer on top + resizable merge panel below ---- */
+.vsplit { flex:1; min-height:0; display:flex; flex-direction:column; }
+.vwrap  { flex:1.5; min-height:0; overflow:auto; background:#fff; }
+.mpanel { flex:1; min-height:0; display:flex; flex-direction:column; border-top:2px solid var(--border); background:#fff; }
+/* variant A: the merge pane sits on the right — left border instead of top */
+.mpanel-side { border-top:none; border-left:2px solid var(--border); min-width:260px; }
+.mhead {
+  flex:none; padding:6px 14px; font-size:11px; font-weight:800; letter-spacing:.07em; color:#6b7280;
+  background:#f9fafb; border-bottom:1px solid var(--border);
+  display:flex; align-items:center; gap:10px;
+}
+.mhead .mbadge { margin-left:0; }
+.mhint { font-weight:500; letter-spacing:0; font-size:11.5px; color:#9ca3af; margin-left:auto; }
+.mbody { flex:1; min-height:0; overflow:auto; padding:4px 0; background:#fff; }
+
+/* "Remove from project" checkbox in the decision bar */
+.rmcb { display:inline-flex; align-items:center; gap:6px; font-size:12.5px; color:#374151; cursor:pointer; margin-left:8px; }
