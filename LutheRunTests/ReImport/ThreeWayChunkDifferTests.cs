@@ -705,5 +705,199 @@ namespace LutheRunTests.ReImport
             Assert.IsFalse(report.SourceHtmlChanged);
             Assert.IsLessThanOrEqualTo(0, report.OptionsChangedCount);
         }
+
+        // --- three-way rows / hunks wiring (reimport-diff-engine-spec §3.5, §4.9) --------
+
+        [TestMethod]
+        public void ThreeWay_GeneratedUpdated_ProducesModifiedNewRowsAndHunks()
+        {
+            ReImportDiffReport report = Run(One(
+                El(IdA, SrcA, TypeHymn, "line1\nline2"),
+                El(IdA, SrcA, TypeHymn, "line1\nline2-new"),
+                OursText(IdA, "line1\nline2")));
+
+            ElementDiff e = Entry(report);
+            Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification);
+
+            Assert.HasCount(2, e.ThreeWayLines);
+            Assert.AreEqual(ThreeWayStatus.Equal, e.ThreeWayLines[0].Status);
+            Assert.AreEqual(ThreeWayStatus.ModifiedNew, e.ThreeWayLines[1].Status);
+
+            // One changed row → one hunk covering exactly that row (no padding in the span).
+            Assert.HasCount(1, e.ThreeWayHunks);
+            Assert.AreEqual(1, e.ThreeWayHunks[0].FirstRow);
+            Assert.AreEqual(1, e.ThreeWayHunks[0].LastRow);
+            Assert.IsFalse(e.ThreeWayHunks[0].HasConflict);
+        }
+
+        [TestMethod]
+        public void ThreeWay_UserEdited_ProducesModifiedCurrentRows()
+        {
+            ReImportDiffReport report = Run(One(
+                El(IdA, SrcA, TypeHymn, "line1\nline2"),
+                El(IdA, SrcA, TypeHymn, "line1\nline2"),
+                OursText(IdA, "line1\nline2 (user)")));
+
+            ElementDiff e = Entry(report);
+            Assert.AreEqual(ChunkClassification.USER_EDITED, e.Classification);
+
+            Assert.HasCount(2, e.ThreeWayLines);
+            Assert.AreEqual(ThreeWayStatus.Equal, e.ThreeWayLines[0].Status);
+            Assert.AreEqual(ThreeWayStatus.ModifiedCurrent, e.ThreeWayLines[1].Status);
+            Assert.HasCount(1, e.ThreeWayHunks);
+            Assert.IsFalse(e.ThreeWayHunks[0].HasConflict);
+        }
+
+        [TestMethod]
+        public void ThreeWay_Conflict_ProducesAtLeastOneConflictRow()
+        {
+            ReImportDiffReport report = Run(One(
+                El(IdA, SrcA, TypeHymn, "line1\nline2"),
+                El(IdA, SrcA, TypeHymn, "line1\nline2 (new)"),
+                OursText(IdA, "line1\nline2 (user)")));
+
+            ElementDiff e = Entry(report);
+            Assert.AreEqual(ChunkClassification.CONFLICT, e.Classification);
+
+            Assert.IsTrue(e.ThreeWayLines.Any(r => r.Status == ThreeWayStatus.Conflict),
+                "a CONFLICT element must carry at least one Conflict row");
+            Assert.HasCount(1, e.ThreeWayHunks);
+            Assert.IsTrue(e.ThreeWayHunks[0].HasConflict);
+        }
+
+        [TestMethod]
+        public void ThreeWay_Added_AllRowsAddedNew()
+        {
+            ReImportResult result = new ReImportResult
+            {
+                BaseElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") },
+                NewElements = new List<ImportChunk>
+                {
+                    El(IdA, SrcA, TypeHymn, "body-base"),
+                    El(IdF, SrcF, TypeHymn, "added line 1\nadded line 2"),
+                },
+                CurrentText = OursText(IdA, "body-base"),
+            };
+
+            ElementDiff added = Run(result).Elements[1];
+            Assert.AreEqual(ChunkClassification.ADDED, added.Classification);
+
+            Assert.HasCount(2, added.ThreeWayLines);
+            foreach (ThreeWayLineRow row in added.ThreeWayLines)
+            {
+                Assert.IsNull(row.Base);
+                Assert.IsNull(row.Current);
+                Assert.IsNotNull(row.New);
+                Assert.AreEqual(ThreeWayStatus.AddedNew, row.Status);
+            }
+
+            // Both rows changed → one hunk spanning both.
+            Assert.HasCount(1, added.ThreeWayHunks);
+            Assert.AreEqual(0, added.ThreeWayHunks[0].FirstRow);
+            Assert.AreEqual(1, added.ThreeWayHunks[0].LastRow);
+            Assert.IsFalse(added.ThreeWayHunks[0].HasConflict);
+        }
+
+        [TestMethod]
+        public void ThreeWay_RemovedUnedited_AllRowsRemovedNew()
+        {
+            ReImportResult result = new ReImportResult
+            {
+                BaseElements = new List<ImportChunk>
+                {
+                    El(IdA, SrcA, TypeHymn, "body-a"),
+                    El(IdE, SrcE, TypeHymn, "rem line 1\nrem line 2"),
+                },
+                NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-a") },
+                CurrentText = OursText(IdA, "body-a") + "\n" + OursText(IdE, "rem line 1\nrem line 2"),
+            };
+
+            ElementDiff removed = Run(result).Elements[1];
+            Assert.AreEqual(ChunkClassification.REMOVED, removed.Classification);
+
+            Assert.HasCount(2, removed.ThreeWayLines);
+            foreach (ThreeWayLineRow row in removed.ThreeWayLines)
+            {
+                Assert.IsNotNull(row.Base);
+                Assert.IsNotNull(row.Current);
+                Assert.IsNull(row.New);
+                Assert.AreEqual(ThreeWayStatus.RemovedNew, row.Status);
+            }
+
+            Assert.HasCount(1, removed.ThreeWayHunks);
+            Assert.AreEqual(0, removed.ThreeWayHunks[0].FirstRow);
+            Assert.AreEqual(1, removed.ThreeWayHunks[0].LastRow);
+            Assert.IsFalse(removed.ThreeWayHunks[0].HasConflict);
+        }
+
+        [TestMethod]
+        public void ThreeWay_RemovedUserEdited_ProducesConflictRows()
+        {
+            ReImportResult result = new ReImportResult
+            {
+                BaseElements = new List<ImportChunk>
+                {
+                    El(IdA, SrcA, TypeHymn, "body-a"),
+                    El(IdE, SrcE, TypeHymn, "rem base line"),
+                },
+                NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-a") },
+                CurrentText = OursText(IdA, "body-a") + "\n" + OursText(IdE, "rem user line"),
+            };
+
+            ElementDiff conflict = Run(result).Elements[1];
+            Assert.AreEqual(ChunkClassification.CONFLICT, conflict.Classification,
+                "R2-6: a user-edited removed element is a CONFLICT");
+
+            Assert.HasCount(1, conflict.ThreeWayLines);
+            Assert.AreEqual(ThreeWayStatus.Conflict, conflict.ThreeWayLines[0].Status);
+            Assert.HasCount(1, conflict.ThreeWayHunks);
+            Assert.IsTrue(conflict.ThreeWayHunks[0].HasConflict);
+        }
+
+        [TestMethod]
+        public void ThreeWay_UserOwned_AllRowsAddedCurrent()
+        {
+            ReImportResult result = new ReImportResult
+            {
+                BaseElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") },
+                NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") },
+                CurrentText = "user line 1\nuser line 2\n" + OursText(IdA, "body-base"),
+            };
+
+            ElementDiff owned = Run(result).Elements[1];
+            Assert.AreEqual(ChunkClassification.USER_OWNED, owned.Classification);
+
+            Assert.HasCount(2, owned.ThreeWayLines);
+            foreach (ThreeWayLineRow row in owned.ThreeWayLines)
+            {
+                Assert.IsNull(row.Base);
+                Assert.IsNotNull(row.Current);
+                Assert.IsNull(row.New);
+                Assert.AreEqual(ThreeWayStatus.AddedCurrent, row.Status);
+            }
+
+            Assert.HasCount(1, owned.ThreeWayHunks);
+            Assert.IsFalse(owned.ThreeWayHunks[0].HasConflict);
+        }
+
+        [TestMethod]
+        public void ThreeWay_Unchanged_AllRowsEqual_NoHunks()
+        {
+            ReImportDiffReport report = Run(One(
+                El(IdA, SrcA, TypeHymn, "line1\nline2"),
+                El(IdA, SrcA, TypeHymn, "line1\nline2"),
+                OursText(IdA, "line1\nline2")));
+
+            ElementDiff e = Entry(report);
+            Assert.AreEqual(ChunkClassification.UNCHANGED, e.Classification);
+
+            Assert.HasCount(2, e.ThreeWayLines);
+            foreach (ThreeWayLineRow row in e.ThreeWayLines)
+            {
+                Assert.AreEqual(ThreeWayStatus.Equal, row.Status);
+            }
+
+            Assert.HasCount(0, e.ThreeWayHunks, "no changed rows → no hunks");
+        }
     }
 }

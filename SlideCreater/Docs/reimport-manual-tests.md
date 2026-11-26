@@ -2,7 +2,7 @@
 
 **Work item:** W5.6 — `feature-implementation-plan.md` row :487 (the "documented manual matrix" deliverable, plan §8.2 row :423); this revision covers **W5.2–W5.4** — the diff-window shell (plan row :483, spec §5.2), the detail pane with the 3-pane diff + per-hunk / per-element decisions (plan row :484, W5.3), and the asset delta panel + source-HTML preview (plan row :485, W5.4) — which now sit in the apply flow between the engine run and the two-step confirm. The W5.1 progress status (plan row :482) also landed (see R16); the W5.1 options-delta review panel (§10.3) remains deferred (see R7's v1-rule note).
 **Gate role:** Phase 4 exit gate. The WPF glue (`MainWindow.xaml.cs` re-import section + `LSBReImportDiffUI` + `ReImportResultWindow`) has been **built but never executed** — WPF cannot run headless, so this matrix *is* the execution verification. Every case below must PASS (or be SKIPPED with a reason recorded) before Phase 4 closes.
-**Written:** 2026-11-14, against the verified code state of that date (all quoted strings taken verbatim from the glue/codec/diff-window/result-window code; revised 2026-11-14 for the W5.2 diff window in the flow).
+**Written:** 2026-11-14, against the verified code state of that date (all quoted strings taken verbatim from the glue/codec/diff-window/result-window code; revised 2026-11-14 for the W5.2 diff window in the flow; revised 2026-11-25 for the W5.3 Round-4 Style B viewer rework — case R44).
 **Fill in:** the Results log at the bottom. One row per case: PASS / FAIL / SKIP, date, notes (actual strings observed when something differed).
 
 ---
@@ -1129,6 +1129,36 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ---
 
+### R44 — W5.3 rework (Round 4 Style B): kdiff3-style 3-pane row-triple viewer + split + decision cards
+
+> **Supersedes (diff zone only, 2026-11-25):** §2 item 4's per-classification text panes (the UNCHANGED/USER_EDITED two-pane and ADDED/REMOVED/USER_OWNED single-pane layouts) — every classification now renders the same three-column **BASE | CURRENT | NEW** row-triple grid. Also supersedes R18–R37's pane-zone mechanics: the ±10 Pane-context stepper, cross-pane scroll sync, the amber element-span tint, and the reference-keyed direction-aware coloring are retired in favor of the locked Round-4 Style B behavior (reference selector = recolor-only; Context combo 3/5/10/All re-groups hunks; per-(sub-)hunk decision cards). R21/R27–R32 remain as historical record.
+
+**Setup:** R4's state (fixture2 against fixture1 with the two caption edits — gives GENERATED_UPDATED + USER_EDITED rows) plus R15's hand-crafted conflict setup, using a conflict element whose hunk reads `changed 7–8, 10` (display lines: date line, time line, and a CCLI addition). For step 4, craft one more variant: an element where BASE lacks a line that both CURRENT and NEW insert at the same position with different text (edit the project to add line X after line 5; change the source HTML to add line Y in the same place).
+
+**Steps:**
+1. **Updated element (GENERATED_UPDATED):** select the reading row → all three panes render as aligned rows; the modified lines are purple (`#F4F0FB`) with only the changed characters accented in the NEW pane, and plain in the BASE and CURRENT panes at those rows. Toggle "modified blue" on: the same lines re-render in the blue family (`#EEF4FD`).
+2. **Edited element (USER_EDITED):** select a hymn-caption row → the user's line is purple in the CURRENT pane; the NEW pane is plain at that row (NEW equals BASE).
+3. **Conflict element:** select the CONFLICT row → both panes are purple on the divergent lines, and each conflict modified row carries a `⚡` prefix + red bottom edge; where one side deletes a line the other modifies, the deleting pane shows it red (`−`) and the other pane purple.
+4. **Both-sides-inserted-different-lines:** select the crafted variant → both panes show their own inserted line (green `+`), and the BASE pane is blank at that row (a gap cell with a `·` gutter).
+5. **Context:** default ±3 hides distant context behind grey "+N" expander rows; clicking a "+N" row reveals exactly that stretch (clicking again re-collapses it); Context → 10 widens every hunk's window and re-groups close changes into fewer hunks; All shows the whole file with no collapses.
+6. **Multiple hunks:** an element with ≥ 2 distant change regions renders independent hunk headers (`HUNK n · shown lo–hi · changed …`), each with its own context window and — for CONFLICT / GENERATED_UPDATED — its own decision card below the panes, in effective hunk order.
+7. **Split a hunk:** on R15's conflict element (hunk `changed 7–8, 10`) the header offers `⎇ split before 8`, `split before 9`, and `split before 10` — no button for 7 (the left half would be empty). Click **split before 10** → HUNK 1 (lines 7–8) + HUNK 2 (line 10), each with its own card. Check only HUNK 1's `adopt NEW` checkbox → the decision label goes HAND-MERGED, and applying (`Apply selection…`) adopts only the date/time lines while the CCLI addition is kept current.
+8. **Progressive split:** from step 7, click **split before 8** on HUNK 1 → three single-line hunks (changed labels 7 / 8 / 10); every hunk shows its own changed line with its own context window — a changed line belongs to exactly one sub-hunk. (Adjacent sub-hunks' context windows may overlap, so plain context rows can appear under two headers — the mock's behavior, spec §3.6; what must never happen is a row duplicated *within* one hunk's window.)
+9. **Split invalidation/reset:** switch to another element and back → the splits are gone (default hunking restored, card decisions cleared); change the reference or the context while a split is active → the split is discarded and hunks re-grouped; `reset splits` restores the default hunk and clears the card decisions.
+10. **Whole-file scope:** grey horizontal rules mark the element span boundary (`element begins — {name}` / `element ends`) with no amber tint anywhere (the old span tint + R3-1 markers are retired); out-of-span context is collapsed, in-span rows never collapse.
+11. **Colors… picker:** the Modified swatch accepts a `#RRGGBB` value and re-renders immediately; purple and blue both render distinctly from the green added / red deleted tints (reset restores the active hue's default).
+12. **Hand-merge prefill (CONFLICT):** unchanged from W3.x — with a mixed card selection, `Hand-merge…` still splices each hunk's `Hunk.CurrentText`/`NewText` correctly into the editor (regression check).
+
+**Expect:**
+- The reference selector changes coloring only — never the hunk list or which lines are shown; switching it while a split is active discards the split.
+- Per-pane gutters are running line numbers: add/ctx/mod rows bump their own pane, deleted rows ghost the reference text with the reference side's own line number, gap cells show `·` and bump nothing.
+- Card decisions survive context re-grouping when a hunk's span key matches (decisions keyed by row span); a fresh element starts Auto.
+- Gates: build **0 errors / 339 warnings** (baseline); tests **464/464** (engine untouched this session — W5.1/W5.2 already pinned).
+
+**Note:** WPF can't run headless, so this is manual-only; the engine half (`ThreeWayLineDiff.Diff` / `GroupHunks` / `CanSplit` / `Split`) is unit-tested (`ThreeWayLineDiffTests`, 34 tests) and the differ wiring by `ThreeWayChunkDifferTests`. Mechanism: new partial file `SlideCreater\LSBReImportDiffUI.ThreeWay.cs` (row-triple viewer, always-folded item stream, per-pane gutters, hunk headers with split buttons + reset, collapse toggles that rebuild the item stream from scratch each render, per-(sub-)hunk cards in `diffExtrasHost`, char-level marks ported from the mock's capped-LCS `charDiff`); `ElementUiState` gains `ManualHunks` / `ManualRef`+`ManualCtx` / `HunkDecisions` (key `{FirstRow}-{LastRow}`) / `OpenStretches`; element-switch invalidation clears the old entry's manual state + decisions but keeps open stretches. Retired: `MergedAgainstReference`, the amber span tint, R3-1 markers, the ±10 stepper, scroll sync, and the per-classification pane layouts.
+
+---
+
 ## 4. Deferred items visible in this matrix (for the log, not failures)
 
 - **W5.1 options-delta review panel (plan §10.3, row :482):** still deferred — see R7's v1-rule note. The W5.1 *progress* fragment (status-bar phase labels) **is** in this build (R17).
@@ -1190,5 +1220,7 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R40 round 6: BASE \| NEW previews show the full source markup for every element (real service pair) | | | engine half unit-tested: 3/3 `ReImportDiffPreviewTests` on the `reimport-demo` pair (419/419 suite) |
 | R41 round 7: multi-source titlepage (CopyTitle) shows ALL source blocks in the NEW preview | | | engine half unit-tested: `Bridge_MultiSourceElement_FullMarkupCarriesAllSources` + `Run_DemoPair_Titlepage_NewMarkup_CarriesAllThreeSources` (422/422 suite); render-side fix in `FullNewHtml` (WPF, manual) |
 | R42 Proposal A: diff-first rework (grouped sidebar · decision bar · chips · tabs · preview) | | | WPF-only (render + interaction); gates: build 0/339, tests 422/422 |
+| R43 S1 enhancement: sidebar sort-mode toggle (Grouped ↔ Source order) | | | WPF-only; gates: build 0/339, tests 422/422 |
+| R44 W5.3 Round-4 Style B: 3-pane row-triple viewer + split + cards | | | WPF-only (render + interaction); engine half unit-tested (`ThreeWayLineDiffTests` 34/34, `ThreeWayChunkDifferTests`); gates: build 0/339, tests 464/464 |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

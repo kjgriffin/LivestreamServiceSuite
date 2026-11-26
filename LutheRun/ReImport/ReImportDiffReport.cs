@@ -88,6 +88,26 @@ namespace LutheRun.ReImport
         public List<Hunk> Hunks { get; set; } = new List<Hunk>();
 
         /// <summary>
+        /// The three-way (BASE / CURRENT / NEW) line-aligned rows for this element
+        /// (reimport-diff-engine-spec §3.5) — the row model the kdiff3-style three-pane viewer
+        /// renders (W5.3). Filled for EVERY entry by <see cref="ThreeWayChunkDiffer"/> (empty list
+        /// when a side has no text), so the display can render USER_EDITED / REMOVED / USER_OWNED
+        /// rows too.
+        /// <para>
+        /// Additive — the 2-way <see cref="Hunks"/> contract (hand-merge prefill via
+        /// <c>ComposeHandMerged</c> and the splice) stays byte-exact and load-bearing; this
+        /// property is the display/decision layer on top of it.
+        /// </para>
+        /// </summary>
+        public List<ThreeWayLineRow> ThreeWayLines { get; set; } = new List<ThreeWayLineRow>();
+
+        /// <summary>
+        /// The default change hunks over <see cref="ThreeWayLines"/> (spec §3.3, default context
+        /// ±3) — the display's starting hunk list before any user-driven splits (spec §3.4).
+        /// </summary>
+        public List<ThreeWayHunk> ThreeWayHunks { get; set; } = new List<ThreeWayHunk>();
+
+        /// <summary>
         /// Why the chunk changed (plan §D5, G4) — e.g. "stanza text changed in source" vs.
         /// "no source change — generator/options change".
         /// </summary>

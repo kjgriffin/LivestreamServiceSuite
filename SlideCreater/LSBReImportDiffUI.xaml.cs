@@ -120,35 +120,30 @@ namespace SlideCreater
 
         // ui-improvement item 2b: the reference side each pane's lines are colored against
         // (BASE / CURRENT / NEW). Window-level, like _contextLines, so the choice persists
-        // across row selection.
+        // across row selection. W5.3: it changes COLORING ONLY — never the hunk list
+        // (spec §3.4) — but a user-driven split was made under one reference snapshot, so a
+        // reference change invalidates the manual split state.
         private ReferenceSide _referenceSide = ReferenceSide.Base;
 
         // The live pane grid inside panesHost (item 2b) — replaced in place when the
         // reference changes so the classification notes below it keep their position.
         private FrameworkElement _paneGrid;
 
-        // R2-4 (span-anchored in R3-1): how many context lines the panes show around the
-        // element span (default 10, stepped ±10 by the header buttons, floored at 0).
-        // Window-level, like _referenceSide, so the choice persists across row selection.
-        // Deliberately distinct from _contextLines (item 2a), which only re-diffs the
-        // CONFLICT hunk cards.
-        private int _paneContext = 10;
-        private TextBlock _paneContextLabel;
+        // W5.3: the toolbar toggles for the three-way viewer — intra-line changed-character
+        // marks on/off, and the modified hue (purple default / blue). Both re-render the
+        // whole panes zone so the legend swatch and button labels stay in sync.
+        private bool _charMarks = true;
+        private bool _modifiedHueBlue = false;
+
+        // W5.3: the live hunk-card strip inside diffExtrasHost (null when the current
+        // classification has no per-hunk cards) — rebuilt in place on every viewer re-render,
+        // since a card's hdiff lines are reference-dependent. _hunkCheckboxes mirrors it.
+        private StackPanel _hunkCardsHost;
 
         // R3-5: the open "Colors…" picker window (null when closed) — one at a time; the
         // button re-activates a live picker and builds a fresh one (pre-populated with the
         // current palette) after it has been closed.
         private Window _colorPicker;
-
-        // R3-1: the panes currently participating in cross-pane scroll sync (rebuilt with
-        // the pane grid — one entry per rendered pane; a single-pane classification has
-        // nothing to track, and the sync handler bails on fewer than two). _syncLock guards
-        // against re-entry (setting a pane's offset fires its own ScrollChanged). _syncMaps
-        // caches the ordered-pair line correspondence maps (LineDiff.MapLines — pure
-        // engine), keyed i * 4 + j by pane ordinal.
-        private readonly List<SyncPane> _syncPanes = new List<SyncPane>();
-        private bool _syncLock;
-        private readonly Dictionary<long, int[]> _syncMaps = new Dictionary<long, int[]>();
 
         // R2-3 (replaces ui-improvement item 3's flaky 300ms hover popup): the
         // asset-thumbnail preview is now click-driven. Hovering a real thumbnail shows the
@@ -206,10 +201,15 @@ namespace SlideCreater
         /// The user's per-element UI state (W5.3). <see cref="HandEdit"/> is <c>null</c> until
         /// the user first produces a hand-merge (the prefill is stored there the moment the
         /// editor is filled — so an empty string is a deliberate, legal merge);
-        /// <see cref="HunkAdopt"/> mirrors the hunk checkboxes (index = position in
-        /// <see cref="ActiveHunks"/>); <see cref="Hunks"/> is the re-diffed hunk list for the
-        /// currently selected context window (null = the engine's default context of 3 —
-        /// ui-improvement item 2a).
+        /// <see cref="HunkAdopt"/> mirrors the hunk-card checkboxes (index = position in the
+        /// effective 3-way hunk list); <see cref="Hunks"/> is the derived 2-way hunk list for
+        /// that same list (load-bearing for <c>ComposeHandMerged</c>). The W5.3 split/decision
+        /// fields: <see cref="ManualHunks"/> is the user-driven sub-hunk list (null = defaults),
+        /// stamped with the (reference, context) snapshot it was created under — a reference or
+        /// context change re-derives the default hunks; <see cref="HunkDecisions"/> maps each
+        /// (sub-)hunk's row span to its adopt/keep decision and survives re-grouping (decisions
+        /// are keyed by span, not position); <see cref="OpenStretches"/> holds the expanded "+N"
+        /// collapse keys and survives split reset/invalidation.
         /// </summary>
         private class ElementUiState
         {
@@ -224,54 +224,19 @@ namespace SlideCreater
             public bool RemoveFromProject;
             public bool AddToProject = true;
             public List<Hunk> Hunks;
-        }
 
-        /// <summary>R3-1: which side of the re-import a pane shows (one pane per side).</summary>
-        private enum WholeSide
-        {
-            Base,
-            Current,
-            New,
-        }
+            // W5.3: user-driven hunk splits (spec §3.4) — null list = the default grouping.
+            public List<ThreeWayHunk> ManualHunks;
+            public ReferenceSide? ManualRef;   // the snapshot key: reference side …
+            public int? ManualCtx;             // … and context window the splits were made under
 
-        /// <summary>
-        /// One diff pane (title + side) in the 3-pane view (W5.3). R3-1: <see cref="Text"/>
-        /// is the chunk text for that side — the pane renders the side's entire file
-        /// (Result.{Base,Current,New}Text) when the run has one, and <see cref="Text"/> is
-        /// then only the fallback when the run does not.
-        /// </summary>
-        private class PaneSpec
-        {
-            public PaneSpec(string title, string text, WholeSide side)
-            {
-                Title = title;
-                Text = text;
-                Side = side;
-            }
+            // W5.3: per-(sub-)hunk decisions, keyed "{FirstRow}-{LastRow}" → adopt NEW?
+            // (null until the first decision — undecided cards show the classification default).
+            public Dictionary<string, bool> HunkDecisions;
 
-            public string Title { get; }
-            public string Text { get; }
-
-            /// <summary>R3-1: the side this pane shows — its text is that side's entire
-            /// file (or the chunk text when the run has no whole file).</summary>
-            public WholeSide Side { get; }
-        }
-
-        /// <summary>
-        /// R3-1: one pane participating in cross-pane scroll sync. <see cref="Host"/> has one
-        /// child per rendered row; <see cref="RowToLine"/> maps a row index to the 0-based
-        /// line of that side's file it represents (−1 for a collapsed "… N lines hidden"
-        /// marker row). That map is what keeps the sync math correct when the panes are
-        /// windowed — the <see cref="LineDiff.MapLines"/> correspondence maps speak in FILE
-        /// lines, which no longer equal row indices once rows are collapsed.
-        /// </summary>
-        private class SyncPane
-        {
-            public WholeSide Side;
-            public ScrollViewer Viewer;
-            public StackPanel Host;
-            public string Text; // the side's whole file — the MapLines source for this pane
-            public int[] RowToLine; // row → 0-based file line, or -1 for an omitted marker row
+            // W5.3: expanded "+N" collapse keys ("above", "gap{i}", "tail", "below") — survives
+            // split reset/invalidation so the view reopens where it was.
+            public HashSet<string> OpenStretches = new HashSet<string>();
         }
 
         /// <summary>One asset row in the per-element asset panel (W5.4).</summary>
@@ -1217,13 +1182,27 @@ namespace SlideCreater
 
         private void BuildDetail(ElementDiff entry)
         {
+            // W5.3: leaving an element discards its user-driven split state and per-hunk
+            // decisions (the mock's manual snapshot + adopted/rejected sets are per-viewed-
+            // element); the expanded "+N" stretches survive so the view reopens where it was.
+            if (_currentEntry != null && _currentEntry != entry)
+            {
+                ElementUiState old;
+                if (_uiState.TryGetValue(_currentEntry, out old))
+                {
+                    old.ManualHunks = null;
+                    old.ManualRef = null;
+                    old.ManualCtx = null;
+                    old.HunkDecisions = null;
+                }
+            }
+
             _currentEntry = entry;
 
             detailHeader.Children.Clear();
             decisionBar.Children.Clear();
             panesHost.Children.Clear();
             _paneGrid = null;
-            _paneContextLabel = null; // its header row was just cleared with the host
             CloseAssetPreview(); // the old thumbnails are about to be discarded — so is their preview
             diffExtrasHost.Children.Clear();
             detailsPanel.Children.Clear();
@@ -1233,6 +1212,7 @@ namespace SlideCreater
             _handMergePanel = null;
             _handMergeEditor = null;
             _hunkCheckboxes = new List<CheckBox>();
+            _hunkCardsHost = null;
             _removeConflictCb = null;
             _suppressHunkEvents = true;
 
@@ -1245,6 +1225,11 @@ namespace SlideCreater
                 RefreshPreview(null);
                 return;
             }
+
+            // The state is needed by the header note below — resolve it before building the head,
+            // and sync its hunk state to the current (reference, context) snapshot.
+            ElementUiState s = StateFor(entry);
+            SyncHunkState(entry, s);
 
             // S2: detail header — name + classification chip + the human reason + the asset
             // count on one line, the warnings (malformed / identity-guess) below it. The
@@ -1284,7 +1269,7 @@ namespace SlideCreater
 
             TextBlock reasonText = new TextBlock
             {
-                Text = entry.ChangeReason != "" ? entry.ChangeReason : NoteFor(entry),
+                Text = entry.ChangeReason != "" ? entry.ChangeReason : NoteFor(entry, s),
                 FontSize = 12,
                 Foreground = new SolidColorBrush(Color.FromRgb(0x50, 0x50, 0x50)),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -1355,8 +1340,6 @@ namespace SlideCreater
                 detailsPanel.Children.Add(metaHost);
             }
 
-            ElementUiState s = StateFor(entry);
-
             // S4: the decision bar — the de-jargoned status first, the per-class buttons
             // after it (the Build*Controls below add them as they run).
             _decisionLabel = new TextBlock
@@ -1375,7 +1358,7 @@ namespace SlideCreater
 
             // S2: the human note for the classification (the mockup's dnote) sits under the
             // panes; the per-class extras (hunk cards, hand-merge) follow in diffExtrasHost.
-            diffExtrasHost.Children.Add(MakeDetailNote(NoteFor(entry)));
+            diffExtrasHost.Children.Add(MakeDetailNote(NoteFor(entry, s)));
 
             switch (entry.Classification)
             {
@@ -1409,13 +1392,13 @@ namespace SlideCreater
         /// header when the engine gave no change reason of its own, and always as the note
         /// under the panes.
         /// </summary>
-        private static string NoteFor(ElementDiff entry)
+        private string NoteFor(ElementDiff entry, ElementUiState s)
         {
             switch (entry.Classification)
             {
                 case ChunkClassification.CONFLICT:
                 {
-                    int hunks = EffectiveHunks(entry).Count;
+                    int hunks = EffectiveHunks(entry, s).Count;
                     return hunks + (hunks == 1 ? " hunk disagrees" : " hunks disagree")
                            + " — decide per hunk below, then act on the whole element.";
                 }
@@ -1444,26 +1427,11 @@ namespace SlideCreater
 
         private void BuildPanes(ElementDiff entry)
         {
-            List<PaneSpec> panes = PanesFor(entry);
-            if (panes.Count == 0)
-            {
-                var note = MakeDetailNote("No text to display for this element.");
-                Grid.SetRow(note, 1); // the Star body row — it is the only content
-                note.VerticalAlignment = VerticalAlignment.Center;
-                panesHost.Children.Add(note);
-                return;
-            }
-
-            // ui-improvement item 2b + R2-2 rework: every pane is rendered as the line diff
-            // of its text against the selected reference (strong KDiff3-like palette: added
-            // = strong green line, removed = strong red line, modified = strong amber line
-            // with the changed characters tinted a darker accent — green when the pane is
-            // newer than the reference, red when older), so the pane itself shows what
-            // changed relative to BASE, CURRENT, or NEW.
-            // R3-1: the header is the same for every classification — the reference
-            // selector, the span-context stepper, the legend and the Colors… button are all
-            // always visible (the old Element | Whole-file view toggle is gone: the panes
-            // always show each side's file, windowed around the element's span).
+            // W5.3 (round 4, Style B): the header is the same for every classification — the
+            // reference selector (coloring only, spec §3.4), the context combo (re-runs the
+            // hunk grouping per render), the changed-chars and modified-hue toggles, the
+            // legend and the Colors… button. The body is the kdiff3-style row-triple viewer
+            // (MakeThreeWayViewer) — every side renders, even empty ones (gap cells).
             var headerRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -1478,44 +1446,44 @@ namespace SlideCreater
                 VerticalAlignment = VerticalAlignment.Center,
             });
             headerRow.Children.Add(MakeReferenceCombo());
-            // R2-4 (span-anchored in R3-1): progressive pane-context controls — how many
-            // lines the panes show around the element span (stepped ±10; see
-            // PaneContextStep_Click). Distinct from the item-2a hunk-context combo, which
-            // only affects the CONFLICT hunk cards.
+
+            // The context window (3 / 5 / 10 / All) — re-runs GroupHunks per render; changing it
+            // invalidates the user-driven splits (they were made under the old snapshot).
             headerRow.Children.Add(new TextBlock
             {
-                Text = "Pane context:",
+                Text = "Context ±:",
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(14, 0, 0, 0),
             });
-            headerRow.Children.Add(MakeContextStepButton("-10", -10));
-            var contextLabel = new TextBlock
+            headerRow.Children.Add(MakeContextCombo());
+
+            var charBtn = new Button
             {
-                Text = _paneContext.ToString(CultureInfo.InvariantCulture),
+                Content = "changed chars: " + (_charMarks ? "on" : "off"),
                 FontSize = 11,
-                MinWidth = 18,
-                TextAlignment = TextAlignment.Center,
+                Padding = new Thickness(8, 2, 8, 2),
+                Margin = new Thickness(14, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(6, 0, 6, 0),
             };
-            headerRow.Children.Add(contextLabel);
-            headerRow.Children.Add(MakeContextStepButton("+10", +10));
-            _paneContextLabel = contextLabel;
-            // R2-2 rework: the color legend is always visible — the reference-keyed coloring
-            // applies in every pane.
-            headerRow.Children.Add(new TextBlock
+            charBtn.Click += CharMarksToggle_Click;
+            headerRow.Children.Add(charBtn);
+
+            var hueBtn = new Button
             {
-                Text = "each pane = its lines vs the reference — added = green · removed = red · modified = amber, changed characters tinted green (pane newer) / red (pane older)",
+                Content = "modified: " + (_modifiedHueBlue ? "blue" : "purple"),
                 FontSize = 11,
-                Foreground = new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60)),
+                Padding = new Thickness(8, 2, 8, 2),
+                Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(10, 0, 0, 0),
-            });
-            // R3-5: the diff-color picker — the five diff colors (the three line tints plus
-            // the two character accents) are per-window instance brushes, tunable here.
-            // Always visible, like the legend.
+            };
+            hueBtn.Click += HueToggle_Click;
+            headerRow.Children.Add(hueBtn);
+
+            // The color legend — the modified swatch follows the active hue.
+            headerRow.Children.Add(MakeViewerLegend());
+
             var colorsButton = new Button
             {
                 Content = "Colors…",
@@ -1546,72 +1514,28 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// R3-1: (re)builds the pane grid for <paramref name="entry"/> against the current
-        /// <see cref="_referenceSide"/> and <see cref="_paneContext"/>. On the first call the
-        /// grid is inserted after the header row; on reference/context changes it is replaced
-        /// in place so the notes below it keep their position.
+        /// W5.3: (re)builds the three-way viewer for <paramref name="entry"/> against the
+        /// current <see cref="_referenceSide"/>, <see cref="_contextLines"/> and split state.
+        /// On the first call the grid is inserted after the toolbar header row; on reference/
+        /// context/split changes it is replaced in place so the notes below it keep their
+        /// position (the hunk cards are re-rendered alongside by <c>RerenderViewer</c>).
         /// </summary>
         private void RebuildPaneGrid(ElementDiff entry)
         {
-            FrameworkElement grid = MakePanes(entry);
+            FrameworkElement grid = MakeThreeWayViewer(entry);
 
             int idx = _paneGrid != null ? panesHost.Children.IndexOf(_paneGrid) : -1;
             if (idx >= 0)
             {
                 panesHost.Children.RemoveAt(idx);
             }
-            Grid.SetRow(grid, 1); // R2-4: the Star body row — bounded, so the panes scroll
+            Grid.SetRow(grid, 1); // the Star body row — bounded, so the viewer scrolls
             panesHost.Children.Insert(idx >= 0 ? idx : 1, grid);
             _paneGrid = grid;
         }
 
-        // ── R3-1: panes — each side's file, windowed around the element span ─────────
-
-        /// <summary>
-        /// R3-1 (replaces the Element | Whole-file toggle of R2-4): one pane per side that
-        /// has text for this element, each showing that side's ENTIRE file (the chunk text
-        /// when the run has no whole file) — windowed around the element's span with
-        /// <see cref="_paneContext"/> lines either side, the span tinted amber, the lines
-        /// colored against the selected reference, and cross-pane scroll sync — the panes
-        /// track each other even when the sides' line counts differ (the pure
-        /// <see cref="LineDiff.MapLines"/> correspondence maps deletions/insertions to their
-        /// nearest counterpart, walked over each pane's row→line map).
-        /// </summary>
-        private FrameworkElement MakePanes(ElementDiff entry)
-        {
-            _syncPanes.Clear();
-            _syncMaps.Clear();
-
-            List<PaneSpec> panes = PanesFor(entry);
-            var grid = new UniformGrid
-            {
-                Rows = 1,
-                Columns = panes.Count,
-                Margin = new Thickness(0, 0, 0, 8),
-            };
-            foreach (PaneSpec pane in panes)
-            {
-                grid.Children.Add(MakePane(entry, pane));
-            }
-
-            // Precompute the ordered-pair line maps once (pure engine; never throws — it
-            // degrades to a proportional map past the DP cap).
-            int n = _syncPanes.Count;
-            for (int i = 0; i < n; i++)
-            {
-                for (int j = 0; j < n; j++)
-                {
-                    if (i != j)
-                    {
-                        _syncMaps[i * 4 + j] = LineDiff.MapLines(_syncPanes[i].Text, _syncPanes[j].Text);
-                    }
-                }
-            }
-            return grid;
-        }
-
-        /// <summary>R2-4: the side's entire file text, or null when the run has none.</summary>
-        private string WholeTextFor(WholeSide side)
+        /// <summary>W5.3: the side's entire file text, or null when the run has none.</summary>
+        private string WholeTextFor(ReferenceSide side)
         {
             var r = _report != null ? _report.Result : null;
             if (r == null)
@@ -1620,9 +1544,9 @@ namespace SlideCreater
             }
             switch (side)
             {
-                case WholeSide.Current:
+                case ReferenceSide.Current:
                     return r.CurrentText;
-                case WholeSide.New:
+                case ReferenceSide.New:
                     return r.NewText;
                 default:
                     return r.BaseText;
@@ -1630,416 +1554,27 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// R2-4: whether the chunk's stored <c>LineStart/LineEnd</c> hint belongs to
+        /// W5.3: whether the chunk's stored <c>LineStart/LineEnd</c> hint belongs to
         /// <paramref name="side"/>. The hint is a line range in whatever file the chunk was
         /// parsed from, and <see cref="ElementDiff.Chunk"/> carries a different side per entry
         /// type: PAIRED/ADDED carry the NEW-side chunk (hint = NEW lines), REMOVED carries the
         /// BASE chunk (hint = BASE lines), USER_OWNED carries the unmarked CURRENT span (hint =
-        /// CURRENT lines). Reusing a hint on another side's file would highlight the wrong range.
+        /// CURRENT lines). Reusing a hint on another side's file would locate the wrong range.
         /// </summary>
-        private static bool StoredHintAppliesTo(ElementDiff entry, WholeSide side)
+        private static bool StoredHintAppliesTo(ElementDiff entry, ReferenceSide side)
         {
             if (entry.Classification == ChunkClassification.USER_OWNED)
             {
-                return side == WholeSide.Current;
+                return side == ReferenceSide.Current;
             }
             if (entry.Classification == ChunkClassification.REMOVED)
             {
-                return side == WholeSide.Base;
+                return side == ReferenceSide.Base;
             }
-            return side == WholeSide.New; // PAIRED / ADDED — the chunk is the NEW-side chunk
+            return side == ReferenceSide.New; // PAIRED / ADDED — the chunk is the NEW-side chunk
         }
 
-        /// <summary>
-        /// R3-1 (replaces MakeWholeFilePane + MakePaneBox + MakeLinePane): one pane — the
-        /// side's entire file (or the chunk text when the run has no whole file), windowed
-        /// around the element's span with <see cref="_paneContext"/> lines either side (or,
-        /// when the span can't be located on this side, around its change runs — the old
-        /// element-mode windowing, so a side where the element is absent still renders
-        /// sensibly). The span comes from <see cref="XenonMarkerParser.TryFindSpan"/> (the
-        /// exact marker range) when the element's markers are present in THIS file;
-        /// otherwise it falls back to the chunk's stored line hint — applied only on the side
-        /// that hint was parsed from (<see cref="StoredHintAppliesTo"/>). The lines are
-        /// colored against the selected reference (<see cref="ReferenceTextFor"/>), and
-        /// exactly one row per rendered line lands in the host — the row→line map
-        /// (<see cref="SyncPane.RowToLine"/>) keeps the scroll sync correct no matter how
-        /// many rows the window collapses.
-        /// </summary>
-        private FrameworkElement MakePane(ElementDiff entry, PaneSpec pane)
-        {
-            bool hasWholeFile = WholeTextFor(pane.Side) != null;
-            string text = hasWholeFile ? WholeTextFor(pane.Side) : pane.Text ?? "";
-            string[] lines = SplitLines(text);
-            int n = lines.Length;
-
-            // Locate the element's span in this file (the exact marker range when the
-            // element's markers are present here; otherwise the chunk's stored line hint,
-            // applied only on the side that hint was parsed from).
-            int startLine = 1;
-            int endLine = 1;
-            bool hasSpan = false;
-            if (entry.Chunk != null)
-            {
-                if (!string.IsNullOrEmpty(entry.Chunk.Id) &&
-                    XenonMarkerParser.TryFindSpan(text, entry.Chunk.Id, out startLine, out endLine))
-                {
-                    hasSpan = true; // markers found in THIS file — exact span
-                }
-                else if (entry.Chunk.LineStart > 0 && entry.Chunk.LineEnd >= entry.Chunk.LineStart &&
-                         StoredHintAppliesTo(entry, pane.Side))
-                {
-                    // Fallback: markers absent on THIS side (or malformed) — use the chunk's
-                    // stored line hint, but ONLY on the side that hint was parsed from.
-                    startLine = entry.Chunk.LineStart;
-                    endLine = entry.Chunk.LineEnd;
-                    hasSpan = true;
-                }
-            }
-
-            // ui-improvement item 2b + R2-2 rework: reference-keyed coloring — classify this
-            // file's lines against the selected reference (strong KDiff3-like palette; a
-            // pane-only line is Added when the pane is newer than the reference, Removed
-            // when older). includeReferenceOnly: false keeps the pane strictly 1:1 with its
-            // own text, so a line index is a row index for the windowing and the scroll-sync
-            // row map. Past the engine's DP cap the line diff degrades — then no line
-            // coloring and no change-run windowing: the pane shows its full text (a wall of
-            // amber on a 30k-line file would hide, not show, where the changes are).
-            string referenceText = ReferenceTextFor(entry);
-            bool colorable = (long)n * (long)SplitLines(referenceText).Length <= LineDiff.MaxDpCells;
-            List<PaneLine> classes = colorable
-                ? MergedAgainstReference(referenceText, text, (int)pane.Side, (int)_referenceSide, false)
-                : null;
-            bool classesOk = classes != null && classes.Count == n;
-            bool paneNewer = (int)pane.Side > (int)_referenceSide;
-
-            // R3-1: the pane window — around the element span, or around the change runs
-            // when the span can't be located on this side (fallback).
-            List<PaneRow> rows;
-            if (hasSpan)
-            {
-                rows = SpanWindowRows(lines, startLine, endLine, _paneContext);
-            }
-            else
-            {
-                rows = ChangeRunWindowRows(lines, classesOk ? classes : null, _paneContext);
-            }
-
-            var host = new StackPanel();
-            var rowToLine = new int[rows.Count];
-            for (int i = 0; i < rows.Count; i++)
-            {
-                PaneRow row = rows[i];
-                rowToLine[i] = row.Line;
-
-                var textBlock = new TextBlock
-                {
-                    FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                    FontSize = 11,
-                    TextWrapping = TextWrapping.Wrap,
-                };
-
-                bool omitted = row.Line < 0;
-                LineClass cls = LineClass.Context;
-                bool inSpan = false;
-                if (omitted)
-                {
-                    // R3-1: the "N lines hidden" marker reads as a hint, not a line.
-                    textBlock.Text = OmittedText(row.Hidden);
-                    textBlock.FontStyle = FontStyles.Italic;
-                    textBlock.Foreground = OmittedMarkerBrush;
-                }
-                else
-                {
-                    int oneBased = row.Line + 1;
-                    inSpan = hasSpan && oneBased >= startLine && oneBased <= endLine;
-                    cls = classesOk ? classes[row.Line].Cls : LineClass.Context;
-                    if (classesOk && cls == LineClass.Modified)
-                    {
-                        // Amber line, only the changed characters tinted (direction-aware).
-                        AppendCharHighlightedRuns(textBlock, classes[row.Line].RefText ?? "", lines[row.Line], paneNewer);
-                    }
-                    else
-                    {
-                        textBlock.Text = lines[row.Line];
-                    }
-                }
-
-                host.Children.Add(new Border
-                {
-                    // R2-2: the diff class owns the line background; the element span keeps
-                    // its left-edge accent and tints only context lines, so it never hides a
-                    // diff class.
-                    Background = omitted ? LineOmittedBrush
-                        : (inSpan && cls == LineClass.Context ? ChunkSpanBrush : LineClassBrush(cls)),
-                    BorderBrush = inSpan ? ChunkSpanEdgeBrush : null,
-                    BorderThickness = inSpan ? new Thickness(2, 0, 0, 0) : new Thickness(0),
-                    MinHeight = 15,
-                    Padding = new Thickness(3, 0, 3, 0),
-                    Child = textBlock,
-                });
-            }
-
-            if (host.Children.Count == 0)
-            {
-                host.Children.Add(new TextBlock
-                {
-                    Text = "(empty)",
-                    FontStyle = FontStyles.Italic,
-                    Foreground = new SolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80)),
-                    Margin = new Thickness(4, 2, 0, 0),
-                });
-            }
-
-            var sv = new ScrollViewer
-            {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Padding = new Thickness(2),
-                Content = host,
-            };
-            sv.ScrollChanged += Pane_ScrollChanged;
-
-            _syncPanes.Add(new SyncPane
-            {
-                Side = pane.Side,
-                Viewer = sv,
-                Host = host,
-                Text = text,
-                RowToLine = rowToLine,
-            });
-
-            // R3-1: the title — the pane's side label, an "(element span tinted)" flag
-            // when the span was located in this file, and a "(reference)" flag on the
-            // pane whose text the lines are diffed against (the item-2b selector).
-            string title = pane.Title
-                           + (hasSpan ? " (element span tinted)" : "")
-                           + (pane.Side == (WholeSide)_referenceSide ? " (reference)" : "");
-
-            var grid = new Grid { Margin = new Thickness(2) };
-            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            var titleBlock = new TextBlock
-            {
-                Text = title,
-                FontSize = 11,
-                FontWeight = FontWeights.Bold,
-                Margin = new Thickness(0, 0, 0, 2),
-            };
-            Grid.SetRow(titleBlock, 0);
-            grid.Children.Add(titleBlock);
-            var frame = new Border
-            {
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0xD0, 0xD0, 0xD0)),
-                BorderThickness = new Thickness(1),
-                Background = Brushes.White,
-                Child = sv,
-            };
-            Grid.SetRow(frame, 1);
-            grid.Children.Add(frame);
-            return grid;
-        }
-
-        // ── R3-1: cross-pane scroll sync (row→line maps) ────────────────────────────
-
-        /// <summary>
-        /// R3-1: the 0-based FILE line at the top of a pane's viewport (walked over the
-        /// host's rows and resolved through the row→line map — the rows may be collapsed
-        /// "… N lines hidden" markers, so a row index is not a line index) — the anchor
-        /// the <see cref="LineDiff.MapLines"/> correspondence map converts into the partner
-        /// pane's target line.
-        /// </summary>
-        private static int TopLineAt(SyncPane pane)
-        {
-            int[] rowToLine = pane.RowToLine;
-            double off = pane.Viewer.VerticalOffset;
-            double acc = 0;
-            int i = 0;
-            foreach (UIElement child in pane.Host.Children)
-            {
-                double h = (child as FrameworkElement) != null ? ((FrameworkElement)child).ActualHeight : 0;
-                if (acc + h > off)
-                {
-                    int line = FirstRealLineAtOrAfter(rowToLine, i);
-                    return line >= 0 ? line : LastRealLine(rowToLine);
-                }
-                acc += h;
-                i++;
-            }
-
-            // The offset is past the last row — anchor on the pane's last real line.
-            int last = LastRealLine(rowToLine);
-            return last >= 0 ? last : 0;
-        }
-
-        /// <summary>
-        /// R3-1: the vertical offset that puts file line <paramref name="line"/> (0-based
-        /// in the pane's own text) at the top — the accumulated height of the rows before
-        /// the first row whose mapped line is >= <paramref name="line"/>. When the pane's
-        /// window sits below the line the accumulated height is the whole pane's — WPF
-        /// clamps the offset to its maximum, so the partner settles at the bottom of its
-        /// window (the requested line is not rendered there).
-        /// </summary>
-        private static double OffsetOfLine(SyncPane pane, int line)
-        {
-            int[] rowToLine = pane.RowToLine;
-            double acc = 0;
-            for (int i = 0; i < rowToLine.Length; i++)
-            {
-                if (rowToLine[i] >= 0 && rowToLine[i] >= line)
-                {
-                    return acc;
-                }
-                UIElement child = pane.Host.Children[i];
-                acc += (child as FrameworkElement) != null ? ((FrameworkElement)child).ActualHeight : 0;
-            }
-            return acc; // past the last row — WPF clamps to the maximum offset
-        }
-
-        /// <summary>R3-1: the first real line (mapped >= 0) at or after row <paramref name="row"/>, or -1.</summary>
-        private static int FirstRealLineAtOrAfter(int[] rowToLine, int row)
-        {
-            for (int i = row; i < rowToLine.Length; i++)
-            {
-                if (rowToLine[i] >= 0)
-                {
-                    return rowToLine[i];
-                }
-            }
-            return -1;
-        }
-
-        /// <summary>R3-1: the pane's last real line (its window's final line), or -1 when it has none.</summary>
-        private static int LastRealLine(int[] rowToLine)
-        {
-            for (int i = rowToLine.Length - 1; i >= 0; i--)
-            {
-                if (rowToLine[i] >= 0)
-                {
-                    return rowToLine[i];
-                }
-            }
-            return -1;
-        }
-
-        /// <summary>
-        /// R3-1: when one pane scrolls, scroll the other pane(s) so the partner line of
-        /// the top visible line (per the <see cref="LineDiff.MapLines"/> map, resolved
-        /// through each pane's row→line maps) reaches its top — keeping the panes aligned
-        /// even when the sides' line counts differ and each pane is windowed around the
-        /// element. <see cref="_syncLock"/> stops the echo: setting a partner's offset
-        /// fires ITS ScrollChanged, which without the guard would map right back and
-        /// oscillate. Single-pane classifications (ADDED / USER_OWNED) bail on the
-        /// <c>Count &lt; 2</c> guard — there is no partner to sync to.
-        /// </summary>
-        private void Pane_ScrollChanged(object sender, ScrollChangedEventArgs e)
-        {
-            if (_syncLock || _syncPanes.Count < 2)
-            {
-                return;
-            }
-
-            ScrollViewer srcViewer = sender as ScrollViewer;
-            int i = srcViewer != null ? _syncPanes.FindIndex(p => p.Viewer == srcViewer) : -1;
-            if (i < 0)
-            {
-                return;
-            }
-
-            int anchor = TopLineAt(_syncPanes[i]);
-
-            _syncLock = true;
-            try
-            {
-                for (int j = 0; j < _syncPanes.Count; j++)
-                {
-                    if (j == i)
-                    {
-                        continue;
-                    }
-                    if (_syncPanes[j].Viewer.ViewportHeight <= 0)
-                    {
-                        continue; // not measured yet — ScrollToVerticalOffset would throw
-                    }
-                    int target = _syncMaps[i * 4 + j][anchor];
-                    _syncPanes[j].Viewer.ScrollToVerticalOffset(OffsetOfLine(_syncPanes[j], target));
-                }
-            }
-            finally
-            {
-                _syncLock = false;
-            }
-        }
-
-        private static List<PaneSpec> PanesFor(ElementDiff entry)
-        {
-            switch (entry.Classification)
-            {
-                case ChunkClassification.UNCHANGED:
-                    return new List<PaneSpec>
-                    {
-                        new PaneSpec("BASE (snapshot)", entry.BaseText, WholeSide.Base),
-                        new PaneSpec("CURRENT (project)", entry.CurrentText, WholeSide.Current),
-                    };
-
-                case ChunkClassification.USER_EDITED:
-                    return new List<PaneSpec>
-                    {
-                        new PaneSpec("BASE (snapshot)", entry.BaseText, WholeSide.Base),
-                        new PaneSpec("CURRENT (your edit)", entry.CurrentText, WholeSide.Current),
-                    };
-
-                case ChunkClassification.GENERATED_UPDATED:
-                case ChunkClassification.CONFLICT:
-                    return new List<PaneSpec>
-                    {
-                        new PaneSpec("BASE (snapshot)", entry.BaseText, WholeSide.Base),
-                        new PaneSpec("CURRENT (project)", entry.CurrentText, WholeSide.Current),
-                        new PaneSpec("NEW (new run)", entry.NewText, WholeSide.New),
-                    };
-
-                case ChunkClassification.ADDED:
-                    return new List<PaneSpec> { new PaneSpec("NEW (added by the new run)", entry.NewText, WholeSide.New) };
-
-                case ChunkClassification.REMOVED:
-                    return new List<PaneSpec>
-                    {
-                        new PaneSpec("BASE (snapshot)", entry.BaseText, WholeSide.Base),
-                        new PaneSpec("CURRENT (project)", entry.CurrentText, WholeSide.Current),
-                    };
-
-                case ChunkClassification.USER_OWNED:
-                    return new List<PaneSpec> { new PaneSpec("CURRENT (user-owned)", entry.CurrentText, WholeSide.Current) };
-
-                default:
-                    return new List<PaneSpec>();
-            }
-        }
-
-        // ── ui-improvement item 2b: reference selector + colored line panes ─────────
-
-        /// <summary>
-        /// R3-1: the text a pane is diffed against, for the selected reference — that
-        /// side's ENTIRE file when the run has one (so a pane's coloring spans the whole
-        /// file, not just the element), otherwise that side's chunk text.
-        /// </summary>
-        private string ReferenceTextFor(ElementDiff entry)
-        {
-            string whole = WholeTextFor((WholeSide)_referenceSide);
-            if (whole != null)
-            {
-                return whole;
-            }
-
-            switch (_referenceSide)
-            {
-                case ReferenceSide.Current:
-                    return entry.CurrentText ?? "";
-                case ReferenceSide.New:
-                    return entry.NewText ?? "";
-                default:
-                    return entry.BaseText ?? "";
-            }
-        }
+        // ── W5.3: reference selector (coloring only — spec §3.4) ───────────────────
 
         /// <summary>
         /// The BASE / CURRENT / NEW selector. The current selection is restored from
@@ -2086,189 +1621,44 @@ namespace SlideCreater
             }
 
             _referenceSide = side;
-            RebuildPaneGrid(_currentEntry);
-        }
 
-        /// <summary>Classification of one rendered line (the item-2b colors).</summary>
-        private enum LineClass
-        {
-            Context,
-            Added,
-            Deleted,
-            Modified,
-            Omitted, // R2-4: a collapsed "N lines hidden" marker, not a real line
-        }
+            ElementDiff entry = _currentEntry;
+            ElementUiState s = StateFor(entry);
+            // The reference changes coloring only — never the hunk list (spec §3.4). But a
+            // user-driven split was made under the old reference snapshot, so it no longer
+            // applies; the per-hunk decisions survive (they are keyed by row span).
+            s.ManualHunks = null;
+            s.ManualRef = null;
+            s.ManualCtx = null;
 
-        /// <summary>
-        /// One line of a rendered pane: the text to show + its classification. For Modified
-        /// lines, <see cref="RefText"/> carries the paired reference line (R2-2) so the
-        /// renderer can compute the character-level diff and tint only the changed region.
-        /// </summary>
-        private class PaneLine
-        {
-            public string Text;
-            public LineClass Cls;
-            public string RefText; // R2-2: the paired reference line (Modified lines only)
+            RerenderViewer(entry); // grid + cards — a card's hdiff lines are ref-dependent
         }
 
         /// <summary>
-        /// R3-1: one rendered row of a pane window — either a real line (<see cref="Line"/>
-        /// is its 0-based index in the pane's text) or a collapsed omitted stretch
-        /// (<see cref="Line"/> is -1 and <see cref="Hidden"/> counts the lines it stands in
-        /// for). The row list is what <see cref="MakePane"/> renders and what the
-        /// <see cref="SyncPane.RowToLine"/> sync map is built from.
+        /// W5.3: the toolbar "changed chars" toggle — flips the intra-line character marks on/off
+        /// and re-renders the whole panes zone so the button label updates with the grid.
         /// </summary>
-        private class PaneRow
+        private void CharMarksToggle_Click(object sender, RoutedEventArgs e)
         {
-            public int Line;   // 0-based line index, or -1 for an omitted marker row
-            public int Hidden; // omitted lines the marker stands in for (marker rows only)
+            _charMarks = !_charMarks;
+            RebuildPanesZone(_currentEntry);
         }
-
-        // R2-2 rework: strong KDiff3-like palette (replacing the pale #E6FFCC / #FFC8C8) —
-        // Added = strong green, Deleted = strong red, Modified = strong amber, with the
-        // changed characters inside a Modified line tinted a darker accent (green when the
-        // pane is newer than the reference, red when older).
-        // R3-5: the five DIFF colors are instance fields (not static) so one diff window can
-        // tune them via its "Colors…" picker without bleeding into another window — the
-        // defaults below are the R2-2 palette and the picker's "Reset to defaults" target.
-        // The brushes are deliberately not frozen: the picker reassigns their Color.
-        private static readonly Color LineAddedDefault = Color.FromRgb(0x66, 0xE2, 0x66);
-        private static readonly Color LineModifiedDefault = Color.FromRgb(0xFF, 0xD2, 0x4D);
-        private static readonly Color LineRemovedDefault = Color.FromRgb(0xF2, 0x6B, 0x6B);
-        private static readonly Color AddedCharDefault = Color.FromRgb(0x1E, 0x9E, 0x1E);
-        private static readonly Color DeletedCharDefault = Color.FromRgb(0xC2, 0x2B, 0x2B);
-        private readonly SolidColorBrush LineAddedBrush = new SolidColorBrush(LineAddedDefault);
-        private readonly SolidColorBrush LineDeletedBrush = new SolidColorBrush(LineRemovedDefault);
-        private readonly SolidColorBrush LineModifiedBrush = new SolidColorBrush(LineModifiedDefault);
-        private readonly SolidColorBrush AddedCharBrush = new SolidColorBrush(AddedCharDefault);
-        private readonly SolidColorBrush DeletedCharBrush = new SolidColorBrush(DeletedCharDefault);
-        private static readonly Brush LineOmittedBrush = new SolidColorBrush(Color.FromRgb(0xF4, 0xF4, 0xF4));
-        private static readonly Brush OmittedMarkerBrush = new SolidColorBrush(Color.FromRgb(0x90, 0x90, 0x90));
-
-        // R2-4 (R3-1: all panes): the pane tints the SELECTED ELEMENT's span (its marker
-        // range in that file) amber — deliberately distinct from the add-green / delete-red
-        // diff tints so it reads as "this is where the element is", not "this line changed".
-        private static readonly Brush ChunkSpanBrush = new SolidColorBrush(Color.FromRgb(0xFF, 0xF1, 0xB8));
-        private static readonly Brush ChunkSpanEdgeBrush = new SolidColorBrush(Color.FromRgb(0xE0, 0xB8, 0x4F));
 
         /// <summary>
-        /// ui-improvement item 2b + R2-2 rework: renders <paramref name="pane"/> as the line
-        /// diff against <paramref name="reference"/>. Context lines are the pane's own lines
-        /// (plain). Within each change run the i-th reference line pairs with the i-th pane
-        /// line → Modified (showing the pane text; the paired reference line travels along as
-        /// <see cref="PaneLine.RefText"/> so only the changed characters get tinted); unpaired
-        /// lines are classified DIRECTION-AWARE (R2-2, ordinal rule — BASE = 0, CURRENT = 1,
-        /// NEW = 2): a pane-only line is Added when the pane is newer than the reference
-        /// (<paramref name="paneOrdinal"/> &gt; <paramref name="referenceOrdinal"/>) and Removed
-        /// when older; a reference-only line is the opposite. This fixes the pre-rework case
-        /// where a pane older than the reference still showed its extra lines green (as if
-        /// added). When <paramref name="includeReferenceOnly"/> is false the reference-only
-        /// lines are skipped entirely — the R3-1 panes (always whole-file) use that to stay
-        /// strictly 1:1 with their own file (a line index is a file-line index, which the
-        /// windowing and the scroll-sync row maps rely on).
-        /// <see cref="LineDiff"/> is a pure engine utility, so running it here keeps the engine
-        /// free of any UI concern. Context 0 makes every hunk a maximal change run (no context
-        /// padding), so all lines outside runs are context and pairing stays local per run.
+        /// W5.3: the toolbar "modified" hue toggle — switches the modified family between purple
+        /// (default) and blue, re-rendering the whole panes zone so the line backgrounds, the
+        /// character marks, the legend swatch and the button label all follow.
         /// </summary>
-        private static List<PaneLine> MergedAgainstReference(string reference, string pane,
-            int paneOrdinal, int referenceOrdinal, bool includeReferenceOnly)
+        private void HueToggle_Click(object sender, RoutedEventArgs e)
         {
-            string[] r = SplitLines(reference);
-            string[] p = SplitLines(pane);
-            var hunks = LineDiff.Diff(reference, pane, 0);
-
-            LineClass paneOnlyCls = paneOrdinal > referenceOrdinal ? LineClass.Added : LineClass.Deleted;
-            LineClass refOnlyCls = referenceOrdinal > paneOrdinal ? LineClass.Added : LineClass.Deleted;
-
-            var lines = new List<PaneLine>();
-            int ri = 0, pi = 0;
-            foreach (Hunk h in hunks)
-            {
-                int rStart = h.CurrentStartLine > 0 ? h.CurrentStartLine - 1 : -1;
-                int pStart = h.NewStartLine > 0 ? h.NewStartLine - 1 : -1;
-
-                // Context before this run: the lines both sides shared since the last run.
-                // (A run present on one side only still advances both cursors by its
-                // context, since context lines exist on both sides.)
-                int ctx = 0;
-                if (rStart >= 0 && pStart >= 0)
-                {
-                    ctx = Math.Min(rStart - ri, pStart - pi);
-                }
-                else if (rStart >= 0)
-                {
-                    ctx = rStart - ri;
-                }
-                else if (pStart >= 0)
-                {
-                    ctx = pStart - pi;
-                }
-                if (ctx < 0)
-                {
-                    ctx = 0;
-                }
-
-                for (int i = 0; i < ctx; i++)
-                {
-                    lines.Add(new PaneLine { Text = SafeLine(p, pi + i), Cls = LineClass.Context });
-                }
-
-                ri += ctx;
-                pi += ctx;
-
-                int paired = Math.Min(h.CurrentLineCount, h.NewLineCount);
-                for (int i = 0; i < paired; i++)
-                {
-                    // R2-2: carry the paired reference line for the character-level diff.
-                    lines.Add(new PaneLine
-                    {
-                        Text = SafeLine(p, pi + i),
-                        Cls = LineClass.Modified,
-                        RefText = SafeLine(r, ri + i),
-                    });
-                }
-                // R2-2: direction-aware — the pane-only lines are Added when the pane is
-                // newer than the reference, Removed when older.
-                for (int i = paired; i < h.NewLineCount; i++)
-                {
-                    lines.Add(new PaneLine { Text = SafeLine(p, pi + i), Cls = paneOnlyCls });
-                }
-                // Reference-only lines are the opposite; in 1:1 mode (the R3-1 panes) they
-                // are skipped so the pane keeps exactly its own lines.
-                if (includeReferenceOnly)
-                {
-                    for (int i = paired; i < h.CurrentLineCount; i++)
-                    {
-                        lines.Add(new PaneLine { Text = SafeLine(r, ri + i), Cls = refOnlyCls });
-                    }
-                }
-
-                ri += h.CurrentLineCount;
-                pi += h.NewLineCount;
-            }
-
-            int tail = Math.Min(r.Length - ri, p.Length - pi);
-            for (int i = 0; i < tail; i++)
-            {
-                lines.Add(new PaneLine { Text = SafeLine(p, pi + i), Cls = LineClass.Context });
-            }
-
-            // Defensive: a consistent diff never leaves leftovers after the last hunk, but
-            // show any rather than dropping them (classified like the in-run unpaired lines).
-            for (int i = pi + tail; i < p.Length; i++)
-            {
-                lines.Add(new PaneLine { Text = p[i], Cls = paneOnlyCls });
-            }
-            if (includeReferenceOnly)
-            {
-                for (int i = ri + tail; i < r.Length; i++)
-                {
-                    lines.Add(new PaneLine { Text = r[i], Cls = refOnlyCls });
-                }
-            }
-
-            return lines;
+            _modifiedHueBlue = !_modifiedHueBlue;
+            RebuildPanesZone(_currentEntry);
         }
+
+        // W5.3: the Style B palette (the tunable line-background brushes + all locked values)
+        // lives in LSBReImportDiffUI.ThreeWay.cs — the "Colors…" picker below tunes exactly the
+        // three line backgrounds; the character marks and edges stay at their locked values,
+        // and the modified family has two hues (purple default / blue toggle).
 
         /// <summary>
         /// Mirrors <c>LineDiff.SplitLines</c> (CRLF/LF/CR each one terminator; null/empty text →
@@ -2284,71 +1674,7 @@ namespace SlideCreater
             return idx >= 0 && idx < lines.Length ? lines[idx] : "";
         }
 
-        /// <summary>
-        /// R2-2 rework: appends <paramref name="newText"/> (the pane line) to the TextBlock
-        /// as Runs — unchanged characters plain, each changed region of the pane line (the
-        /// NEW side of the pure engine <see cref="CharDiff"/> paired diff against the paired
-        /// reference line <paramref name="oldText"/>) tinted a darker accent: green
-        /// (<see cref="AddedCharBrush"/>) when <paramref name="paneNewer"/> — the pane's
-        /// changed characters are what was ADDED vs the reference — and red
-        /// (<see cref="DeletedCharBrush"/>) when the pane is older — they are what was
-        /// REMOVED going to the newer reference. A region covering the whole line reads
-        /// exactly like an Added / Deleted line, which is the right signal (the line was
-        /// fully rewritten). R3-5: an instance method — it reads the per-window (tunable)
-        /// character-accent brushes.
-        /// </summary>
-        private void AppendCharHighlightedRuns(TextBlock target, string oldText, string newText, bool paneNewer)
-        {
-            if (newText.Length == 0)
-            {
-                return;
-            }
-
-            List<CharDiff.CharRange> ranges = CharDiff.ChangedRegionsPaired(oldText, newText).newRanges;
-            Brush accent = paneNewer ? AddedCharBrush : DeletedCharBrush;
-            int pos = 0;
-            foreach (CharDiff.CharRange r in ranges)
-            {
-                if (r.Start > pos)
-                {
-                    target.Inlines.Add(new Run(newText.Substring(pos, r.Start - pos)));
-                }
-
-                target.Inlines.Add(new Run(newText.Substring(r.Start, r.Length))
-                {
-                    Background = accent,
-                });
-                pos = r.Start + r.Length;
-            }
-
-            if (pos < newText.Length)
-            {
-                target.Inlines.Add(new Run(newText.Substring(pos)));
-            }
-        }
-
-        /// <summary>
-        /// The line background for a <see cref="LineClass"/>. R3-5: an instance method — it
-        /// reads the per-window (tunable) diff-color brushes.
-        /// </summary>
-        private Brush LineClassBrush(LineClass cls)
-        {
-            switch (cls)
-            {
-                case LineClass.Added:
-                    return LineAddedBrush;
-                case LineClass.Deleted:
-                    return LineDeletedBrush;
-                case LineClass.Omitted:
-                    return LineOmittedBrush;
-                case LineClass.Modified:
-                    return LineModifiedBrush; // R2-2: strong amber (KDiff3-like)
-                default:
-                    return Brushes.Transparent;
-            }
-        }
-
-        // ── R3-5: diff-color picker ──────────────────────────────────────────────
+        // ── R3-5: diff-color picker (W5.3: tunes the Style B line backgrounds) ───────
 
         /// <summary>
         /// R3-5: the header "Colors…" button. One picker at a time: a live picker is
@@ -2370,15 +1696,16 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// R3-5: the non-modal diff-color picker (house style: <c>Owner = this</c>, one at a
-        /// time). Three rows — Added / Modified / Removed — each a swatch (click = focus and
-        /// select the hex box) and a hex box taking <c>#RRGGBB</c>. <c>Apply</c> validates all
-        /// three boxes FIRST (invalid input stays quiet — the picker just stays open, nothing
-        /// half-applied), then sets the three line brushes and the two character accents (the
-        /// added hue → <see cref="AddedCharBrush"/>, the removed hue →
-        /// <see cref="DeletedCharBrush"/>) and re-renders the pane grid in place — the same
-        /// pattern as <c>PaneContextStep_Click</c>. <c>Reset to defaults</c> applies all five
-        /// defaults, re-renders, and closes. No persistence in v1 — the caption says so.
+        /// R3-5 (W5.3): the non-modal diff-color picker (house style: <c>Owner = this</c>, one
+        /// at a time). Three rows — Added / Modified / Removed — each a swatch (click = focus
+        /// and select the hex box) and a hex box taking <c>#RRGGBB</c>. The Modified row tunes
+        /// whichever modified hue is active (purple by default, blue when toggled).
+        /// <c>Apply</c> validates all three boxes FIRST (invalid input stays quiet — the picker
+        /// just stays open, nothing half-applied), then sets the three line-background brushes
+        /// and re-renders the whole panes zone in place. The character marks and edges stay at
+        /// their locked values. <c>Reset to defaults</c> applies all three defaults (the
+        /// modified default of the active hue), re-renders, and closes. No persistence in v1 —
+        /// the caption says so.
         /// </summary>
         private Window MakeColorPicker()
         {
@@ -2409,7 +1736,7 @@ namespace SlideCreater
 
             var caption = new TextBlock
             {
-                Text = "Tints the pane lines and the changed characters inside Modified lines. Not persisted — the palette resets when this window closes.",
+                Text = "Tints the three diff line backgrounds (the modified row tunes whichever hue is active). The character marks and edges stay at their locked values. Not persisted — the palette resets when this window closes.",
                 FontSize = 11,
                 TextWrapping = TextWrapping.Wrap,
                 Foreground = new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60)),
@@ -2420,8 +1747,8 @@ namespace SlideCreater
 
             int row = 1;
             var addedHex = MakeColorRow(grid, row++, "Added", LineAddedBrush);
-            var modifiedHex = MakeColorRow(grid, row++, "Modified", LineModifiedBrush);
-            var removedHex = MakeColorRow(grid, row++, "Removed", LineDeletedBrush);
+            var modifiedHex = MakeColorRow(grid, row++, "Modified", ActiveModLineBrush);
+            var removedHex = MakeColorRow(grid, row++, "Removed", LineRemovedBrush);
 
             var buttons = new StackPanel
             {
@@ -2437,7 +1764,11 @@ namespace SlideCreater
             };
             reset.Click += (s, e) =>
             {
-                ApplyDiffColors(LineAddedDefault, LineModifiedDefault, LineRemovedDefault);
+                // The modified default is the one of the ACTIVE hue — resetting while blue is
+                // on restores the blue family's default, not the purple one.
+                ApplyDiffColors(LineAddedDefault,
+                    _modifiedHueBlue ? LineModifiedBlueDefault : LineModifiedPurpleDefault,
+                    LineRemovedDefault);
                 win.Close();
             };
             var apply = new Button
@@ -2567,204 +1898,16 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// R3-5: applies the chosen palette — the three line brushes and the two character
-        /// accents (added hue → <see cref="AddedCharBrush"/>, removed hue →
-        /// <see cref="DeletedCharBrush"/>), then re-renders the pane grid in place.
+        /// R3-5 (W5.3): applies the chosen palette — the three line-background brushes (the
+        /// modified one written to whichever hue is active), then re-renders the whole panes
+        /// zone in place so the viewer and its legend update together.
         /// </summary>
         private void ApplyDiffColors(Color added, Color modified, Color removed)
         {
             LineAddedBrush.Color = added;
-            LineModifiedBrush.Color = modified;
-            LineDeletedBrush.Color = removed;
-            AddedCharBrush.Color = added;
-            DeletedCharBrush.Color = removed;
-            RebuildPaneGrid(_currentEntry);
-        }
-
-        // ── R3-1: pane windowing (span-anchored, R2-4 stepper) ────────────────────
-
-        /// <summary>R3-1: the "N lines hidden" marker text (reads as a hint, not a line).</summary>
-        private static string OmittedText(int hidden)
-        {
-            return "… " + hidden + (hidden == 1 ? " line" : " lines") + " hidden — click +10 to reveal";
-        }
-
-        /// <summary>
-        /// R3-1: appends one omitted-stretch marker row for <paramref name="count"/>
-        /// collapsed lines (skipped when 0).
-        /// </summary>
-        private static void AppendOmittedMarker(List<PaneRow> result, int count)
-        {
-            if (count > 0)
-            {
-                result.Add(new PaneRow { Line = -1, Hidden = count });
-            }
-        }
-
-        /// <summary>
-        /// R3-1: the primary window — the lines around the element span
-        /// [<paramref name="start1"/>, <paramref name="end1"/>] (1-based, clamped into
-        /// the file) with <paramref name="context"/> lines either side (clamped at the
-        /// file edges); each omitted stretch collapses to one marker row carrying its
-        /// hidden count. Pure function of the line array — no engine involvement.
-        /// </summary>
-        private static List<PaneRow> SpanWindowRows(string[] lines, int start1, int end1, int context)
-        {
-            int n = lines.Length;
-            if (n == 0)
-            {
-                return new List<PaneRow>();
-            }
-
-            if (context < 0)
-            {
-                context = 0;
-            }
-
-            int start = Math.Max(1, start1);
-            int end = end1 < start ? start : Math.Min(n, end1);
-            int lo = Math.Max(1, start - context);
-            int hi = Math.Min(n, end + context);
-
-            var result = new List<PaneRow>(hi - lo + 2);
-            AppendOmittedMarker(result, lo - 1); // lines above the window
-            for (int i = lo; i <= hi; i++)
-            {
-                result.Add(new PaneRow { Line = i - 1 });
-            }
-            AppendOmittedMarker(result, n - hi); // lines below the window
-            return result;
-        }
-
-        /// <summary>
-        /// R3-1: the FALLBACK window (a side where the element's span can't be located) —
-        /// the old R2-4 change-run windowing ported onto the full line array: every
-        /// Added/Deleted/Modified line (per <paramref name="classes"/>) is kept, plus
-        /// <paramref name="context"/> context lines either side; each omitted stretch
-        /// collapses to a marker row. <c>null</c> classes (the pane isn't colorable) or a
-        /// pane with no change lines at all → the whole file (nothing to focus the window
-        /// on). Pure function of the line array — no engine involvement.
-        /// </summary>
-        private static List<PaneRow> ChangeRunWindowRows(string[] lines, IReadOnlyList<PaneLine> classes, int context)
-        {
-            int n = lines.Length;
-            if (n == 0)
-            {
-                return new List<PaneRow>();
-            }
-
-            if (context < 0)
-            {
-                context = 0;
-            }
-
-            bool[] keep = new bool[n];
-            bool anyChange = false;
-            if (classes != null)
-            {
-                for (int i = 0; i < n && i < classes.Count; i++)
-                {
-                    if (classes[i].Cls == LineClass.Context)
-                    {
-                        continue;
-                    }
-
-                    anyChange = true;
-                    int lo = i > context ? i - context : 0;
-                    int hi = i + context < n - 1 ? i + context : n - 1;
-                    for (int j = lo; j <= hi; j++)
-                    {
-                        keep[j] = true;
-                    }
-                }
-            }
-
-            if (!anyChange)
-            {
-                var whole = new List<PaneRow>(n);
-                for (int i = 0; i < n; i++)
-                {
-                    whole.Add(new PaneRow { Line = i });
-                }
-                return whole; // no changes: show the whole file
-            }
-
-            var result = new List<PaneRow>(n);
-            int cursor = 0;
-            while (cursor < n)
-            {
-                if (keep[cursor])
-                {
-                    result.Add(new PaneRow { Line = cursor });
-                    cursor++;
-                    continue;
-                }
-
-                int end = cursor;
-                while (end < n && !keep[end])
-                {
-                    end++;
-                }
-                result.Add(new PaneRow { Line = -1, Hidden = end - cursor });
-                cursor = end;
-            }
-            return result;
-        }
-
-        /// <summary>R2-4: one of the "-10" / "+10" pane-context buttons (Tag = the step).</summary>
-        private Button MakeContextStepButton(string text, int step)
-        {
-            var btn = new Button
-            {
-                Content = text,
-                FontSize = 11,
-                Padding = new Thickness(6, 1, 6, 1),
-                Margin = new Thickness(4, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Tag = step.ToString(CultureInfo.InvariantCulture),
-            };
-            btn.Click += PaneContextStep_Click;
-            return btn;
-        }
-
-        /// <summary>
-        /// R3-1 (stepper carried over from R2-4): steps the pane context by ±10 (floor 0)
-        /// and re-renders the pane grid in place — extending or shrinking the window around
-        /// each pane's element span (clamped at the file edges). The header row (and its
-        /// label) persists across the rebuild, and no decision state is touched —
-        /// deliberately NOT the item-2a hunk-context combo, which re-diffs the CONFLICT
-        /// element and resets its decisions.
-        /// </summary>
-        private void PaneContextStep_Click(object sender, RoutedEventArgs e)
-        {
-            var btn = sender as Button;
-            if (btn == null || _currentEntry == null)
-            {
-                return;
-            }
-
-            int step;
-            if (!int.TryParse(btn.Tag as string, NumberStyles.Integer, CultureInfo.InvariantCulture, out step))
-            {
-                return;
-            }
-
-            int next = _paneContext + step;
-            if (next < 0)
-            {
-                next = 0;
-            }
-            if (next == _paneContext)
-            {
-                return;
-            }
-
-            _paneContext = next;
-            if (_paneContextLabel != null)
-            {
-                _paneContextLabel.Text = next.ToString(CultureInfo.InvariantCulture);
-            }
-            RebuildPaneGrid(_currentEntry);
+            ActiveModLineBrush.Color = modified;
+            LineRemovedBrush.Color = removed;
+            RebuildPanesZone(_currentEntry);
         }
 
         private static TextBox MakeReadOnlyPane(string text, double height)
@@ -2806,41 +1949,16 @@ namespace SlideCreater
 
         private void BuildConflictControls(ElementDiff entry, ElementUiState s)
         {
-            // ui-improvement item 2a: the displayed hunks honor the selected context window
-            // (default 3 = the engine's own hunks; see MakeContextCombo).
-            List<Hunk> hunks = ActiveHunks(entry, s);
-            ComboBox contextCombo = MakeContextCombo();
+            // W5.3 (round 4): the per-(sub-)hunk decision cards live in diffExtrasHost after
+            // the note — one card per effective 3-way hunk, in hunk order; RebuildHunkCards
+            // fills them alongside the viewer and re-fills them on every viewer re-render.
+            diffExtrasHost.Children.Add(MakeDetailNote(
+                "Per-hunk decisions — tick \"adopt NEW for this hunk\" on each hunk you want from the new run. " +
+                "All on → Adopt NEW · all off → Keep Current · mixed → Hand-merge (pre-filled below)."));
 
-            if (hunks.Count > 0)
-            {
-                AddDetailSection(
-                    "Per-hunk decisions",
-                    "Tick \"adopt NEW\" on each hunk you want to take from the new run. " +
-                    "All on → Adopt NEW · all off → Keep Current · mixed → Hand-merge (pre-filled below). " +
-                    "Context = the lines shown around each change; changing it re-diffs this element " +
-                    "and resets its decisions (higher context merges closer changes into fewer hunks).",
-                    contextCombo);
-
-                foreach (Hunk hunk in hunks)
-                {
-                    _hunkCheckboxes.Add(MakeHunkCard(entry, s, hunk));
-                }
-
-                // Reflect the stored state (the checkboxes were just built with their defaults).
-                _suppressHunkEvents = true;
-                for (int i = 0; i < _hunkCheckboxes.Count && i < s.HunkAdopt.Length; i++)
-                {
-                    _hunkCheckboxes[i].IsChecked = s.HunkAdopt[i];
-                }
-                _suppressHunkEvents = false;
-            }
-            else
-            {
-                AddDetailSection(
-                    "Per-hunk decisions",
-                    "No hunk data for this element — choose a whole-body decision below.",
-                    contextCombo);
-            }
+            _hunkCardsHost = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
+            diffExtrasHost.Children.Add(_hunkCardsHost);
+            RebuildHunkCards(entry, s);
 
             // S4: the decision bar — [Adopt NEW] [Keep current] [Hand-merge…] plus the R2-6
             // "Remove from project" checkbox (a user-edited element the new service dropped
@@ -2875,85 +1993,28 @@ namespace SlideCreater
             _handMergePanel.Visibility = s.Mode == DecisionMode.HandMerged ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        private CheckBox MakeHunkCard(ElementDiff entry, ElementUiState s, Hunk hunk)
+        /// <summary>
+        /// W5.3 (round 4): one decision card was toggled — writes the element's stored
+        /// decision for that hunk's row span (<see cref="ElementUiState.HunkDecisions"/>),
+        /// re-syncs the derived state, and re-derives the whole-element mode from the
+        /// all/mixed/none mapping (all on → Adopt NEW · mixed → Hand-merge · none → Keep
+        /// Current). The guard bails on programmatic checkbox sets (<see cref=
+        /// "_suppressHunkEvents"/>) and on stale cards whose element is no longer current.
+        /// </summary>
+        private void OnHunkToggled(ElementDiff entry, ElementUiState s, string key, bool adopt)
         {
-            var card = new Border
-            {
-                Background = new SolidColorBrush(Color.FromRgb(0xFB, 0xFB, 0xFB)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0xC8, 0xC8, 0xC8)),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(3),
-                Padding = new Thickness(8),
-                Margin = new Thickness(0, 0, 0, 6),
-            };
-
-            var cb = new CheckBox
-            {
-                Content = "adopt NEW",
-                IsChecked = false,
-                FontSize = 11,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 8, 0),
-            };
-            cb.Checked += delegate { OnHunkToggled(entry, s); };
-            cb.Unchecked += delegate { OnHunkToggled(entry, s); };
-
-            var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
-            header.Children.Add(cb);
-            header.Children.Add(new TextBlock
-            {
-                Text = HunkRangeLabel(hunk),
-                FontSize = 11,
-                FontWeight = FontWeights.Bold,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
-            });
-
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            var left = new StackPanel();
-            left.Children.Add(MakeReadOnlyPane(hunk.CurrentText, 120));
-            Grid.SetColumn(left, 0);
-            grid.Children.Add(left);
-
-            var right = new StackPanel { Margin = new Thickness(6, 0, 0, 0) };
-            right.Children.Add(MakeReadOnlyPane(hunk.NewText, 120));
-            Grid.SetColumn(right, 1);
-            grid.Children.Add(right);
-
-            var stack = new StackPanel();
-            stack.Children.Add(header);
-            stack.Children.Add(grid);
-            card.Child = stack;
-            diffExtrasHost.Children.Add(card);
-
-            return cb;
-        }
-
-        private static string HunkRangeLabel(Hunk hunk)
-        {
-            string cur = hunk.CurrentStartLine == 0
-                ? "CURRENT: (insertion — not present)"
-                : "CURRENT lines " + hunk.CurrentStartLine + "–" + (hunk.CurrentStartLine + hunk.CurrentLineCount - 1);
-            string nev = hunk.NewStartLine == 0
-                ? "NEW: (deletion — not present)"
-                : "NEW lines " + hunk.NewStartLine + "–" + (hunk.NewStartLine + hunk.NewLineCount - 1);
-            return cur + "   ·   " + nev;
-        }
-
-        private void OnHunkToggled(ElementDiff entry, ElementUiState s)
-        {
-            if (_suppressHunkEvents || _hunkCheckboxes.Count == 0)
+            if (_suppressHunkEvents || _currentEntry != entry)
             {
                 return;
             }
 
-            for (int i = 0; i < _hunkCheckboxes.Count; i++)
+            if (s.HunkDecisions == null)
             {
-                s.HunkAdopt[i] = _hunkCheckboxes[i].IsChecked == true;
+                s.HunkDecisions = new Dictionary<string, bool>();
             }
+            s.HunkDecisions[key] = adopt;
+
+            SyncHunkState(entry, s); // HunkAdopt + the 2-way Hunks from the stored decisions
 
             bool allAdopt = true;
             bool anyAdopt = false;
@@ -2975,12 +2036,12 @@ namespace SlideCreater
             SetMode(entry, s, mode, prefillHandEdit: mode == DecisionMode.HandMerged);
         }
 
-        // ── ui-improvement item 2a: context-window combo ─────────────────────
+        // ── W5.3: context-window combo (viewer toolbar) ────────────────────────
 
         /// <summary>
-        /// Builds the "context lines" combo (3 / 10 / 50 / All) for the CONFLICT sections.
-        /// The current selection is restored from <see cref="_contextLines"/>; the handler is
-        /// wired AFTER the selection so the restore cannot re-enter (and
+        /// Builds the "context ±" combo (3 / 5 / 10 / All) for the viewer toolbar. The current
+        /// selection is restored from <see cref="_contextLines"/>; the handler is wired AFTER
+        /// the selection so the restore cannot re-enter (and
         /// <see cref="_suppressContextEvent"/> guards the rebuild path anyway).
         /// </summary>
         private ComboBox MakeContextCombo()
@@ -2993,7 +2054,7 @@ namespace SlideCreater
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            foreach (string item in new[] { "3", "10", "50", "All" })
+            foreach (string item in new[] { "3", "5", "10", "All" })
             {
                 combo.Items.Add(item);
             }
@@ -3007,12 +2068,15 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// Re-diffs the current CONFLICT element with the picked context window and resets its
-        /// decisions (documented choice, R19): the context window changes the hunk boundaries —
-        /// close changes merge at higher context — so the stored <c>HunkAdopt</c> positions no
-        /// longer map onto the displayed hunks. The state goes back to Auto (the decision label
-        /// and the checkboxes visibly re-render), and the hand-merge prefill is re-derived from
-        /// the *displayed* hunks the next time it is requested.
+        /// Re-runs the hunk grouping with the picked context window and rebuilds the detail.
+        /// The user-driven splits were made under the old (reference, context) snapshot, so they
+        /// are invalidated — but the per-hunk decisions SURVIVE: they are keyed by row span, not
+        /// position, so a span that still exists keeps its decision (the mock's behavior). The
+        /// hand-merge prefill was composed from the old hunks, so it is dropped and re-composed
+        /// the next time Hand-merge is requested. Finally, when the user has made at least one
+        /// explicit decision, the element mode is re-derived from the surviving decisions (all →
+        /// Adopt NEW · mixed → Hand-merge · none → Keep Current); a fresh element stays Auto
+        /// ("none yet").
         /// </summary>
         private void ContextCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
@@ -3048,25 +2112,54 @@ namespace SlideCreater
             ElementDiff entry = _currentEntry;
             ElementUiState s = StateFor(entry);
 
-            List<Hunk> hunks = ctx == LineDiff.DefaultContext
-                ? EffectiveHunks(entry)
-                : LineDiff.Diff(entry.CurrentText ?? "", entry.NewText ?? "", ctx);
-
-            // Reset: Auto + fresh (all-off) hunk state, sized to the NEW hunk list.
-            s.Hunks = ctx == LineDiff.DefaultContext ? null : hunks;
-            s.Mode = DecisionMode.Auto;
+            // The context changes hunk boundaries — invalidate the user-driven splits (they were
+            // made under the old snapshot). Decisions survive (keyed by row span), but the
+            // hand-merge prefill was composed from the old hunks.
+            s.ManualHunks = null;
+            s.ManualRef = null;
+            s.ManualCtx = null;
             s.HandEdit = null;
-            s.HunkAdopt = new bool[hunks.Count];
 
             _suppressContextEvent = true;
             BuildDetail(entry);
             _suppressContextEvent = false;
+
+            // Re-derive the element mode from the surviving decisions (the mock re-derives on
+            // every render) — only when the user has made at least one explicit decision.
+            if (s.HunkDecisions != null && s.HunkDecisions.Count > 0)
+            {
+                bool all = true;
+                bool any = false;
+                foreach (bool b in s.HunkAdopt)
+                {
+                    if (b)
+                    {
+                        any = true;
+                    }
+                    else
+                    {
+                        all = false;
+                    }
+                }
+
+                DecisionMode m = all ? DecisionMode.AdoptNew : any ? DecisionMode.HandMerged : DecisionMode.KeepCurrent;
+                SetMode(entry, s, m, prefillHandEdit: m == DecisionMode.HandMerged);
+            }
         }
 
         // ── W5.3: GENERATED_UPDATED controls ──────────────────────────────────
 
         private void BuildGeneratedControls(ElementDiff entry, ElementUiState s)
         {
+            // W5.3 (round 4): per-(sub-)hunk decision cards for GENERATED_UPDATED too — adopt NEW
+            // is the default per hunk; unticking a hunk keeps its current text (mixed → Hand-merge).
+            diffExtrasHost.Children.Add(MakeDetailNote(
+                "Per-hunk decisions — the new run's changes are adopted by default. Untick a hunk to keep its current text."));
+
+            _hunkCardsHost = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
+            diffExtrasHost.Children.Add(_hunkCardsHost);
+            RebuildHunkCards(entry, s);
+
             // S4: [Adopt NEW] [Keep current] [Hand-merge…] in the decision bar; the hand-merge
             // editor (pre-filled with NEW on demand) lives in the Diff tab.
             var row = new StackPanel
@@ -3226,15 +2319,31 @@ namespace SlideCreater
             {
                 bool allAdopt = mode == DecisionMode.AdoptNew;
                 _suppressHunkEvents = true;
-                for (int i = 0; i < _hunkCheckboxes.Count; i++)
+                try
                 {
-                    _hunkCheckboxes[i].IsChecked = allAdopt;
+                    for (int i = 0; i < _hunkCheckboxes.Count; i++)
+                    {
+                        _hunkCheckboxes[i].IsChecked = allAdopt;
+                    }
+
+                    // The whole-element choice becomes an explicit decision on EVERY effective hunk —
+                    // so the mode survives a later re-grouping (context change) and can be restored.
+                    List<ThreeWayHunk> eff = EffectiveHunks(entry, s);
+                    if (s.HunkDecisions == null)
+                    {
+                        s.HunkDecisions = new Dictionary<string, bool>();
+                    }
+                    for (int i = 0; i < eff.Count; i++)
+                    {
+                        s.HunkDecisions[HunkKey(eff[i])] = allAdopt;
+                    }
                 }
-                for (int i = 0; i < s.HunkAdopt.Length; i++)
+                finally
                 {
-                    s.HunkAdopt[i] = allAdopt;
+                    _suppressHunkEvents = false;
                 }
-                _suppressHunkEvents = false;
+
+                SyncHunkState(entry, s); // HunkAdopt + the 2-way Hunks from the decisions just written
 
                 if (_handMergePanel != null)
                 {
@@ -4754,7 +3863,8 @@ namespace SlideCreater
             }
 
             s = new ElementUiState();
-            s.HunkAdopt = new bool[EffectiveHunks(entry).Count];
+            // W5.3: HunkAdopt is sized by SyncHunkState (from the effective 3-way hunk list),
+            // not here — the old default-context sizing went with the 2-way re-diff.
             // R2-6: REMOVE is the default only for unedited dropped elements (REMOVED);
             // a user-edited dropped element is a CONFLICT and keeps its KeepCurrent default.
             s.RemoveFromProject = entry.Classification == ChunkClassification.REMOVED;
@@ -4762,7 +3872,13 @@ namespace SlideCreater
             return s;
         }
 
-        private static List<Hunk> EffectiveHunks(ElementDiff entry)
+        /// <summary>
+        /// W5.3: the fallback 2-way hunk list for an element with no derived list — the old
+        /// default-context behavior (the engine's stored hunks, or one pseudo-hunk over the whole
+        /// body when the texts differ). Only reached through <see cref="ActiveHunks"/> when a
+        /// state carries none.
+        /// </summary>
+        private static List<Hunk> FallbackTwoWayHunks(ElementDiff entry)
         {
             if (entry.Hunks != null && entry.Hunks.Count > 0)
             {
@@ -4792,14 +3908,14 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// The hunks the detail pane currently shows (ui-improvement item 2a): the
-        /// context re-diff stored in <see cref="ElementUiState.Hunks"/> when the user picked
-        /// a non-default window, otherwise the engine's default-context hunks
-        /// (<see cref="EffectiveHunks"/>).
+        /// The 2-way hunks the detail pane currently shows: the list derived from the effective
+        /// 3-way hunks in <see cref="ElementUiState.Hunks"/> (synced by SyncHunkState on every
+        /// BuildDetail / viewer re-render), falling back to <see cref="FallbackTwoWayHunks"/>
+        /// when a state carries none.
         /// </summary>
         private static List<Hunk> ActiveHunks(ElementDiff entry, ElementUiState s)
         {
-            return s != null && s.Hunks != null ? s.Hunks : EffectiveHunks(entry);
+            return s != null && s.Hunks != null ? s.Hunks : FallbackTwoWayHunks(entry);
         }
 
         private static int CountLines(string text)

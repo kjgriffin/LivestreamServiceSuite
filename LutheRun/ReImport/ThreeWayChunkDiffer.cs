@@ -177,6 +177,9 @@ namespace LutheRun.ReImport
                     LineEnd = span.EndLine,
                 };
 
+                // Spec §3.5: USER_OWNED → Diff("", oo, "") → every row AddedCurrent.
+                List<ThreeWayLineRow> ownedLines = ThreeWayLineDiff.Diff("", span.Text ?? "", "");
+
                 entries.Add(new ElementDiff
                 {
                     Chunk = owned,
@@ -184,6 +187,8 @@ namespace LutheRun.ReImport
                     BaseText = "",
                     CurrentText = span.Text ?? "",
                     NewText = "",
+                    ThreeWayLines = ownedLines,
+                    ThreeWayHunks = ThreeWayLineDiff.GroupHunks(ownedLines),
                     Decision = ChunkDecision.Default,
                 });
             }
@@ -337,6 +342,10 @@ namespace LutheRun.ReImport
                 o.Classification = cls;
             }
 
+            // Spec §3.5: the three-way rows are filled for EVERY pair entry (not just
+            // CONFLICT/GENERATED_UPDATED) — the display needs USER_EDITED / REMOVED-style rows too.
+            List<ThreeWayLineRow> threeWayLines = ThreeWayLineDiff.Diff(bo, hasOurs ? oo : "", to);
+
             return new ElementDiff
             {
                 Chunk = t,
@@ -349,6 +358,8 @@ namespace LutheRun.ReImport
                 Hunks = (cls == ChunkClassification.CONFLICT || cls == ChunkClassification.GENERATED_UPDATED)
                     ? LineDiff.Diff(hasOurs ? oo : "", to)
                     : new List<Hunk>(),
+                ThreeWayLines = threeWayLines,
+                ThreeWayHunks = ThreeWayLineDiff.GroupHunks(threeWayLines),
                 ChangeReason = ComputeReason(cls, b, t, baseSe, optionsChanged),
                 Decision = decision,
             };
@@ -366,6 +377,9 @@ namespace LutheRun.ReImport
 
             t.Classification = ChunkClassification.ADDED;
 
+            // Spec §3.5: ADDED → Diff("", "", to) → every row AddedNew.
+            List<ThreeWayLineRow> threeWayLines = ThreeWayLineDiff.Diff("", "", t.XenonCode ?? "");
+
             return new ElementDiff
             {
                 Chunk = t,
@@ -373,6 +387,8 @@ namespace LutheRun.ReImport
                 BaseText = "",
                 CurrentText = "",
                 NewText = t.XenonCode ?? "",
+                ThreeWayLines = threeWayLines,
+                ThreeWayHunks = ThreeWayLineDiff.GroupHunks(threeWayLines),
                 // No BASE counterpart — no stored base markup (BaseSourceHtml stays empty).
                 ChangeReason = ComputeReason(ChunkClassification.ADDED, null, t, null, optionsChanged),
                 Decision = decision,
@@ -406,6 +422,11 @@ namespace LutheRun.ReImport
             // a removed element is this element's own full markup).
             SnapshotElement baseSe = LookupSnapshotElement(b, snapshotElById, snapshotElBySrc);
 
+            // Spec §3.5: REMOVED → Diff(bo, oo ?? "", "") → unedited rows RemovedNew,
+            // user-edited rows Conflict (the R2-6 classification above).
+            List<ThreeWayLineRow> threeWayLines = ThreeWayLineDiff.Diff(
+                b.XenonCode ?? "", hasOurs ? o.XenonCode ?? "" : "", "");
+
             return new ElementDiff
             {
                 Chunk = b,
@@ -413,6 +434,8 @@ namespace LutheRun.ReImport
                 BaseText = b.XenonCode ?? "",
                 CurrentText = hasOurs ? o.XenonCode ?? "" : "",
                 NewText = "",
+                ThreeWayLines = threeWayLines,
+                ThreeWayHunks = ThreeWayLineDiff.GroupHunks(threeWayLines),
                 BaseSourceHtml = StoredBaseHtml(baseSe),
                 ChangeReason = ComputeReason(cls, b, null, baseSe, optionsChanged),
                 Decision = DefaultDecision(cls),
