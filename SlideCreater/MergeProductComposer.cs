@@ -271,8 +271,8 @@ namespace SlideCreater
             }
         }
 
-        /// <summary>The first present cell of a row (BASE, then CURRENT, then NEW) — the ghost text for dropped lines and the fallback when a side is absent.</summary>
-        static string FirstPresent(ThreeWayLineRow row)
+        /// <summary>The first present cell of a row (BASE, then CURRENT, then NEW) — the ghost text for dropped lines and the fallback when a side is absent. Public: the merge display (Phase D) needs it for its per-class ghost/override rules.</summary>
+        public static string FirstPresent(ThreeWayLineRow row)
         {
             if (row.Base != null)
             {

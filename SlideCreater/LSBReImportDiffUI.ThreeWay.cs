@@ -316,8 +316,9 @@ namespace SlideCreater
         /// (REF badge + line count per side) over one shared ScrollViewer — every item is a
         /// full-width separator / hunk header / "+N" collapse or a three-cell data row, so the
         /// panes are aligned by construction. Rebuilt from scratch on every render (reference,
-        /// context, splits, collapses and colors all re-derive the item stream; the per-pane
-        /// line-number counters restart at zero each time — the oracle's state-driven re-render).
+        /// context, splits, collapses and colors all re-derive the item stream; D13 gutters are
+        /// static canonical row numbers — <c>rowIndex + 1</c> — so they stay exact under any
+        /// collapse/context change).
         /// </summary>
         private FrameworkElement MakeThreeWayViewer(ElementDiff entry)
         {
@@ -398,8 +399,7 @@ namespace SlideCreater
             // Body: one shared ScrollViewer over the item host — the #E6E8EB background shows
             // through the items' half-pixel margins as the 1px gap-grid lines.
             var host = new StackPanel { Background = new SolidColorBrush(GridGapBg) };
-            int[] counters = { 0, 0, 0 };
-            RenderItems(entry, s, rows, ctxBefore, ctxAfter, host, counters);
+            RenderItems(entry, s, rows, ctxBefore, ctxAfter, host);
 
             var sv = new ScrollViewer
             {
@@ -481,27 +481,11 @@ namespace SlideCreater
         /// <see cref="ElementUiState.OpenStretches"/>; toggling one re-renders the whole viewer.
         /// </summary>
         private void RenderItems(ElementDiff entry, ElementUiState s, List<ThreeWayLineRow> rows,
-            string[] ctxBefore, string[] ctxAfter, StackPanel host, int[] counters)
+            string[] ctxBefore, string[] ctxAfter, StackPanel host)
         {
             int n = rows.Count;
             int ctx = _contextLines;
             List<ThreeWayHunk> spans = EffectiveHunks(entry, s);
-
-            // The oracle's del gutter is the ghosted line's ordinal in the REFERENCE side's own
-            // line sequence (row[RK[ref]] + 1) — a static row-model value, independent of which
-            // stretches are currently collapsed. refBefore[r] = count of non-null reference cells
-            // in rows[0..r-1], so a del at r shows refBefore[r] + 1.
-            int refPane = (int)_referenceSide;
-            var refBefore = new int[n];
-            int acc = 0;
-            for (int r = 0; r < n; r++)
-            {
-                refBefore[r] = acc;
-                if (CellOf(rows[r], refPane) != null)
-                {
-                    acc++;
-                }
-            }
 
             if (ctxBefore.Length > ctx)
             {
@@ -511,7 +495,7 @@ namespace SlideCreater
                 {
                     for (int i = 0; i < count; i++)
                     {
-                        AppendFileCtxRow(host, ctxBefore[i], counters);
+                        AppendFileCtxRow(host, ctxBefore[i]);
                     }
                 }
                 else
@@ -520,14 +504,14 @@ namespace SlideCreater
                 }
                 for (int i = count; i < ctxBefore.Length; i++)
                 {
-                    AppendFileCtxRow(host, ctxBefore[i], counters);
+                    AppendFileCtxRow(host, ctxBefore[i]);
                 }
             }
             else
             {
                 foreach (string t in ctxBefore)
                 {
-                    AppendFileCtxRow(host, t, counters);
+                    AppendFileCtxRow(host, t);
                 }
             }
 
@@ -575,7 +559,7 @@ namespace SlideCreater
                     {
                         for (int k = prevHi + 1; k < lo; k++)
                         {
-                            AppendRowTriple(host, rows[k], k, entry, counters, refBefore);
+                            AppendRowTriple(host, rows[k], k, entry);
                         }
                     }
                     else
@@ -587,7 +571,7 @@ namespace SlideCreater
                 AppendHunkHeaderRow(host, entry, s, i + 1, sp, lo, hi); // hnum is 1-based display order
                 for (int k = lo; k <= hi; k++)
                 {
-                    AppendRowTriple(host, rows[k], k, entry, counters, refBefore);
+                    AppendRowTriple(host, rows[k], k, entry);
                 }
                 if (hi > prevHi)
                 {
@@ -603,7 +587,7 @@ namespace SlideCreater
                 {
                     for (int k = prevHi + 1; k < n; k++)
                     {
-                        AppendRowTriple(host, rows[k], k, entry, counters, refBefore);
+                        AppendRowTriple(host, rows[k], k, entry);
                     }
                 }
                 else
@@ -618,7 +602,7 @@ namespace SlideCreater
             {
                 for (int i = 0; i < ctx; i++)
                 {
-                    AppendFileCtxRow(host, ctxAfter[i], counters);
+                    AppendFileCtxRow(host, ctxAfter[i]);
                 }
 
                 string key = "below";
@@ -627,7 +611,7 @@ namespace SlideCreater
                 {
                     for (int i = ctx; i < ctxAfter.Length; i++)
                     {
-                        AppendFileCtxRow(host, ctxAfter[i], counters);
+                        AppendFileCtxRow(host, ctxAfter[i]);
                     }
                 }
                 else
@@ -639,22 +623,18 @@ namespace SlideCreater
             {
                 foreach (string t in ctxAfter)
                 {
-                    AppendFileCtxRow(host, t, counters);
+                    AppendFileCtxRow(host, t);
                 }
             }
         }
 
         /// <summary>
-        /// One neutral file-context line — the same text in every pane; it exists in all three
-        /// files, so it bumps ALL panes' running line-number counters (the oracle's emitItem).
+        /// One neutral file-context line — the same text in every pane. D13: it carries no
+        /// element line number (every gutter shows "·") — element numbering starts at the
+        /// "element begins" separator, so file context never shifts the canonical row numbers.
         /// </summary>
-        private void AppendFileCtxRow(StackPanel host, string text, int[] counters)
+        private void AppendFileCtxRow(StackPanel host, string text)
         {
-            for (int p = 0; p < 3; p++)
-            {
-                counters[p]++;
-            }
-
             var grid = new Grid { Margin = new Thickness(0, 0.5, 0, 0.5) };
             for (int c = 0; c < 3; c++)
             {
@@ -669,7 +649,7 @@ namespace SlideCreater
                     Margin = new Thickness(0.5),
                 };
                 var sp = new StackPanel { Orientation = Orientation.Horizontal };
-                sp.Children.Add(MakeGutter(counters[p], GutterDefault));
+                sp.Children.Add(MakeGutter(-1, GutterGap)); // D13: no element number on file-context rows
                 sp.Children.Add(new TextBlock
                 {
                     Text = text,
@@ -727,7 +707,7 @@ namespace SlideCreater
         /// <summary>
         /// One clickable "+N" expander for a hidden context stretch (the oracle's collapse row).
         /// Toggling its key in <see cref="ElementUiState.OpenStretches"/> re-renders the whole
-        /// viewer — the counters are recomputed from scratch, so the gutters stay exact.
+        /// viewer; D13 gutters are static canonical row numbers, so they stay exact either way.
         /// </summary>
         private void AppendCollapseRow(StackPanel host, ElementDiff entry, ElementUiState s, string key, int count)
         {
@@ -1172,18 +1152,21 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// D6: the number of CHANGED rows inside effective hunks that have no effective pick — the live
-        /// "unresolved lines" count the decision label reports at all times.
+        /// D6 / Phase D: the number of UNRESOLVED lines in the shared provenance (display mode — so it
+        /// matches the merge pane's red ⚡ lines exactly, and the label and the badge can never
+        /// disagree). User-edited lines are resolved: they win over picks, so editing every line of an
+        /// unpicked hunk flips the label to "✓".
         /// </summary>
         private int UnresolvedLineCount(ElementDiff entry, ElementUiState s)
         {
-            List<ThreeWayLineRow> rows = entry.ThreeWayLines ?? new List<ThreeWayLineRow>();
+            List<MergeLine> lines = MergeProductComposer.ComposeMergeProvenance(
+                entry, EffectiveHunks(entry, s), s.HunkPicks, s.HunkLineEdits, (HunkPick?)(int)_referenceSide);
             int n = 0;
-            foreach (ThreeWayHunk h in EffectiveHunks(entry, s))
+            for (int i = 0; i < lines.Count; i++)
             {
-                if (!EffectivePick(entry, s, h).HasValue)
+                if (lines[i].Kind == MergeLineKind.Unresolved)
                 {
-                    n += ChangedRows(rows, h).Count;
+                    n++;
                 }
             }
 
@@ -1258,16 +1241,13 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// One aligned row across all three panes. Gutter semantics (the oracle's emitItem):
-        /// gap cells show "·" and bump nothing; add/ctx/mod bump their own pane's running
-        /// counter and show the post-bump value (rendered-line ordinals — collapsed stretches
-        /// are skipped, so the numbers re-derive on every render); a del cell bumps nothing
-        /// and shows the ghosted line's ordinal in the REFERENCE side's own sequence
-        /// (<c>refBefore[rowIndex] + 1</c>) — static from the row model, independent of which
-        /// stretches are open. File-context rows bump ALL three panes (they exist in every file).
+        /// One aligned row across all three panes. D13 gutter semantics: every cell that has a
+        /// line (add / ctx / mod / del-ghost) shows the CANONICAL aligned-row number
+        /// (<c>rowIndex + 1</c>) — stable under Context ± and identical to the numbers used by
+        /// hunk headers, split buttons and menus; gap cells show "·". File-context rows carry
+        /// no element number at all.
         /// </summary>
-        private void AppendRowTriple(StackPanel host, ThreeWayLineRow row, int rowIndex, ElementDiff entry,
-            int[] counters, int[] refBefore)
+        private void AppendRowTriple(StackPanel host, ThreeWayLineRow row, int rowIndex, ElementDiff entry)
         {
             var cells = new CellSpec[3];
             for (int p = 0; p < 3; p++)
@@ -1281,9 +1261,9 @@ namespace SlideCreater
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             }
 
-            // All three gutters are computed BEFORE any counter is bumped: add/ctx/mod show the
-            // post-bump value (counters[p] + 1), and a del cell shows refBefore[rowIndex] + 1 —
-            // the ghosted line's ordinal in the reference side's sequence.
+            // D13: every cell that has a line shows the canonical aligned-row number; gap cells
+            // show "·". The numbers are static row-model values — independent of which stretches
+            // are open and of Context ±.
             int[] gutters = new int[3];
             Color[] gutterColors = new Color[3];
             for (int p = 0; p < 3; p++)
@@ -1292,7 +1272,7 @@ namespace SlideCreater
                 switch (c.State)
                 {
                     case TwCellState.Del:
-                        gutters[p] = refBefore[rowIndex] + 1; // the reference line it ghosts
+                        gutters[p] = rowIndex + 1; // the aligned row it ghosts
                         gutterColors[p] = GutterDel;
                         break;
 
@@ -1301,29 +1281,12 @@ namespace SlideCreater
                         gutterColors[p] = GutterGap;
                         break;
 
-                    case TwCellState.Add:
-                        gutters[p] = counters[p] + 1; // post-bump value, computed pre-bump
-                        gutterColors[p] = GutterAdd;
+                    default: // Add / Mod / Ctx — every cell that has a line carries the row number
+                        gutters[p] = rowIndex + 1;
+                        gutterColors[p] = c.State == TwCellState.Add ? GutterAdd
+                            : c.State == TwCellState.Mod ? (_modifiedHueBlue ? ModBlueMarkFg : ModPurpleMarkFg)
+                            : GutterDefault;
                         break;
-
-                    case TwCellState.Mod:
-                        gutters[p] = counters[p] + 1;
-                        gutterColors[p] = _modifiedHueBlue ? ModBlueMarkFg : ModPurpleMarkFg;
-                        break;
-
-                    default: // Ctx
-                        gutters[p] = counters[p] + 1;
-                        gutterColors[p] = GutterDefault;
-                        break;
-                }
-            }
-
-            for (int p = 0; p < 3; p++)
-            {
-                CellSpec c = cells[p];
-                if (c.State != TwCellState.Gap && c.State != TwCellState.Del)
-                {
-                    counters[p]++; // add / ctx / mod bump their own pane
                 }
             }
 
@@ -1656,6 +1619,7 @@ namespace SlideCreater
 
             panesHost.Children.Clear();
             _paneGrid = null;
+            _bodyRow = null; // Phase D: the body row (viewer + merge pane) is rebuilt by BuildPanes
             BuildPanes(entry);
         }
     }

@@ -125,6 +125,15 @@ namespace SlideCreater
         // reference changes so the classification notes below it keep their position.
         private FrameworkElement _paneGrid;
 
+        // Round 5 Phase D (Q1 Variant A): the body row of panesHost — [3-pane viewer * | drag
+        // handle auto | MERGE RESULT fixed width]. Persistent across re-renders (the viewer is
+        // swapped in place inside it); rebuilt when RebuildPanesZone / BuildDetail clear
+        // panesHost. _mergePaneWidth survives entry switches so the user's resize sticks;
+        // the merge pane itself lives in LSBReImportDiffUI.MergePane.cs.
+        private Grid _bodyRow;
+        private ColumnDefinition _mergeCol;
+        private double _mergePaneWidth = 340;
+
         // W5.3: the toolbar toggles for the three-way viewer — intra-line changed-character
         // marks on/off, and the modified hue (purple default / blue). Both re-render the
         // whole panes zone so the legend swatch and button labels stay in sync.
@@ -1200,6 +1209,7 @@ namespace SlideCreater
             decisionBar.Children.Clear();
             panesHost.Children.Clear();
             _paneGrid = null;
+            _bodyRow = null; // Phase D: the body row (viewer + merge pane) is rebuilt by BuildPanes
             CloseAssetPreview(); // the old thumbnails are about to be discarded — so is their preview
             diffExtrasHost.Children.Clear();
             detailsPanel.Children.Clear();
@@ -1367,6 +1377,10 @@ namespace SlideCreater
                 case ChunkClassification.REMOVED:
                     BuildRemovedControl(entry, s);
                     break;
+
+                case ChunkClassification.USER_EDITED:
+                    BuildUserEditedControls(entry, s);
+                    break;
                 // UNCHANGED / USER_OWNED: no buttons — the decision bar carries the
                 // "display only" status and the note under the panes explains why.
             }
@@ -1502,24 +1516,112 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// W5.3: (re)builds the three-way viewer for <paramref name="entry"/> against the
-        /// current <see cref="_referenceSide"/>, <see cref="_contextLines"/> and split state.
-        /// On the first call the grid is inserted after the toolbar header row; on reference/
-        /// context/split changes it is replaced in place so the notes below it keep their
-        /// position (the hunk cards are re-rendered alongside by <c>RerenderViewer</c>).
+        /// W5.3 / round 5 Phase D (Q1 Variant A): (re)builds the three-way viewer for
+        /// <paramref name="entry"/> against the current <see cref="_referenceSide"/>,
+        /// <see cref="_contextLines"/> and split state, alongside the live MERGE RESULT pane.
+        /// The body row is [viewer * | drag handle auto | merge pane fixed width] — the viewer
+        /// is replaced in place so the notes below keep their position (the hunk cards are
+        /// re-rendered alongside by <c>RerenderViewer</c>); the merge pane mirrors every render.
         /// </summary>
         private void RebuildPaneGrid(ElementDiff entry)
         {
-            FrameworkElement grid = MakeThreeWayViewer(entry);
+            if (_bodyRow == null || _bodyRow.Parent != panesHost)
+            {
+                BuildBodyRow();
+            }
 
-            int idx = _paneGrid != null ? panesHost.Children.IndexOf(_paneGrid) : -1;
+            FrameworkElement grid = MakeThreeWayViewer(entry);
+            int idx = _paneGrid != null ? _bodyRow.Children.IndexOf(_paneGrid) : -1;
             if (idx >= 0)
             {
-                panesHost.Children.RemoveAt(idx);
+                _bodyRow.Children.RemoveAt(idx);
             }
-            Grid.SetRow(grid, 1); // the Star body row — bounded, so the viewer scrolls
-            panesHost.Children.Insert(idx >= 0 ? idx : 1, grid);
+            Grid.SetColumn(grid, 0); // column 0 — the viewer slot
+            _bodyRow.Children.Insert(0, grid);
             _paneGrid = grid;
+
+            RebuildMergePane(entry); // Phase D: the merge pane mirrors every viewer re-render
+        }
+
+        /// <summary>
+        /// Round 5 Phase D (Q1 Variant A): builds the persistent body row of panesHost —
+        /// [3-pane viewer * | drag handle auto | MERGE RESULT fixed width]. The merge pane is an
+        /// independent full-height right-side pane with its own ScrollViewer; the handle resizes
+        /// it in place (min ~260px, max 70% of the host) so the content — and any live edit's
+        /// caret — survives. Rebuilt whenever <c>RebuildPanesZone</c>/<c>BuildDetail</c> clear
+        /// panesHost; <see cref="_mergePaneWidth"/> persists across entry switches.
+        /// </summary>
+        private void BuildBodyRow()
+        {
+            _bodyRow = new Grid();
+            _bodyRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); // viewer
+            var colHandle = new ColumnDefinition { Width = GridLength.Auto };
+            _mergeCol = new ColumnDefinition { Width = new GridLength(_mergePaneWidth) };
+            _bodyRow.ColumnDefinitions.Add(colHandle);
+            _bodyRow.ColumnDefinitions.Add(_mergeCol);
+
+            // The drag handle — resizes the merge pane's column in place (no rebuild).
+            var handle = new Border
+            {
+                Width = 5,
+                Background = new SolidColorBrush(Color.FromRgb(0xE6, 0xE8, 0xEB)),
+                Cursor = Cursors.SizeWE,
+                ToolTip = "Drag to resize the merge panel",
+            };
+            handle.MouseLeftButtonDown += delegate(object o, MouseButtonEventArgs e)
+            {
+                handle.CaptureMouse();
+                handle.MouseMove += MergeHandleMouseMove;
+                handle.MouseLeftButtonUp += MergeHandleMouseUp;
+            };
+            Grid.SetColumn(handle, 1);
+            _bodyRow.Children.Add(handle);
+
+            // The merge pane host — RebuildMergePane fills it (header + legend + line list).
+            var mergeHost = new Border
+            {
+                Background = Brushes.White,
+            };
+            Grid.SetColumn(mergeHost, 2);
+            _bodyRow.Children.Add(mergeHost);
+            _mergeHost = mergeHost; // the merge-pane partial (LSBReImportDiffUI.MergePane.cs) fills it
+
+            Grid.SetRow(_bodyRow, 1); // the Star body row of panesHost — bounded, so both sides scroll
+            int idx = panesHost.Children.Count > 1 ? 1 : panesHost.Children.Count;
+            panesHost.Children.Insert(idx, _bodyRow);
+        }
+
+        /// <summary>Phase D drag-resize: the merge pane's width is the host width minus the cursor's x.</summary>
+        private void MergeHandleMouseMove(object sender, MouseEventArgs e)
+        {
+            if (panesHost.ActualWidth <= 0)
+            {
+                return; // not laid out yet — nothing to measure against
+            }
+
+            Point p = e.GetPosition(panesHost);
+            double w = panesHost.ActualWidth - p.X;
+            const double minW = 260; // the pane stays usable
+            double maxW = panesHost.ActualWidth * 0.7; // never squeeze the viewer below 30%
+            if (w < minW)
+            {
+                w = minW;
+            }
+            if (maxW > minW && w > maxW)
+            {
+                w = maxW;
+            }
+
+            _mergePaneWidth = w;
+            _mergeCol.Width = new GridLength(w); // in place — the pane's content and caret survive
+        }
+
+        private void MergeHandleMouseUp(object sender, MouseButtonEventArgs e)
+        {
+            var handle = (Border)sender;
+            handle.ReleaseMouseCapture();
+            handle.MouseMove -= MergeHandleMouseMove;
+            handle.MouseLeftButtonUp -= MergeHandleMouseUp;
         }
 
         /// <summary>W5.3: the side's entire file text, or null when the run has none.</summary>
@@ -1963,8 +2065,10 @@ namespace SlideCreater
                 Margin = new Thickness(10, 0, 0, 0),
                 ToolTip = "Delete this element from the project — it will not be in the merged output.",
             };
-            _removeConflictCb.Checked += delegate { s.RemoveFromProject = true; UpdateDecisionLabel(entry, s); };
-            _removeConflictCb.Unchecked += delegate { s.RemoveFromProject = false; UpdateDecisionLabel(entry, s); };
+            // Phase D (R5-3): the pane content flips too — every line becomes a struck ghost when
+            // "Remove from project" wins over the picks, and re-derives from them when cancelled.
+            _removeConflictCb.Checked += delegate { s.RemoveFromProject = true; UpdateDecisionLabel(entry, s); RebuildMergePane(entry); };
+            _removeConflictCb.Unchecked += delegate { s.RemoveFromProject = false; UpdateDecisionLabel(entry, s); RebuildMergePane(entry); };
             row.Children.Add(_removeConflictCb);
             decisionBar.Children.Add(row);
 
@@ -2089,15 +2193,19 @@ namespace SlideCreater
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
             };
+            // Phase D (R5-3): the pane content flips with the state — struck-through ghosts when
+            // excluded, live NEW lines when added — so each click re-renders just that pane.
             row.Children.Add(MakeDecisionButton("Add to project", delegate
             {
                 s.AddToProject = true;
                 UpdateDecisionLabel(entry, s);
+                RebuildMergePane(entry);
             }, primary: true));
             row.Children.Add(MakeDecisionButton("Exclude", delegate
             {
                 s.AddToProject = false;
                 UpdateDecisionLabel(entry, s);
+                RebuildMergePane(entry);
             }));
             decisionBar.Children.Add(row);
         }
@@ -2111,17 +2219,51 @@ namespace SlideCreater
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
             };
+            // Phase D (R5-3): the pane content flips with the state — amber CURRENT lines while
+            // kept, struck-through ghosts once removed — so each click re-renders just that pane.
             row.Children.Add(MakeDecisionButton("Remove from project", delegate
             {
                 s.RemoveFromProject = true;
                 UpdateDecisionLabel(entry, s);
+                RebuildMergePane(entry);
             }, primary: true));
             row.Children.Add(MakeDecisionButton("Keep in project", delegate
             {
                 s.RemoveFromProject = false;
                 UpdateDecisionLabel(entry, s);
+                RebuildMergePane(entry);
             }));
             decisionBar.Children.Add(row);
+        }
+
+        // ── Round 5 Phase D: USER_EDITED controls ─────────────────────────────
+
+        private void BuildUserEditedControls(ElementDiff entry, ElementUiState s)
+        {
+            // R5-3: [Keep your edit] / [Adopt NEW] — a whole-element mode (the class is not
+            // decidable: no per-hunk picks). Keeping keeps CURRENT's text (your edit); adopting
+            // takes the regenerated NEW and drops it. The MERGE RESULT pane mirrors the choice,
+            // so each click re-renders just that pane — the three-way viewer never changes.
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            row.Children.Add(MakeDecisionButton("Keep your edit", delegate
+            {
+                s.Mode = DecisionMode.KeepCurrent;
+                UpdateDecisionLabel(entry, s);
+                RebuildMergePane(entry); // the pane shows your CURRENT text — changed lines in amber
+            }, primary: true));
+            row.Children.Add(MakeDecisionButton("Adopt NEW", delegate
+            {
+                s.Mode = DecisionMode.AdoptNew;
+                UpdateDecisionLabel(entry, s);
+                RebuildMergePane(entry); // the pane flips to the regenerated NEW text (violet)
+            }));
+            decisionBar.Children.Add(row);
+
+            UpdateDecisionLabel(entry, s);
         }
 
         // ── W5.3: shared decision plumbing ────────────────────────────────────
@@ -2195,7 +2337,11 @@ namespace SlideCreater
             }
             else if (cls == ChunkClassification.USER_EDITED)
             {
-                text = "Decision: keep your edit (the new run made no change here) — display only";
+                // Round 5 Phase D (R5-3): the mode is a real decision now — [Keep your edit] /
+                // [Adopt NEW] in the decision bar.
+                text = s.Mode == DecisionMode.AdoptNew
+                    ? "Decision: ADOPT NEW — your edit is dropped"
+                    : "Default: KEEP your edit — the new run's change is ignored";
             }
             else if (cls == ChunkClassification.CONFLICT && s.RemoveFromProject)
             {
@@ -2223,6 +2369,10 @@ namespace SlideCreater
             }
 
             _decisionLabel.Text = text;
+
+            // Phase D (R5-3): the merge-pane badge tracks this same live state — patched in place,
+            // so a line edit's caret survives. PatchMergeBadge never calls back here.
+            PatchMergeBadge(entry, s);
         }
 
         /// <summary>
@@ -3766,6 +3916,15 @@ namespace SlideCreater
                             : s.Mode == DecisionMode.AdoptNew
                                 ? ChunkDecision.AdoptNew
                                 : ChunkDecision.KeepCurrent;
+                        entry.HandMergedText = "";
+                        break;
+
+                    case ChunkClassification.USER_EDITED:
+                        // Round 5 Phase D (R5-3): the element's decision is its mode — keep your
+                        // edit by default; [Adopt NEW] drops it and takes the regenerated text.
+                        entry.Decision = s != null && s.Mode == DecisionMode.AdoptNew
+                            ? ChunkDecision.AdoptNew
+                            : ChunkDecision.KeepCurrent; // DefaultDecisionFor(USER_EDITED)
                         entry.HandMergedText = "";
                         break;
 

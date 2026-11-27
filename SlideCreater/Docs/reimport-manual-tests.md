@@ -1223,6 +1223,33 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ---
 
+### R48 — Round 5 Phase D: live MERGE RESULT pane (R5-3/R5-4) + per-line editing (D12) + canonical gutters (D13)
+
+> **Supersedes (USER_EDITED only, 2026-11-27):** R45's "display only" status for USER_EDITED rows — the decision bar now carries [Keep your edit] / [Adopt NEW], and `MaterializeDecisions` honors the mode (`AdoptNew → ChunkDecision.AdoptNew`, else KeepCurrent). Also supersedes R46/R47's per-pane running line counters: gutters are now canonical aligned-row numbers (D13), so split-menu "line N" matches the screen at every context level.
+
+**Setup:** R15's hand-crafted conflict setup (a CONFLICT element whose hunk reads `changed 7–8, 10`) plus one ADDED row, one REMOVED row and one USER_EDITED row from a real service pair.
+
+**Steps:**
+1. **Pane always visible (R5-3):** select any class → a right-side **MERGE RESULT** pane sits next to the three-pane viewer — own `ScrollViewer`, drag handle between them (min ~260px, max 70% of host), header with title + hint + live badge, and an origin legend row (B slate / C amber / N violet / ✎ gold / ⚡ red / — struck).
+2. **CONFLICT content:** one line per aligned row of the complete product document: picked rows colored by origin (BASE slate / CURRENT amber / NEW violet) with a B/C/N gutter tag; unpicked changed rows are red ⚡ showing the reference-side text; gaps and dropped lines show "·" in the gutter and consume no number. Badge reads **⚡ N unresolved** (red); the element-header status line matches it exactly.
+3. **Pick flips the pane:** click a hunk header's segment → that span's lines take the picked origin color, badge/label update live; pick every hunk → badge flips to green **✓ resolved**. Re-clicking an active segment clears back to the classification default and the red ⚡ lines return.
+4. **Edit a line (D12):** type into any line of a decidable class (including struck-through dropped ghosts) → the line restyles gold ✎ in place — caret preserved, other lines' styling untouched; badge/label patch without rebuild. Enter inserts a line within the edit (stored text keeps newlines). Right-click menu: **Revert this line** (disabled when the line has no edit) restores the picked/default text and re-derives; **Copy line text** copies the current (possibly edited) text.
+5. **Edits resolve:** editing every line of an unpicked hunk flips the badge to ✓ resolved — edited lines win over picks, so label and badge agree with the pane line-by-line.
+6. **ADDED / REMOVED live content:** [Add to project] / [Exclude] flip ADDED between violet NEW lines and struck-through ghosts (badge "✓ will be added to project" ↔ "⌫ excluded — not in the result"); [Remove from project] / [Keep in project] flip REMOVED between amber CURRENT lines and struck-through ghosts ("✓ kept in project" ↔ "⌫ will be removed from project").
+7. **CONFLICT remove override:** check "Remove from project" → every line becomes a struck ghost (the checkbox wins over the picks); badge "⌫ will be removed from project". Unchecking re-derives from the picks.
+8. **USER_EDITED mode buttons:** [Keep your edit] shows CURRENT text with changed lines amber; [Adopt NEW] flips to violet NEW lines and drops the edit (label: "Default: KEEP your edit — …" ↔ "Decision: ADOPT NEW — your edit is dropped").
+9. **Canonical gutters (D13):** every source-pane cell that has a line shows its aligned-row index+1; gaps and file-context rows show "·"; the split menu's "Split hunk before/after line N" numbers match the screen at every context level.
+
+**Expect:**
+- Every pick / split / edit change updates the pane display immediately; provenance colors match the picks; unresolved lines are marked line-by-line (red ⚡) and in the badge; editing restyles gold without losing the caret or other lines' styling; Enter adds a line within an edit; revert restores the picked text; dropped lines stay visible as struck ghosts with "·" gutters.
+- Every class shows its apply-result pane: CONFLICT/GENERATED_UPDATED get picks + editing, ADDED shows NEW content (struck when excluded), REMOVED shows CURRENT struck (amber when kept), USER_EDITED/USER_OWNED show CURRENT with changed lines amber, UNCHANGED duplicates the element.
+- Gutter / menu / header numbers agree at every context level; label and badge never disagree (both derive from the same provenance).
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **464/464**; `SlideCreaterTests` green (**18/18**, `MergeProductComposerTests`).
+
+**Note:** WPF is manual-only — the pane is render-side, but its content is exactly what `ComposeMergeProvenance(entry, EffectiveHunks, picks, edits, refSide)` returns (the Phase A contract), so pane↔apply byte-exactness holds for Phase E. Mechanism: Variant A layout (`_bodyRow` grid [viewer * | handle auto | merge fixed 340px] in `panesHost` row 1; drag handler clamps min 260 / max 70%); `RebuildMergePane` runs from `RebuildPaneGrid` (every viewer re-render) and directly from the ADDED/REMOVED/remove-conflict handlers whose state flips pane content. Editable lines are per-line multi-line TextBoxes committing to `HunkLineEdits[rowIndex]` on TextChanged with an in-place gold restyle (caret-safe); badge + label patch in place via `UpdateDecisionLabel → PatchMergeBadge` (no rebuild, no call cycle). `UnresolvedLineCount` is now provenance-based — it counts `kind == Unresolved` over the display-mode composition, so the D6 label and the pane badge share one source of truth. D13: gutters are the aligned-row index+1 ("·" for gaps / file-context rows), replacing the per-pane running counters.
+
+---
+
 ## 4. Deferred items visible in this matrix (for the log, not failures)
 
 - **W5.1 options-delta review panel (plan §10.3, row :482):** still deferred — see R7's v1-rule note. The W5.1 *progress* fragment (status-bar phase labels) **is** in this build (R17).
@@ -1289,5 +1316,6 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R45 Round 5 Phase A: decision state model + merge-product composition | | | WPF manual (window opens; bulk actions apply byte-exact); composition half unit-tested (`MergeProductComposerTests` 18/18 in the new `SlideCreaterTests` project); gates: build 0/339, engine tests 464/464 |
 | R46 Round 5 Phase B: right-click split menu (R5-1) + partitioned hunk windows after splits (D11) | | | WPF-only (menu + clamping are render-side; `CanSplit` semantics unit-tested in the engine); gates: build 0/339, engine tests 464/464, SlideCreaterTests 18/18 |
 | R47 Round 5 Phase C: per-hunk version pick in hunk headers (R5-2) + live unresolved count (D6) | | | WPF-only (controls are render-side; `EffectivePick` / D4 defaults unit-tested via `MergeProductComposerTests`); gates: build 0/339, engine tests 464/464, SlideCreaterTests 18/18 |
+| R48 Round 5 Phase D: live MERGE RESULT pane (R5-3/R5-4) + per-line editing (D12) + canonical gutters (D13) | | | WPF-only (pane is render-side; its content = `ComposeMergeProvenance` output, unit-tested via `MergeProductComposerTests`); gates: build 0/339, engine tests 464/464, SlideCreaterTests 18/18 |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.
