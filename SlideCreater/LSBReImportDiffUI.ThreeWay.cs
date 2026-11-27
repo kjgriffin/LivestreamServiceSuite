@@ -20,10 +20,10 @@ namespace SlideCreater
     /// COLORING ONLY, never the hunk list (spec §3.4); the context combo re-runs
     /// <see cref="ThreeWayLineDiff.GroupHunks"/> per render; user-driven splits splice
     /// <see cref="ThreeWayLineDiff.Split"/> results into a per-element manual hunk list keyed by
-    /// the (reference, context) snapshot it was created under. Per-(sub-)hunk decision cards for
-    /// CONFLICT / GENERATED_UPDATED sit in <c>diffExtrasHost</c> after the note; each card's
-    /// checkbox writes the element's <see cref="ElementUiState.HunkDecisions"/> map, and the
-    /// all/mixed/none mapping drives the element mode exactly as the old hunk checkboxes did.
+    /// the (reference, context) snapshot it was created under. Round 5 decision state: per-
+    /// (sub-)hunk version picks live in <see cref="ElementUiState.HunkPicks"/> (span-keyed; D3
+    /// inheritance on split), and the hunk headers carry the pick controls from Phase C — the
+    /// round-4 decision cards are retired.
     /// </summary>
     public partial class LSBReImportDiffUI : Window
     {
@@ -858,8 +858,9 @@ namespace SlideCreater
         /// via the engine's <see cref="ThreeWayLineDiff.Split"/> and splices the two trimmed
         /// sub-hunks into the element's manual list, stamped with this (reference, context)
         /// snapshot. The unchanged rows between the halves leave the hunk and render as a "+N"
-        /// gap. Decisions are keyed by row span, so the old key simply stops matching — the two
-        /// fresh sub-hunks start at their defaults.
+        /// gap. D3: an explicit parent pick is inherited by BOTH sub-hunks (so one half can then
+        /// be flipped to another version); a hunk at its classification default starts undecided
+        /// after the split, as before. Line edits are untouched by splitting (D14).
         /// </summary>
         private void ApplySplit(ElementDiff entry, ElementUiState s, int hunkIdx, int splitRow)
         {
@@ -890,22 +891,37 @@ namespace SlideCreater
             s.ManualHunks = next;
             s.ManualRef = _referenceSide;
             s.ManualCtx = _contextLines;
-            SyncHunkState(entry, s);
+
+            // D3: inherit the parent's explicit pick into both sub-hunks (fresh ones stay at default).
+            if (s.HunkPicks != null && s.HunkPicks.TryGetValue(MergeProductComposer.HunkSpanKey(h), out HunkPick pk))
+            {
+                string leftKey = MergeProductComposer.HunkSpanKey(split.Left);
+                string rightKey = MergeProductComposer.HunkSpanKey(split.Right);
+                if (!s.HunkPicks.ContainsKey(leftKey))
+                {
+                    s.HunkPicks[leftKey] = pk;
+                }
+
+                if (!s.HunkPicks.ContainsKey(rightKey))
+                {
+                    s.HunkPicks[rightKey] = pk;
+                }
+            }
+
             RerenderViewer(_currentEntry);
         }
 
         /// <summary>
         /// Restores the default hunk grouping: clears the manual list and its snapshot key, and
-        /// the per-hunk decisions (the oracle's resetSplits clears adopted/rejected) — the
-        /// expanded "+N" stretches survive.
+        /// the per-hunk picks (the oracle's resetSplits clears adopted/rejected) — the expanded
+        /// "+N" stretches survive.
         /// </summary>
         private void ResetSplits(ElementDiff entry, ElementUiState s)
         {
             s.ManualHunks = null;
             s.ManualRef = null;
             s.ManualCtx = null;
-            s.HunkDecisions = new Dictionary<string, bool>();
-            SyncHunkState(entry, s);
+            s.HunkPicks = null;
             RerenderViewer(_currentEntry);
         }
 
@@ -1234,175 +1250,6 @@ namespace SlideCreater
             return _modifiedHueBlue ? ModBlueMarkFg : ModPurpleMarkFg;
         }
 
-        // ── per-(sub-)hunk decision cards (CONFLICT / GENERATED_UPDATED) ─────────────
-
-        /// <summary>
-        /// Rebuilds the live hunk-card strip in place: one card per effective 3-way hunk, in
-        /// hunk order. Each checkbox's state is the element's stored decision for that row span
-        /// (<see cref="ElementUiState.HunkDecisions"/>) or the classification default — adopt NEW
-        /// by default only for GENERATED_UPDATED (the oracle's <c>defaultAdopt</c>). Called from
-        /// BuildDetail (via the per-class controls) and on every viewer re-render, since a card's
-        /// hdiff lines are reference-dependent.
-        /// </summary>
-        private void RebuildHunkCards(ElementDiff entry, ElementUiState s)
-        {
-            if (_hunkCardsHost == null)
-            {
-                return; // this classification has no cards
-            }
-
-            _hunkCardsHost.Children.Clear();
-            _hunkCheckboxes = new List<CheckBox>();
-
-            List<ThreeWayLineRow> rows = entry.ThreeWayLines ?? new List<ThreeWayLineRow>();
-            List<ThreeWayHunk> eff = EffectiveHunks(entry, s);
-            bool defaultAdopt = entry.Classification == ChunkClassification.GENERATED_UPDATED;
-
-            for (int i = 0; i < eff.Count; i++)
-            {
-                ThreeWayHunk h = eff[i];
-                string key = HunkKey(h);
-                bool explicitDecision = s.HunkDecisions != null && s.HunkDecisions.ContainsKey(key);
-                bool adopt = explicitDecision ? s.HunkDecisions[key] : defaultAdopt;
-
-                CheckBox cb;
-                _hunkCardsHost.Children.Add(MakeThreeWayCard(entry, s, rows, h, i + 1, key, adopt, explicitDecision, out cb));
-                _hunkCheckboxes.Add(cb);
-            }
-        }
-
-        /// <summary>
-        /// One decision card: the "HUNK n" tag pill + changed-row span, the "adopt NEW for this
-        /// hunk" checkbox (its state written to <see cref="ElementUiState.HunkDecisions"/> on
-        /// toggle), and the hdiff — one line per changed row × pane ("+ " added / "- " deleted /
-        /// "~ " modified vs the selected reference). A card whose decision was set explicitly by
-        /// the user gets the green decided border; defaults keep the red-tinted border.
-        /// </summary>
-        private Border MakeThreeWayCard(ElementDiff entry, ElementUiState s, List<ThreeWayLineRow> rows,
-            ThreeWayHunk h, int num, string key, bool adopt, bool explicitDecision, out CheckBox cb)
-        {
-            Color borderColor = explicitDecision ? Color.FromRgb(0xB7, 0xD9, 0xC2) : Color.FromRgb(0xF2, 0xB8, 0xB3);
-
-            var card = new Border
-            {
-                Background = Brushes.White,
-                BorderBrush = new SolidColorBrush(borderColor),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(12, 10, 12, 10),
-                Margin = new Thickness(0, 0, 0, 6),
-            };
-
-            var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
-            Color tagBg = explicitDecision ? Color.FromRgb(0xE9, 0xF7, 0xEE) : Color.FromRgb(0xFD, 0xEC, 0xEB);
-            Color tagFg = explicitDecision ? Color.FromRgb(0x14, 0x53, 0x2D) : Color.FromRgb(0x92, 0x28, 0x20);
-            head.Children.Add(new Border
-            {
-                Background = new SolidColorBrush(tagBg),
-                BorderBrush = new SolidColorBrush(borderColor),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(999),
-                Padding = new Thickness(7, 1, 7, 1),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = "HUNK " + num.ToString(CultureInfo.InvariantCulture),
-                    FontSize = 10,
-                    FontWeight = FontWeights.Bold,
-                    Foreground = new SolidColorBrush(tagFg),
-                },
-            });
-
-            head.Children.Add(new TextBlock
-            {
-                Text = "lines " + CompactRows(ChangedRows(rows, h)),
-                FontSize = 12,
-                FontWeight = FontWeights.Bold,
-                Foreground = new SolidColorBrush(Color.FromRgb(0x92, 0x28, 0x20)),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(7, 0, 0, 0),
-            });
-
-            cb = new CheckBox
-            {
-                Content = "adopt NEW for this hunk",
-                IsChecked = adopt, // set BEFORE the handlers are wired — no event on build
-                FontSize = 12,
-                Margin = new Thickness(0, 0, 0, 8),
-            };
-
-            var diffHost = new StackPanel();
-            for (int r = h.FirstRow; r <= h.LastRow; r++)
-            {
-                ThreeWayLineRow row = rows[r];
-                for (int p = 0; p < 3; p++)
-                {
-                    CellSpec c = MakeCellSpec(row, p);
-                    string lineText;
-                    Color lineFg;
-                    Color lineBg;
-                    switch (c.State)
-                    {
-                        case TwCellState.Mod:
-                            lineText = "~ " + c.Text;
-                            lineFg = Color.FromRgb(0x5B, 0x21, 0xB6); // locked — the hdiff does not follow the hue toggle
-                            lineBg = Color.FromRgb(0xF4, 0xF0, 0xFB);
-                            break;
-
-                        case TwCellState.Add:
-                            lineText = "+ " + c.Text;
-                            lineFg = Color.FromRgb(0x14, 0x53, 0x2D);
-                            lineBg = Color.FromRgb(0xE9, 0xF9, 0xEF);
-                            break;
-
-                        case TwCellState.Del:
-                            lineText = "- " + c.Text; // the ghosted reference text
-                            lineFg = Color.FromRgb(0x92, 0x28, 0x20);
-                            lineBg = Color.FromRgb(0xFD, 0xEC, 0xEB);
-                            break;
-
-                        default:
-                            continue; // context — not part of the hunk's diff
-                    }
-
-                    diffHost.Children.Add(new TextBlock
-                    {
-                        Text = lineText,
-                        FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                        FontSize = 11,
-                        Foreground = new SolidColorBrush(lineFg),
-                        Background = new SolidColorBrush(lineBg),
-                    });
-                }
-            }
-
-            var diffBox = new Border
-            {
-                Background = Brushes.White,
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0xF3, 0xD5, 0xD2)),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(8, 6, 8, 6),
-                Child = diffHost,
-            };
-
-            var stack = new StackPanel();
-            stack.Children.Add(head);
-            stack.Children.Add(cb);
-            if (diffHost.Children.Count > 0)
-            {
-                stack.Children.Add(diffBox);
-            }
-            card.Child = stack;
-
-            // Wire the handlers AFTER IsChecked is set — toggling writes the decision map and
-            // re-derives the element mode (all on → Adopt NEW · mixed → Hand-merge · none → Keep).
-            cb.Checked += delegate { OnHunkToggled(entry, s, key, true); };
-            cb.Unchecked += delegate { OnHunkToggled(entry, s, key, false); };
-
-            return card;
-        }
-
         // ── toolbar legend (the modified swatch follows the hue toggle) ───────────────
 
         /// <summary>
@@ -1461,14 +1308,14 @@ namespace SlideCreater
             host.Children.Add(item);
         }
 
-        // ── effective hunks + state sync (the display/decision layer over the row model) ──
+        // ── effective hunks (the display/decision layer over the row model) ─────────────
 
         /// <summary>
-        /// The 3-way hunks the viewer and cards currently show: the element's manual list when
-        /// it matches this (reference, context) snapshot — user-driven splits are per-snapshot
-        /// (spec §3.4) — otherwise a fresh <see cref="ThreeWayLineDiff.GroupHunks"/> over the row
-        /// model with the current context window. Reference-invariant: changing the reference
-        /// never changes this list, only the coloring.
+        /// The 3-way hunks the viewer currently shows: the element's manual list when it matches
+        /// this (reference, context) snapshot — user-driven splits are per-snapshot (spec §3.4) —
+        /// otherwise a fresh <see cref="ThreeWayLineDiff.GroupHunks"/> over the row model with the
+        /// current context window. Reference-invariant: changing the reference never changes this
+        /// list, only the coloring.
         /// </summary>
         private List<ThreeWayHunk> EffectiveHunks(ElementDiff entry, ElementUiState s)
         {
@@ -1481,109 +1328,12 @@ namespace SlideCreater
             return ThreeWayLineDiff.GroupHunks(rows, _contextLines);
         }
 
-        /// <summary>The decision-map key for one (sub-)hunk: its 0-based row span.</summary>
-        private static string HunkKey(ThreeWayHunk h)
-        {
-            return h.FirstRow + "-" + h.LastRow;
-        }
-
-        /// <summary>
-        /// Re-syncs the element's decision state to the effective hunks: resizes
-        /// <see cref="ElementUiState.HunkAdopt"/> (index = position in the effective list) from
-        /// the stored decisions — or the classification default when a span has none yet — and
-        /// re-derives the 2-way <see cref="ElementUiState.Hunks"/> that
-        /// <see cref="ComposeHandMerged"/> walks for the hand-merge prefill. Called after every
-        /// change to the effective list (context, reference, splits, reset) and on each BuildDetail.
-        /// </summary>
-        private void SyncHunkState(ElementDiff entry, ElementUiState s)
-        {
-            List<ThreeWayHunk> eff = EffectiveHunks(entry, s);
-            bool defaultAdopt = entry.Classification == ChunkClassification.GENERATED_UPDATED;
-
-            if (s.HunkAdopt == null || s.HunkAdopt.Length != eff.Count)
-            {
-                s.HunkAdopt = new bool[eff.Count];
-            }
-
-            for (int i = 0; i < eff.Count; i++)
-            {
-                string key = HunkKey(eff[i]);
-                if (s.HunkDecisions == null || !s.HunkDecisions.TryGetValue(key, out bool v))
-                {
-                    v = defaultAdopt;
-                }
-                s.HunkAdopt[i] = v;
-            }
-
-            List<ThreeWayLineRow> rows = entry.ThreeWayLines ?? new List<ThreeWayLineRow>();
-            var twoWay = new List<Hunk>(eff.Count);
-            foreach (ThreeWayHunk h in eff)
-            {
-                twoWay.Add(DeriveTwoWayHunk(rows, h));
-            }
-            s.Hunks = twoWay;
-        }
-
-        /// <summary>
-        /// One 2-way <see cref="Hunk"/> for a (sub-)hunk span — the shape
-        /// <see cref="ComposeHandMerged"/> needs: 1-based start lines in each side's text
-        /// (<c>count of that side's non-null cells before the span + 1</c>, so a pure insertion
-        /// lands after its preceding line), the per-side line counts, and the concatenated cell
-        /// texts (terminators included — exact substrings of each side).
-        /// </summary>
-        private static Hunk DeriveTwoWayHunk(List<ThreeWayLineRow> rows, ThreeWayHunk h)
-        {
-            int curBefore = 0;
-            int newBefore = 0;
-            for (int i = 0; i < h.FirstRow; i++)
-            {
-                if (rows[i].Current != null)
-                {
-                    curBefore++;
-                }
-                if (rows[i].New != null)
-                {
-                    newBefore++;
-                }
-            }
-
-            var curSb = new System.Text.StringBuilder();
-            var newSb = new System.Text.StringBuilder();
-            int curCount = 0;
-            int newCount = 0;
-            for (int i = h.FirstRow; i <= h.LastRow; i++)
-            {
-                if (rows[i].Current != null)
-                {
-                    curCount++;
-                    curSb.Append(rows[i].Current);
-                }
-                if (rows[i].New != null)
-                {
-                    newCount++;
-                    newSb.Append(rows[i].New);
-                }
-            }
-
-            return new Hunk
-            {
-                IsChange = true,
-                CurrentStartLine = curBefore + 1,
-                CurrentLineCount = curCount,
-                NewStartLine = newBefore + 1,
-                NewLineCount = newCount,
-                CurrentText = curSb.ToString(),
-                NewText = newSb.ToString(),
-            };
-        }
-
         // ── viewer re-render entry points (called from the xaml.cs handlers) ────────────
 
         /// <summary>
-        /// Re-renders the live three-way viewer in place — the pane grid AND the hunk cards
-        /// (a card's hdiff lines are reference-dependent). Used after a reference change, a
-        /// split/reset, and a collapse toggle; the classification notes below the panes keep
-        /// their position.
+        /// Re-renders the live three-way viewer in place — the pane grid. Used after a reference
+        /// change, a split/reset, and a collapse toggle; the classification notes below the panes
+        /// keep their position.
         /// </summary>
         private void RerenderViewer(ElementDiff entry)
         {
@@ -1592,10 +1342,7 @@ namespace SlideCreater
                 return;
             }
 
-            ElementUiState s = StateFor(entry);
-            SyncHunkState(entry, s);
             RebuildPaneGrid(entry);
-            RebuildHunkCards(entry, s);
         }
 
         /// <summary>

@@ -1157,6 +1157,27 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 **Note:** WPF can't run headless, so this is manual-only; the engine half (`ThreeWayLineDiff.Diff` / `GroupHunks` / `CanSplit` / `Split`) is unit-tested (`ThreeWayLineDiffTests`, 34 tests) and the differ wiring by `ThreeWayChunkDifferTests`. Mechanism: new partial file `SlideCreater\LSBReImportDiffUI.ThreeWay.cs` (row-triple viewer, always-folded item stream, per-pane gutters, hunk headers with split buttons + reset, collapse toggles that rebuild the item stream from scratch each render, per-(sub-)hunk cards in `diffExtrasHost`, char-level marks ported from the mock's capped-LCS `charDiff`); `ElementUiState` gains `ManualHunks` / `ManualRef`+`ManualCtx` / `HunkDecisions` (key `{FirstRow}-{LastRow}`) / `OpenStretches`; element-switch invalidation clears the old entry's manual state + decisions but keeps open stretches. Retired: `MergedAgainstReference`, the amber span tint, R3-1 markers, the ±10 stepper, scroll sync, and the per-classification pane layouts.
 
+### R45 — Round 5 Phase A: decision state model + merge-product composition (hand-merge flow retired)
+
+> **Supersedes (decision zone only, 2026-11-26):** R44's per-(sub-)hunk decision cards ("adopt NEW for this hunk" checkboxes), the all/mixed/none mode derivation, and the hand-merge editor + `Hand-merge…` button — replaced by span-keyed per-hunk version picks (`HunkPicks`) with [Adopt NEW] / [Keep current] as bulk-pick actions (D5). The 3-pane viewer, header split buttons, context combo, reference selector, ADDED/REMOVED buttons and the "Remove from project" checkbox are unchanged.
+
+**Setup:** R15's hand-crafted conflict setup (a CONFLICT element whose hunk reads `changed 7–8, 10` — date line, time line, CCLI addition) plus R4's GENERATED_UPDATED row.
+
+**Steps:**
+1. **Conflict element:** select the CONFLICT row → no decision cards below the panes; the note offers per-hunk picks from the hunk headers (Phase C) or the bulk actions; the decision bar shows [Adopt NEW] · [Keep current] + "Remove from project" — no "Hand-merge…" button, no hand-merge editor.
+2. **Bulk adopt:** click **Adopt NEW** → label "Decision: ADOPT NEW — applied to this element"; `Apply selection…` → the element's text in the project is exactly the NEW text (every line, terminators included).
+3. **Bulk keep:** on a fresh conflict row click **Keep current** → label "Decision: KEEP CURRENT — new changes discarded"; apply → the element keeps its CURRENT text byte-exact.
+4. **Split + reset after bulk pick:** from step 2's state split the hunk before line 10 (two sub-hunk headers render, no cards); `reset splits` restores the single default hunk; `Apply selection…` still applies the full NEW text (the element mode persists across re-grouping).
+5. **Remove-from-project precedence:** on a conflict row tick "Remove from project" → label "Decision: REMOVE from project"; click **Adopt NEW** → the checkbox auto-unchecks (R2-6); with it ticked, apply removes the element from the project.
+6. **Generated-updated default:** select R4's updated row and `Apply defaults…` without touching anything → the NEW text is applied (the classification default).
+
+**Expect:**
+- The window opens and every round-4 viewer mechanic still works (reference selector recolors only, context re-groups hunks, splits invalidate per snapshot) — the retired controls are gone: no cards, no hand-merge editor, no "Hand-merge…" button.
+- Applying a bulk-picked element writes exactly that side's text into the project (byte-exact incl. terminators — reconstruction invariant).
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **464/464**; new `SlideCreaterTests` suite green (`MergeProductComposerTests`) covering all pick combinations, edits winning, dropped lines and terminator preservation.
+
+**Note:** WPF is manual-only; the composition half is unit-tested headlessly in `SlideCreaterTests\MergeProductComposerTests.cs` (new test project referencing SlideCreater). Mechanism: `ElementUiState.HunkDecisions` / `HunkAdopt` / `HandEdit` / the derived 2-way `Hunks` are replaced by span-keyed `HunkPicks` (`Dictionary<string, HunkPick>`) + `HunkLineEdits` (row → user text; written from Phase D on); `DecisionMode.HandMerged`, `_handMergePanel`/`_handMergeEditor`, `PrefillHandMerge`, `ComposeHandMerged`, the hunk-card strip (`RebuildHunkCards`/`MakeThreeWayCard`) and the all/mixed/none derivation are retired; [Adopt NEW] / [Keep current] become bulk picks (D5); `ApplySplit` inherits an explicit parent pick into both sub-hunks (D3). New pure helper `SlideCreater\MergeProductComposer.cs`: `ComposeMergeProduct(entry, picks, edits)` + the shared per-line provenance (`ctx / from-base / from-current / from-new / user / unresolved / dropped`). Materialization still keys off the derived mode — full D7 picks+edits materialization lands in Phase E.
+
 ---
 
 ## 4. Deferred items visible in this matrix (for the log, not failures)
@@ -1222,5 +1243,6 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R42 Proposal A: diff-first rework (grouped sidebar · decision bar · chips · tabs · preview) | | | WPF-only (render + interaction); gates: build 0/339, tests 422/422 |
 | R43 S1 enhancement: sidebar sort-mode toggle (Grouped ↔ Source order) | | | WPF-only; gates: build 0/339, tests 422/422 |
 | R44 W5.3 Round-4 Style B: 3-pane row-triple viewer + split + cards | | | WPF-only (render + interaction); engine half unit-tested (`ThreeWayLineDiffTests` 34/34, `ThreeWayChunkDifferTests`); gates: build 0/339, tests 464/464 |
+| R45 Round 5 Phase A: decision state model + merge-product composition | | | WPF manual (window opens; bulk actions apply byte-exact); composition half unit-tested (`MergeProductComposerTests` 18/18 in the new `SlideCreaterTests` project); gates: build 0/339, engine tests 464/464 |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

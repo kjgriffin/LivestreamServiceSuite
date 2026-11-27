@@ -101,10 +101,6 @@ namespace SlideCreater
 
         // The live parts of the current detail pane (reassigned on every BuildDetail).
         private TextBlock _decisionLabel;
-        private Border _handMergePanel;
-        private TextBox _handMergeEditor;
-        private List<CheckBox> _hunkCheckboxes = new List<CheckBox>();
-        private bool _suppressHunkEvents;
         // R2-6: the CONFLICT pane's "Remove from project" checkbox — one detail pane at a
         // time, reassigned on every BuildDetail like the other live references.
         private CheckBox _removeConflictCb;
@@ -134,11 +130,6 @@ namespace SlideCreater
         // whole panes zone so the legend swatch and button labels stay in sync.
         private bool _charMarks = true;
         private bool _modifiedHueBlue = false;
-
-        // W5.3: the live hunk-card strip inside diffExtrasHost (null when the current
-        // classification has no per-hunk cards) — rebuilt in place on every viewer re-render,
-        // since a card's hdiff lines are reference-dependent. _hunkCheckboxes mirrors it.
-        private StackPanel _hunkCardsHost;
 
         // R3-5: the open "Colors…" picker window (null when closed) — one at a time; the
         // button re-activates a live picker and builds a fresh one (pre-populated with the
@@ -179,14 +170,17 @@ namespace SlideCreater
         private string _previewStoredNew;
         private string _previewBaseRaw;
 
-        /// <summary>The decision mode for one element (W5.3).</summary>
+        /// <summary>
+        /// The decision mode for one element (W5.3). Round 5 keeps only the derived outcomes
+        /// materialization consumes (Phase E): per-hunk version picks (<see cref="ElementUiState.HunkPicks"/>)
+        /// are the source of truth, and [Adopt NEW] / [Keep current] set these as bulk picks (D5).
+        /// </summary>
         private enum DecisionMode
         {
             /// <summary>No override — the classification default applies.</summary>
             Auto,
             AdoptNew,
             KeepCurrent,
-            HandMerged,
         }
 
         /// <summary>ui-improvement item 2b: which side a pane's lines are diffed against.</summary>
@@ -198,41 +192,44 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// The user's per-element UI state (W5.3). <see cref="HandEdit"/> is <c>null</c> until
-        /// the user first produces a hand-merge (the prefill is stored there the moment the
-        /// editor is filled — so an empty string is a deliberate, legal merge);
-        /// <see cref="HunkAdopt"/> mirrors the hunk-card checkboxes (index = position in the
-        /// effective 3-way hunk list); <see cref="Hunks"/> is the derived 2-way hunk list for
-        /// that same list (load-bearing for <c>ComposeHandMerged</c>). The W5.3 split/decision
-        /// fields: <see cref="ManualHunks"/> is the user-driven sub-hunk list (null = defaults),
-        /// stamped with the (reference, context) snapshot it was created under — a reference or
-        /// context change re-derives the default hunks; <see cref="HunkDecisions"/> maps each
-        /// (sub-)hunk's row span to its adopt/keep decision and survives re-grouping (decisions
-        /// are keyed by span, not position); <see cref="OpenStretches"/> holds the expanded "+N"
-        /// collapse keys and survives split reset/invalidation.
+        /// The user's per-element UI state (W5.3, round 5 Phase A). The W5.3 split fields:
+        /// <see cref="ManualHunks"/> is the user-driven sub-hunk list (null = defaults), stamped
+        /// with the (reference, context) snapshot it was created under — a reference or context
+        /// change re-derives the default hunks; <see cref="OpenStretches"/> holds the expanded "+N"
+        /// collapse keys and survives split reset/invalidation. Round 5 decision state:
+        /// <see cref="HunkPicks"/> maps each (sub-)hunk's row span to its version pick and
+        /// survives re-grouping (picks are keyed by span, not position); a hunk with no explicit
+        /// pick shows its classification default (CONFLICT unresolved / GENERATED_UPDATED
+        /// implicit NEW). <see cref="HunkLineEdits"/> maps aligned-row index → the user's merge-
+        /// display text for that row (Phase D writes it; changing a hunk's pick clears the rows
+        /// inside it — D14).
         /// </summary>
         private class ElementUiState
         {
             public DecisionMode Mode = DecisionMode.Auto;
-            public bool[] HunkAdopt;
-            public string HandEdit;
             // R2-6: the "Remove from project" strategy — the UI mirror of the engine's
             // Delete decision. Default is per classification (set in StateFor): REMOVED
             // (unedited dropped) starts checked (REMOVE is the engine default); CONFLICT
             // (user-edited dropped) starts unchecked (KeepCurrent is the default — the user
-            // picks the strategy: keep / adopt / hand-merge / remove).
+            // picks the strategy: keep / adopt / remove).
             public bool RemoveFromProject;
             public bool AddToProject = true;
-            public List<Hunk> Hunks;
 
             // W5.3: user-driven hunk splits (spec §3.4) — null list = the default grouping.
             public List<ThreeWayHunk> ManualHunks;
             public ReferenceSide? ManualRef;   // the snapshot key: reference side …
             public int? ManualCtx;             // … and context window the splits were made under
 
-            // W5.3: per-(sub-)hunk decisions, keyed "{FirstRow}-{LastRow}" → adopt NEW?
-            // (null until the first decision — undecided cards show the classification default).
-            public Dictionary<string, bool> HunkDecisions;
+            // Round 5 (Phase A): per-(sub-)hunk version picks, keyed "{FirstRow}-{LastRow}" →
+            // the picked version. Null until the first pick — unpicked hunks show their
+            // classification default. D3: splitting inherits an explicit parent pick into both
+            // sub-hunks; a hunk at its default starts undecided after a split.
+            public Dictionary<string, HunkPick> HunkPicks;
+
+            // Round 5 (Phase A): merge-display line edits — aligned-row index → user text
+            // (may span multiple lines). Written by the merge pane (Phase D); a hunk's pick
+            // change clears every row inside it (D14), clearing to unresolved keeps them.
+            public Dictionary<int, string> HunkLineEdits = new Dictionary<int, string>();
 
             // W5.3: expanded "+N" collapse keys ("above", "gap{i}", "tail", "below") — survives
             // split reset/invalidation so the view reopens where it was.
@@ -1182,9 +1179,9 @@ namespace SlideCreater
 
         private void BuildDetail(ElementDiff entry)
         {
-            // W5.3: leaving an element discards its user-driven split state and per-hunk
-            // decisions (the mock's manual snapshot + adopted/rejected sets are per-viewed-
-            // element); the expanded "+N" stretches survive so the view reopens where it was.
+            // W5.3: leaving an element discards its user-driven split state and per-hunk picks
+            // (the mock's manual snapshot + pick set are per-viewed-element); the expanded "+N"
+            // stretches survive so the view reopens where it was.
             if (_currentEntry != null && _currentEntry != entry)
             {
                 ElementUiState old;
@@ -1193,7 +1190,7 @@ namespace SlideCreater
                     old.ManualHunks = null;
                     old.ManualRef = null;
                     old.ManualCtx = null;
-                    old.HunkDecisions = null;
+                    old.HunkPicks = null;
                 }
             }
 
@@ -1209,12 +1206,7 @@ namespace SlideCreater
 
             // Rebind the live references (they belong to the pane we are about to build).
             _decisionLabel = null;
-            _handMergePanel = null;
-            _handMergeEditor = null;
-            _hunkCheckboxes = new List<CheckBox>();
-            _hunkCardsHost = null;
             _removeConflictCb = null;
-            _suppressHunkEvents = true;
 
             if (entry == null)
             {
@@ -1226,10 +1218,8 @@ namespace SlideCreater
                 return;
             }
 
-            // The state is needed by the header note below — resolve it before building the head,
-            // and sync its hunk state to the current (reference, context) snapshot.
+            // The state is needed by the header note below — resolve it before building the head.
             ElementUiState s = StateFor(entry);
-            SyncHunkState(entry, s);
 
             // S2: detail header — name + classification chip + the human reason + the asset
             // count on one line, the warnings (malformed / identity-guess) below it. The
@@ -1357,7 +1347,7 @@ namespace SlideCreater
             BuildPanes(entry);
 
             // S2: the human note for the classification (the mockup's dnote) sits under the
-            // panes; the per-class extras (hunk cards, hand-merge) follow in diffExtrasHost.
+            // panes; the per-class decision controls follow in diffExtrasHost / decisionBar.
             diffExtrasHost.Children.Add(MakeDetailNote(NoteFor(entry, s)));
 
             switch (entry.Classification)
@@ -1383,8 +1373,6 @@ namespace SlideCreater
 
             BuildAssetPanel(entry);
             RefreshPreview(entry);
-
-            _suppressHunkEvents = false;
         }
 
         /// <summary>
@@ -1400,7 +1388,7 @@ namespace SlideCreater
                 {
                     int hunks = EffectiveHunks(entry, s).Count;
                     return hunks + (hunks == 1 ? " hunk disagrees" : " hunks disagree")
-                           + " — decide per hunk below, then act on the whole element.";
+                           + " — pick a version per hunk from its header, or act on the whole element.";
                 }
 
                 case ChunkClassification.GENERATED_UPDATED:
@@ -1945,25 +1933,20 @@ namespace SlideCreater
             return box;
         }
 
-        // ── W5.3: CONFLICT — per-hunk decisions + global controls ─────────────
+        // ── Round 5: CONFLICT — bulk-pick actions + remove-from-project ─────────
 
         private void BuildConflictControls(ElementDiff entry, ElementUiState s)
         {
-            // W5.3 (round 4): the per-(sub-)hunk decision cards live in diffExtrasHost after
-            // the note — one card per effective 3-way hunk, in hunk order; RebuildHunkCards
-            // fills them alongside the viewer and re-fills them on every viewer re-render.
+            // Round 5 (Phase A): per-hunk version picks live in the hunk headers (Phase C); until
+            // then the decision bar's bulk actions pick a version for every effective hunk at
+            // once (D5). Unresolved hunks keep their current text on apply.
             diffExtrasHost.Children.Add(MakeDetailNote(
-                "Per-hunk decisions — tick \"adopt NEW for this hunk\" on each hunk you want from the new run. " +
-                "All on → Adopt NEW · all off → Keep Current · mixed → Hand-merge (pre-filled below)."));
+                "Pick a version per hunk from its header, or use the bulk actions below to set every hunk at once. " +
+                "Unresolved hunks keep their current text."));
 
-            _hunkCardsHost = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
-            diffExtrasHost.Children.Add(_hunkCardsHost);
-            RebuildHunkCards(entry, s);
-
-            // S4: the decision bar — [Adopt NEW] [Keep current] [Hand-merge…] plus the R2-6
-            // "Remove from project" checkbox (a user-edited element the new service dropped
-            // — the acceptance is keep / remove / hand-merge). Picking any content mode
-            // unchecks it (SetMode clears the flag).
+            // S4: the decision bar — [Adopt NEW] / [Keep current] as BULK PICKS (D5) plus the R2-6
+            // "Remove from project" checkbox (a user-edited element the new service dropped —
+            // it wins over the content picks). Picking a content mode unchecks it.
             var row = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -1971,7 +1954,6 @@ namespace SlideCreater
             };
             row.Children.Add(MakeDecisionButton("Adopt NEW", delegate { SetMode(entry, s, DecisionMode.AdoptNew); }, primary: true));
             row.Children.Add(MakeDecisionButton("Keep current", delegate { SetMode(entry, s, DecisionMode.KeepCurrent); }));
-            row.Children.Add(MakeDecisionButton("Hand-merge…", delegate { SetMode(entry, s, DecisionMode.HandMerged); }));
             _removeConflictCb = new CheckBox
             {
                 Content = "Remove from project",
@@ -1986,54 +1968,7 @@ namespace SlideCreater
             row.Children.Add(_removeConflictCb);
             decisionBar.Children.Add(row);
 
-            // The per-hunk cards and the hand-merge editor live in the Diff tab (S4).
-            _handMergePanel = BuildHandMergePanel(entry, s);
-            diffExtrasHost.Children.Add(_handMergePanel);
             UpdateDecisionLabel(entry, s);
-            _handMergePanel.Visibility = s.Mode == DecisionMode.HandMerged ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        /// <summary>
-        /// W5.3 (round 4): one decision card was toggled — writes the element's stored
-        /// decision for that hunk's row span (<see cref="ElementUiState.HunkDecisions"/>),
-        /// re-syncs the derived state, and re-derives the whole-element mode from the
-        /// all/mixed/none mapping (all on → Adopt NEW · mixed → Hand-merge · none → Keep
-        /// Current). The guard bails on programmatic checkbox sets (<see cref=
-        /// "_suppressHunkEvents"/>) and on stale cards whose element is no longer current.
-        /// </summary>
-        private void OnHunkToggled(ElementDiff entry, ElementUiState s, string key, bool adopt)
-        {
-            if (_suppressHunkEvents || _currentEntry != entry)
-            {
-                return;
-            }
-
-            if (s.HunkDecisions == null)
-            {
-                s.HunkDecisions = new Dictionary<string, bool>();
-            }
-            s.HunkDecisions[key] = adopt;
-
-            SyncHunkState(entry, s); // HunkAdopt + the 2-way Hunks from the stored decisions
-
-            bool allAdopt = true;
-            bool anyAdopt = false;
-            foreach (bool b in s.HunkAdopt)
-            {
-                if (b)
-                {
-                    anyAdopt = true;
-                }
-                else
-                {
-                    allAdopt = false;
-                }
-            }
-
-            DecisionMode mode = allAdopt
-                ? DecisionMode.AdoptNew
-                : anyAdopt ? DecisionMode.HandMerged : DecisionMode.KeepCurrent;
-            SetMode(entry, s, mode, prefillHandEdit: mode == DecisionMode.HandMerged);
         }
 
         // ── W5.3: context-window combo (viewer toolbar) ────────────────────────
@@ -2070,13 +2005,10 @@ namespace SlideCreater
         /// <summary>
         /// Re-runs the hunk grouping with the picked context window and rebuilds the detail.
         /// The user-driven splits were made under the old (reference, context) snapshot, so they
-        /// are invalidated — but the per-hunk decisions SURVIVE: they are keyed by row span, not
-        /// position, so a span that still exists keeps its decision (the mock's behavior). The
-        /// hand-merge prefill was composed from the old hunks, so it is dropped and re-composed
-        /// the next time Hand-merge is requested. Finally, when the user has made at least one
-        /// explicit decision, the element mode is re-derived from the surviving decisions (all →
-        /// Adopt NEW · mixed → Hand-merge · none → Keep Current); a fresh element stays Auto
-        /// ("none yet").
+        /// are invalidated — but the per-hunk picks SURVIVE: they are keyed by row span, not
+        /// position, so a span that still exists keeps its pick (the mock's behavior). The
+        /// element mode is an explicit whole-element choice from the bulk actions and persists
+        /// across re-grouping.
         /// </summary>
         private void ContextCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
@@ -2113,55 +2045,27 @@ namespace SlideCreater
             ElementUiState s = StateFor(entry);
 
             // The context changes hunk boundaries — invalidate the user-driven splits (they were
-            // made under the old snapshot). Decisions survive (keyed by row span), but the
-            // hand-merge prefill was composed from the old hunks.
+            // made under the old snapshot). Picks survive (keyed by row span), and the element
+            // mode persists as an explicit whole-element choice.
             s.ManualHunks = null;
             s.ManualRef = null;
             s.ManualCtx = null;
-            s.HandEdit = null;
 
             _suppressContextEvent = true;
             BuildDetail(entry);
             _suppressContextEvent = false;
-
-            // Re-derive the element mode from the surviving decisions (the mock re-derives on
-            // every render) — only when the user has made at least one explicit decision.
-            if (s.HunkDecisions != null && s.HunkDecisions.Count > 0)
-            {
-                bool all = true;
-                bool any = false;
-                foreach (bool b in s.HunkAdopt)
-                {
-                    if (b)
-                    {
-                        any = true;
-                    }
-                    else
-                    {
-                        all = false;
-                    }
-                }
-
-                DecisionMode m = all ? DecisionMode.AdoptNew : any ? DecisionMode.HandMerged : DecisionMode.KeepCurrent;
-                SetMode(entry, s, m, prefillHandEdit: m == DecisionMode.HandMerged);
-            }
         }
 
         // ── W5.3: GENERATED_UPDATED controls ──────────────────────────────────
 
         private void BuildGeneratedControls(ElementDiff entry, ElementUiState s)
         {
-            // W5.3 (round 4): per-(sub-)hunk decision cards for GENERATED_UPDATED too — adopt NEW
-            // is the default per hunk; unticking a hunk keeps its current text (mixed → Hand-merge).
+            // Round 5 (Phase A): the new run's changes are adopted by default per hunk (D4); the
+            // bulk actions below pick a version for every effective hunk at once (per-hunk picks
+            // land in the hunk headers — Phase C).
             diffExtrasHost.Children.Add(MakeDetailNote(
-                "Per-hunk decisions — the new run's changes are adopted by default. Untick a hunk to keep its current text."));
+                "The new run's changes are adopted by default. Use the bulk actions below to set every hunk at once, or pick a version per hunk from its header."));
 
-            _hunkCardsHost = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
-            diffExtrasHost.Children.Add(_hunkCardsHost);
-            RebuildHunkCards(entry, s);
-
-            // S4: [Adopt NEW] [Keep current] [Hand-merge…] in the decision bar; the hand-merge
-            // editor (pre-filled with NEW on demand) lives in the Diff tab.
             var row = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -2169,73 +2073,9 @@ namespace SlideCreater
             };
             row.Children.Add(MakeDecisionButton("Adopt NEW", delegate { SetMode(entry, s, DecisionMode.AdoptNew); }, primary: true));
             row.Children.Add(MakeDecisionButton("Keep current", delegate { SetMode(entry, s, DecisionMode.KeepCurrent); }));
-            row.Children.Add(MakeDecisionButton("Hand-merge…", delegate { SetMode(entry, s, DecisionMode.HandMerged); }));
             decisionBar.Children.Add(row);
 
-            _handMergePanel = BuildHandMergePanel(entry, s);
-            diffExtrasHost.Children.Add(_handMergePanel);
             UpdateDecisionLabel(entry, s);
-            _handMergePanel.Visibility = s.Mode == DecisionMode.HandMerged ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        // ── W5.3: hand-merge editor ───────────────────────────────────────────
-
-        private Border BuildHandMergePanel(ElementDiff entry, ElementUiState s)
-        {
-            var border = new Border
-            {
-                Background = new SolidColorBrush(Color.FromRgb(0xF4, 0xF9, 0xF4)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0xB0, 0xD0, 0xB0)),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(3),
-                Padding = new Thickness(8),
-                Margin = new Thickness(0, 8, 0, 0),
-            };
-
-            var stack = new StackPanel();
-            stack.Children.Add(new TextBlock
-            {
-                Text = "Hand-merged text — used verbatim. An empty box is a legal merge (the engine keeps the CURRENT body and warns).",
-                FontSize = 11,
-                Margin = new Thickness(0, 0, 0, 4),
-                TextWrapping = TextWrapping.Wrap,
-            });
-
-            var box = new TextBox
-            {
-                Text = s.HandEdit ?? "",
-                AcceptsReturn = true,
-                AcceptsTab = true,
-                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                FontSize = 11,
-                Height = 160,
-                BorderThickness = new Thickness(1),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0xC0, 0xC0, 0xC0)),
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            };
-            box.TextChanged += delegate { s.HandEdit = box.Text; };
-            _handMergeEditor = box;
-            stack.Children.Add(box);
-
-            var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
-            btnRow.Children.Add(MakeDecisionButton("Paste CURRENT", delegate { InsertAtCaret(box, entry.CurrentText); }));
-            btnRow.Children.Add(MakeDecisionButton("Paste NEW", delegate { InsertAtCaret(box, entry.NewText); }));
-            stack.Children.Add(btnRow);
-
-            border.Child = stack;
-            return border;
-        }
-
-        private static void InsertAtCaret(TextBox box, string text)
-        {
-            int start = box.SelectionStart;
-            int length = box.SelectionLength;
-            string before = box.Text.Substring(0, start);
-            string after = box.Text.Substring(start + length);
-            box.Text = before + text + after;
-            box.SelectionStart = before.Length + text.Length;
-            box.SelectionLength = 0;
-            box.Focus();
         }
 
         // ── W5.3: ADDED / REMOVED controls ────────────────────────────────────
@@ -2286,7 +2126,12 @@ namespace SlideCreater
 
         // ── W5.3: shared decision plumbing ────────────────────────────────────
 
-        private void SetMode(ElementDiff entry, ElementUiState s, DecisionMode mode, bool prefillHandEdit = false)
+        /// <summary>
+        /// The decision bar's whole-element action (round 5, D5): a BULK PICK — every effective
+        /// hunk gets the picked version, keyed by row span so it survives re-grouping. Also sets
+        /// the derived mode materialization consumes and cancels "Remove from project" (R2-6).
+        /// </summary>
+        private void SetMode(ElementDiff entry, ElementUiState s, DecisionMode mode)
         {
             s.Mode = mode;
 
@@ -2298,57 +2143,16 @@ namespace SlideCreater
                 _removeConflictCb.IsChecked = false;
             }
 
-            if (mode == DecisionMode.HandMerged)
+            HunkPick pick = mode == DecisionMode.AdoptNew ? HunkPick.New : HunkPick.Current;
+            List<ThreeWayHunk> eff = EffectiveHunks(entry, s);
+            if (s.HunkPicks == null)
             {
-                if (prefillHandEdit && s.HandEdit == null)
-                {
-                    s.HandEdit = PrefillHandMerge(entry, s);
-                }
-
-                if (_handMergeEditor != null && _handMergeEditor.Text != (s.HandEdit ?? ""))
-                {
-                    _handMergeEditor.Text = s.HandEdit ?? "";
-                }
-
-                if (_handMergePanel != null)
-                {
-                    _handMergePanel.Visibility = Visibility.Visible;
-                }
+                s.HunkPicks = new Dictionary<string, HunkPick>();
             }
-            else
+
+            for (int i = 0; i < eff.Count; i++)
             {
-                bool allAdopt = mode == DecisionMode.AdoptNew;
-                _suppressHunkEvents = true;
-                try
-                {
-                    for (int i = 0; i < _hunkCheckboxes.Count; i++)
-                    {
-                        _hunkCheckboxes[i].IsChecked = allAdopt;
-                    }
-
-                    // The whole-element choice becomes an explicit decision on EVERY effective hunk —
-                    // so the mode survives a later re-grouping (context change) and can be restored.
-                    List<ThreeWayHunk> eff = EffectiveHunks(entry, s);
-                    if (s.HunkDecisions == null)
-                    {
-                        s.HunkDecisions = new Dictionary<string, bool>();
-                    }
-                    for (int i = 0; i < eff.Count; i++)
-                    {
-                        s.HunkDecisions[HunkKey(eff[i])] = allAdopt;
-                    }
-                }
-                finally
-                {
-                    _suppressHunkEvents = false;
-                }
-
-                SyncHunkState(entry, s); // HunkAdopt + the 2-way Hunks from the decisions just written
-
-                if (_handMergePanel != null)
-                {
-                    _handMergePanel.Visibility = Visibility.Collapsed;
-                }
+                s.HunkPicks[MergeProductComposer.HunkSpanKey(eff[i])] = pick;
             }
 
             UpdateDecisionLabel(entry, s);
@@ -2405,34 +2209,15 @@ namespace SlideCreater
                         text = "Decision: KEEP CURRENT — new changes discarded";
                         break;
 
-                    case DecisionMode.HandMerged:
-                        text = "Decision: HAND-MERGED — the text you edited is used verbatim";
-                        break;
-
                     default:
                         text = cls == ChunkClassification.CONFLICT
-                            ? "Decision: none yet — tick the hunks, or pick an action"
+                            ? "Default: KEEP CURRENT — pick a version per hunk, or act on the whole element"
                             : "Default: Adopt NEW — change with the buttons";
                         break;
                 }
             }
 
             _decisionLabel.Text = text;
-        }
-
-        private static string PrefillHandMerge(ElementDiff entry, ElementUiState s)
-        {
-            switch (entry.Classification)
-            {
-                case ChunkClassification.CONFLICT:
-                    return ComposeHandMerged(entry, s);
-
-                case ChunkClassification.GENERATED_UPDATED:
-                    return entry.NewText ?? "";
-
-                default:
-                    return entry.CurrentText ?? "";
-            }
         }
 
         /// <summary>
@@ -3863,59 +3648,11 @@ namespace SlideCreater
             }
 
             s = new ElementUiState();
-            // W5.3: HunkAdopt is sized by SyncHunkState (from the effective 3-way hunk list),
-            // not here — the old default-context sizing went with the 2-way re-diff.
             // R2-6: REMOVE is the default only for unedited dropped elements (REMOVED);
             // a user-edited dropped element is a CONFLICT and keeps its KeepCurrent default.
             s.RemoveFromProject = entry.Classification == ChunkClassification.REMOVED;
             _uiState[entry] = s;
             return s;
-        }
-
-        /// <summary>
-        /// W5.3: the fallback 2-way hunk list for an element with no derived list — the old
-        /// default-context behavior (the engine's stored hunks, or one pseudo-hunk over the whole
-        /// body when the texts differ). Only reached through <see cref="ActiveHunks"/> when a
-        /// state carries none.
-        /// </summary>
-        private static List<Hunk> FallbackTwoWayHunks(ElementDiff entry)
-        {
-            if (entry.Hunks != null && entry.Hunks.Count > 0)
-            {
-                return entry.Hunks;
-            }
-
-            // No hunk data (only CONFLICT / GENERATED_UPDATED carry real hunks) — treat the whole
-            // body as one pseudo-hunk when the texts actually differ.
-            if (entry.BaseText != entry.CurrentText
-                || entry.CurrentText != entry.NewText
-                || entry.BaseText != entry.NewText)
-            {
-                var hunk = new Hunk
-                {
-                    IsChange = true,
-                    CurrentStartLine = 1,
-                    CurrentLineCount = CountLines(entry.CurrentText),
-                    NewStartLine = 1,
-                    NewLineCount = CountLines(entry.NewText),
-                    CurrentText = entry.CurrentText,
-                    NewText = entry.NewText,
-                };
-                return new List<Hunk> { hunk };
-            }
-
-            return new List<Hunk>();
-        }
-
-        /// <summary>
-        /// The 2-way hunks the detail pane currently shows: the list derived from the effective
-        /// 3-way hunks in <see cref="ElementUiState.Hunks"/> (synced by SyncHunkState on every
-        /// BuildDetail / viewer re-render), falling back to <see cref="FallbackTwoWayHunks"/>
-        /// when a state carries none.
-        /// </summary>
-        private static List<Hunk> ActiveHunks(ElementDiff entry, ElementUiState s)
-        {
-            return s != null && s.Hunks != null ? s.Hunks : FallbackTwoWayHunks(entry);
         }
 
         private static int CountLines(string text)
@@ -3941,88 +3678,6 @@ namespace SlideCreater
             }
 
             return count;
-        }
-
-        private static string ComposeHandMerged(ElementDiff entry, ElementUiState s)
-        {
-            // ui-improvement item 2a: the prefill must follow the hunks that are *displayed*
-            // (a context re-diff changes hunk boundaries, so the stored HunkAdopt positions
-            // only map onto ActiveHunks).
-            List<Hunk> hunks = ActiveHunks(entry, s);
-            if (hunks.Count == 0)
-            {
-                return entry.CurrentText ?? "";
-            }
-
-            // Walk the hunks in order over the CURRENT text: gap lines are kept verbatim from
-            // CURRENT, and each hunk contributes its NEW text when adopted, its CURRENT text
-            // otherwise. Positions are monotone (hunks are disjoint and ordered).
-            string current = entry.CurrentText ?? "";
-            var sb = new StringBuilder();
-            int pos = 0;
-
-            for (int i = 0; i < hunks.Count; i++)
-            {
-                Hunk hunk = hunks[i];
-                if (hunk == null)
-                {
-                    continue;
-                }
-
-                int start = LineStartOffset(current, hunk.CurrentStartLine);
-                if (start < pos)
-                {
-                    start = pos;
-                }
-
-                sb.Append(current.Substring(pos, start - pos));
-
-                bool adopted = i < s.HunkAdopt.Length && s.HunkAdopt[i];
-                sb.Append(adopted ? (hunk.NewText ?? "") : (hunk.CurrentText ?? ""));
-
-                // Advance past this hunk's CURRENT-side span (the next gap starts after it).
-                int end = LineStartOffset(current, hunk.CurrentStartLine + hunk.CurrentLineCount);
-                if (end < start)
-                {
-                    end = start;
-                }
-                pos = end;
-            }
-
-            if (pos < current.Length)
-            {
-                sb.Append(current.Substring(pos));
-            }
-
-            return sb.ToString();
-        }
-
-        /// <summary>
-        /// The character offset where 1-based line <paramref name="line"/> begins (a <c>\n</c>
-        /// starts the next line; CRLF counts once). Line ≤ 1 → 0 (also the opposite-side-insertion
-        /// case); past the end → <c>text.Length</c>.
-        /// </summary>
-        private static int LineStartOffset(string text, int line)
-        {
-            if (string.IsNullOrEmpty(text) || line <= 1)
-            {
-                return 0;
-            }
-
-            int seen = 1; // the first line
-            for (int i = 0; i < text.Length; i++)
-            {
-                if (text[i] == '\n')
-                {
-                    seen++;
-                    if (seen >= line)
-                    {
-                        return i + 1;
-                    }
-                }
-            }
-
-            return text.Length;
         }
 
         /// <summary>
@@ -4099,28 +3754,14 @@ namespace SlideCreater
                             break;
                         }
 
-                        if (s == null || s.Mode == DecisionMode.Auto)
-                        {
-                            entry.Decision = DefaultDecisionFor(entry.Classification);
-                        }
-                        else if (s.Mode == DecisionMode.HandMerged)
-                        {
-                            entry.Decision = ChunkDecision.HandMerged;
-                            // HandEdit != null wins (an empty string is a deliberate merge — the
-                            // engine keeps the CURRENT body and warns); null → prefill.
-                            entry.HandMergedText = s.HandEdit ?? PrefillHandMerge(entry, s);
-                        }
-                        else
-                        {
-                            entry.Decision = s.Mode == DecisionMode.AdoptNew
+                        // Round 5 (Phase A): the derived mode stands in for materialization — full
+                        // picks+edits derivation (D7, via ComposeMergeProduct) lands in Phase E.
+                        entry.Decision = s == null || s.Mode == DecisionMode.Auto
+                            ? DefaultDecisionFor(entry.Classification)
+                            : s.Mode == DecisionMode.AdoptNew
                                 ? ChunkDecision.AdoptNew
                                 : ChunkDecision.KeepCurrent;
-                        }
-
-                        if (entry.Decision != ChunkDecision.HandMerged)
-                        {
-                            entry.HandMergedText = "";
-                        }
+                        entry.HandMergedText = "";
                         break;
 
                     default:
