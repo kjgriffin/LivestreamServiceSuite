@@ -1178,6 +1178,27 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 **Note:** WPF is manual-only; the composition half is unit-tested headlessly in `SlideCreaterTests\MergeProductComposerTests.cs` (new test project referencing SlideCreater). Mechanism: `ElementUiState.HunkDecisions` / `HunkAdopt` / `HandEdit` / the derived 2-way `Hunks` are replaced by span-keyed `HunkPicks` (`Dictionary<string, HunkPick>`) + `HunkLineEdits` (row → user text; written from Phase D on); `DecisionMode.HandMerged`, `_handMergePanel`/`_handMergeEditor`, `PrefillHandMerge`, `ComposeHandMerged`, the hunk-card strip (`RebuildHunkCards`/`MakeThreeWayCard`) and the all/mixed/none derivation are retired; [Adopt NEW] / [Keep current] become bulk picks (D5); `ApplySplit` inherits an explicit parent pick into both sub-hunks (D3). New pure helper `SlideCreater\MergeProductComposer.cs`: `ComposeMergeProduct(entry, picks, edits)` + the shared per-line provenance (`ctx / from-base / from-current / from-new / user / unresolved / dropped`). Materialization still keys off the derived mode — full D7 picks+edits materialization lands in Phase E.
 
+### R46 — Round 5 Phase B: right-click split menu on rows (R5-1) + partitioned hunk context windows after splits (D11)
+
+> **Supersedes (viewer zone only, 2026-11-26):** R44 step 8's expectation that "adjacent sub-hunks' context windows may overlap" — after a split, consecutive hunk windows are now clamped to a shared midpoint boundary so no row renders under two headers (D11). Everything else in the viewer is unchanged: the header `⎇ split before N` buttons keep working alongside the new menu as the quick path (Q5), and R45's decision-zone behavior is untouched.
+
+**Setup:** R15's hand-crafted conflict setup — a CONFLICT element whose single hunk reads `changed 7–8, 10` (display lines: date line, time line, unchanged line 9 between them, CCLI addition), Context at the default ±3.
+
+**Steps:**
+1. **Menu appears on right-click:** right-click any row of the element → a context menu opens at the cursor with two items, "Split hunk before line N" and "Split hunk after line N", where N is that row's gutter number (the canonical aligned-row number — exactly what the headers and ⎇ buttons show).
+2. **Per-boundary enablement:** right-click display line 7 (first changed line of the hunk) → *before* disabled with tooltip "Both halves must keep at least one changed line", *after* enabled. Right-click line 9 (unchanged, inside the span) → both items enabled. Right-click line 10 (last line of the hunk) → *before* enabled, *after* disabled with the same tooltip.
+3. **Split via menu:** right-click line 8 and pick **Split hunk after line 8** → identical result to the header's `⎇ split before 9` button: HUNK 1 (changed 7–8) + HUNK 2 (changed 10), each with its own header; an explicit parent version pick is inherited by both sub-hunks (D3, R45).
+4. **Outside a hunk:** right-click a context-padded row outside the changed span (e.g. display line 4 or 13) → one disabled item "Not inside a change hunk" with tooltip "Only lines inside a hunk can be split"; nothing happens on click. Same for an expanded "+N" gap/tail row.
+5. **D11 partitioned windows:** from the default single hunk (shown 4–13), right-click line 9 and pick **Split hunk after line 9** → HUNK 1 `shown 4–9 · changed 7, 8` and HUNK 2 `shown 10–13 · changed 10`: the two natural ±3 windows (4–11 / 7–13) are clamped to a shared boundary at line 9/10 — no row renders under both headers, the windows stay adjacent with no gap between them, and each sub-hunk keeps its own changed rows inside its window.
+6. **Header buttons unchanged:** the `⎇ split before N` buttons still offer exactly the same boundaries as the menu (label N ↔ splitRow = N−1) and produce identical results; `reset splits` restores the single default hunk and clears picks.
+
+**Expect:**
+- A menu item is enabled exactly when the engine's `ThreeWayLineDiff.CanSplit` is true for that boundary — both halves keep at least one changed row (the span-edge boundaries are never offered as valid); disabled items carry the explanatory tooltip on hover.
+- After any split, every rendered row belongs to AT MOST ONE hunk window (D11): no overlapping context between consecutive sub-hunks; each sub-hunk's changed rows stay inside its own clamped window; windows remain non-empty and render back-to-back when adjacent.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **464/464**; `SlideCreaterTests` green (`MergeProductComposerTests` 18/18).
+
+**Note:** WPF is manual-only — the menu and the clamping are render-side. Mechanism: `AppendRowTriple` attaches a `MouseRightButtonUp` handler to each row's grid → new `ShowRowSplitMenu(entry, rowIndex)` resolves the containing effective hunk by its CHANGED span (context-padded window rows outside the span are not splittable) and builds a programmatic WPF `ContextMenu` (house style — no XAML); enabled items call the existing `ApplySplit` (D3 inheritance + re-render), so menu and ⎇ buttons share one code path. D11: `RenderItems` computes every hunk's natural ±ctx window first, then a single left-to-right pass clamps each overlapping consecutive pair to a shared boundary at the midpoint of the overlap (`mid = floor((hiPrev + loCur)/2)`; prev.hi = mid, cur.lo = mid+1) — an exact port of the mockup's `buildItems5`; the header's "shown lo–hi" now reflects the clamped window while split-button validity stays span-based.
+
 ---
 
 ## 4. Deferred items visible in this matrix (for the log, not failures)
@@ -1244,5 +1265,6 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R43 S1 enhancement: sidebar sort-mode toggle (Grouped ↔ Source order) | | | WPF-only; gates: build 0/339, tests 422/422 |
 | R44 W5.3 Round-4 Style B: 3-pane row-triple viewer + split + cards | | | WPF-only (render + interaction); engine half unit-tested (`ThreeWayLineDiffTests` 34/34, `ThreeWayChunkDifferTests`); gates: build 0/339, tests 464/464 |
 | R45 Round 5 Phase A: decision state model + merge-product composition | | | WPF manual (window opens; bulk actions apply byte-exact); composition half unit-tested (`MergeProductComposerTests` 18/18 in the new `SlideCreaterTests` project); gates: build 0/339, engine tests 464/464 |
+| R46 Round 5 Phase B: right-click split menu (R5-1) + partitioned hunk windows after splits (D11) | | | WPF-only (menu + clamping are render-side; `CanSplit` semantics unit-tested in the engine); gates: build 0/339, engine tests 464/464, SlideCreaterTests 18/18 |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

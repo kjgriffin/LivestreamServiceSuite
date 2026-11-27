@@ -23,7 +23,11 @@ namespace SlideCreater
     /// the (reference, context) snapshot it was created under. Round 5 decision state: per-
     /// (sub-)hunk version picks live in <see cref="ElementUiState.HunkPicks"/> (span-keyed; D3
     /// inheritance on split), and the hunk headers carry the pick controls from Phase C — the
-    /// round-4 decision cards are retired.
+    /// round-4 decision cards are retired. Round 5 Phase B: right-clicking any line opens the
+    /// R5-1 split menu ("split hunk before/after this line", enabled per
+    /// <see cref="ThreeWayLineDiff.CanSplit"/>; the header's ⎇ buttons stay alongside as the
+    /// quick path), and after a split consecutive hunk context windows are clamped to a shared
+    /// midpoint boundary so no row renders under two hunks (D11 — the mockup's buildItems5).
     /// </summary>
     public partial class LSBReImportDiffUI : Window
     {
@@ -516,12 +520,38 @@ namespace SlideCreater
             string name = entry.Chunk != null ? entry.Chunk.Id : "";
             AppendSeparatorRow(host, "element begins — " + name);
 
+            // D11 (the mockup's buildItems5): each hunk renders its own natural ±ctx window;
+            // consecutive windows that overlap — which happens exactly after a split, when two
+            // sub-hunks sit closer than 2·ctx apart — are clamped to a shared boundary at the
+            // midpoint of the overlap. Every row therefore appears under exactly ONE hunk (no
+            // overlapping context), and each sub-hunk keeps its own changed rows plus whatever
+            // context fits on its outer side: splitting lines 5–8 before line 7 renders HUNK 1 = …–6,
+            // HUNK 2 = 7–…. Windows stay non-empty (the midpoint is always strictly inside the
+            // overlap), and a single left-to-right pass keeps every pair disjoint.
+            int[] los = new int[spans.Count];
+            int[] his = new int[spans.Count];
+            for (int i = 0; i < spans.Count; i++)
+            {
+                ThreeWayHunk sp = spans[i];
+                los[i] = Math.Max(0, sp.FirstRow - ctx);
+                his[i] = Math.Min(n - 1, sp.LastRow + ctx);
+            }
+
+            for (int i = 1; i < spans.Count; i++)
+            {
+                if (los[i] <= his[i - 1])
+                {
+                    int mid = (his[i - 1] + los[i]) / 2; // floor — both operands are non-negative
+                    his[i - 1] = mid;
+                    los[i] = mid + 1;
+                }
+            }
+
             int prevHi = -1;
             for (int i = 0; i < spans.Count; i++)
             {
                 ThreeWayHunk sp = spans[i];
-                int lo = Math.Max(0, sp.FirstRow - ctx);
-                int hi = Math.Min(n - 1, sp.LastRow + ctx);
+                int lo = los[i], hi = his[i];
 
                 if (lo > prevHi + 1)
                 {
@@ -821,7 +851,7 @@ namespace SlideCreater
                         VerticalAlignment = VerticalAlignment.Center,
                         ToolTip = "Split this hunk into two: lines " + (sp.FirstRow + 1) + "–" + i
                                  + " and " + (i + 1) + "–" + (sp.LastRow + 1)
-                                 + " (each gets its own decision card)",
+                                 + " (each sub-hunk gets its own version pick)",
                     };
                     btn.Click += delegate { ApplySplit(entry, s, hnum - 1, splitRow); };
                     wrap.Children.Add(btn);
@@ -909,6 +939,90 @@ namespace SlideCreater
             }
 
             RerenderViewer(_currentEntry);
+        }
+
+        /// <summary>
+        /// R5-1: the right-click menu for one source row — "Split hunk before line N" /
+        /// "Split hunk after line N", where N is the canonical aligned-row number (rowIndex + 1,
+        /// exactly what the hunk headers and ⎇ buttons show). Each item is enabled per the
+        /// engine's <see cref="ThreeWayLineDiff.CanSplit"/> — both halves must keep at least one
+        /// changed row; a disabled item carries an explanatory tooltip. A row outside every
+        /// effective hunk (context padding, gap/tail stretches) shows one disabled "Not inside a
+        /// change hunk" item instead. The header's ⎇ split buttons stay alongside as the quick
+        /// path (Q5); this is the precision path — point at the line, pick before/after it.
+        /// </summary>
+        private void ShowRowSplitMenu(ElementDiff entry, int rowIndex)
+        {
+            ElementUiState s = StateFor(entry);
+            List<ThreeWayLineRow> rows = entry.ThreeWayLines ?? new List<ThreeWayLineRow>();
+            List<ThreeWayHunk> spans = EffectiveHunks(entry, s);
+
+            // The effective hunk whose CHANGED span contains the row (context-padded window rows
+            // outside the span are not splittable). Hunks are disjoint and ordered.
+            int hunkIdx = -1;
+            for (int i = 0; i < spans.Count; i++)
+            {
+                if (rowIndex >= spans[i].FirstRow && rowIndex <= spans[i].LastRow)
+                {
+                    hunkIdx = i;
+                    break;
+                }
+            }
+
+            var menu = new ContextMenu();
+            if (hunkIdx < 0)
+            {
+                AddSplitMenuItem(menu, "Not inside a change hunk", false, "Only lines inside a hunk can be split", null);
+                OpenAtMouse(menu);
+                return;
+            }
+
+            ThreeWayHunk sp = spans[hunkIdx];
+            int lineNum = rowIndex + 1; // the canonical aligned-row number (R5-4) — what headers/⎇ buttons show
+
+            // "Before this line" splits at splitRow = rowIndex (left half [FirstRow..r−1], right
+            // [r..LastRow]); "after this line" at splitRow = rowIndex + 1. CanSplit itself throws
+            // for out-of-range boundaries, so the span-edge guards come first — they are exactly
+            // the engine's FirstRow < splitRow <= LastRow rule.
+            bool beforeOk = rowIndex > sp.FirstRow && ThreeWayLineDiff.CanSplit(rows, sp, rowIndex);
+            bool afterOk = rowIndex < sp.LastRow && ThreeWayLineDiff.CanSplit(rows, sp, rowIndex + 1);
+
+            AddSplitMenuItem(menu, "Split hunk before line " + lineNum, beforeOk,
+                "Both halves must keep at least one changed line",
+                beforeOk ? delegate { ApplySplit(entry, s, hunkIdx, rowIndex); } : null);
+            AddSplitMenuItem(menu, "Split hunk after line " + lineNum, afterOk,
+                "Both halves must keep at least one changed line",
+                afterOk ? delegate { ApplySplit(entry, s, hunkIdx, rowIndex + 1); } : null);
+
+            OpenAtMouse(menu);
+        }
+
+        /// <summary>One split-menu item: enabled items act on click; disabled ones carry the explanatory tooltip (R5-1).</summary>
+        private static void AddSplitMenuItem(ContextMenu menu, string header, bool enabled, string disabledHint, Action action)
+        {
+            var item = new MenuItem
+            {
+                Header = header,
+                IsEnabled = enabled,
+            };
+
+            if (!enabled)
+            {
+                item.ToolTip = disabledHint;
+            }
+            else if (action != null)
+            {
+                item.Click += delegate { action(); };
+            }
+
+            menu.Items.Add(item);
+        }
+
+        /// <summary>Opens the menu at the current mouse position (the right-click that built it).</summary>
+        private static void OpenAtMouse(ContextMenu menu)
+        {
+            menu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+            menu.IsOpen = true;
         }
 
         /// <summary>
@@ -1043,6 +1157,12 @@ namespace SlideCreater
                 Grid.SetColumn(cell, p);
                 grid.Children.Add(cell);
             }
+
+            // R5-1: right-click a line → split its hunk before/after that line (the header's ⎇
+            // buttons stay alongside as the quick path — Q5). The containing hunk is resolved at
+            // click time against the CURRENT effective hunks, so a stale render can never offer
+            // a dead split (every state change re-renders before the next click).
+            grid.MouseRightButtonUp += delegate(object o, MouseButtonEventArgs e) { ShowRowSplitMenu(entry, rowIndex); };
 
             host.Children.Add(grid);
         }
