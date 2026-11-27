@@ -28,6 +28,10 @@ namespace SlideCreater
     /// <see cref="ThreeWayLineDiff.CanSplit"/>; the header's ⎇ buttons stay alongside as the
     /// quick path), and after a split consecutive hunk context windows are clamped to a shared
     /// midpoint boundary so no row renders under two hunks (D11 — the mockup's buildItems5).
+    /// Round 5 Phase C: decidable hunk headers (CONFLICT / GENERATED_UPDATED) carry the R5-2 pick
+    /// control — a segmented BASE / CUR / NEW control plus a status pill ("✓ from X" / "⚡ unresolved"),
+    /// wired through <see cref="SetHunkPick"/> (D14: setting a version clears line edits inside the
+    /// span; clearing keeps them), and the decision label reports the live unresolved count (D6).
     /// </summary>
     public partial class LSBReImportDiffUI : Window
     {
@@ -91,6 +95,16 @@ namespace SlideCreater
         private static readonly Color HunkHeaderHighlight = Color.FromRgb(0xFB, 0xBF, 0x24);
         private static readonly Color SplitButtonBg = Color.FromRgb(0x3B, 0x42, 0x52);
         private static readonly Color SplitButtonBorder = Color.FromRgb(0x4B, 0x55, 0x63);
+
+        // Round 5 Phase C (R5-2): the per-hunk version pick control + status pill on the dark hunk header.
+        private static readonly Color PickSegBg = Color.FromRgb(0x26, 0x2C, 0x37);
+        private static readonly Color PickSegActiveFg = Color.FromRgb(0x1F, 0x29, 0x37); // dark text on the amber active segment
+        private static readonly Color PillOkBg = Color.FromRgb(0x14, 0x35, 0x1F);
+        private static readonly Color PillOkFg = Color.FromRgb(0x86, 0xEF, 0xAC);
+        private static readonly Color PillOkBorder = Color.FromRgb(0x16, 0x65, 0x34);
+        private static readonly Color PillBadBg = Color.FromRgb(0x45, 0x1A, 0x1A);
+        private static readonly Color PillBadFg = Color.FromRgb(0xFC, 0xA5, 0xA5);
+        private static readonly Color PillBadBorder = Color.FromRgb(0x7F, 0x1D, 0x1D);
         private static readonly Color CollapseBg = Color.FromRgb(0xEE, 0xF0, 0xF3);
         private static readonly Color CollapseFg = Color.FromRgb(0x47, 0x55, 0x69);
         private static readonly Color SeparatorBg = Color.FromRgb(0xF1, 0xF2, 0xF4);
@@ -879,6 +893,73 @@ namespace SlideCreater
                 wrap.Children.Add(reset);
             }
 
+            // R5-2 (Phase C): the per-hunk version pick — a segmented BASE / CUR / NEW control plus a
+            // status pill, decidable classes only (CONFLICT / GENERATED_UPDATED; other classes keep an
+            // informational header). Clicking a segment sets that hunk's explicit pick; clicking the
+            // ACTIVE segment clears it back to the classification default (D4: CONFLICT unresolved,
+            // GENERATED_UPDATED implicit NEW). The pill shows the effective pick — green "✓ from X" or
+            // red "⚡ unresolved".
+            if (MergeProductComposer.IsDecidable(entry.Classification))
+            {
+                HunkPick? pick = EffectivePick(entry, s, sp);
+
+                var seg = new Border
+                {
+                    Background = new SolidColorBrush(PickSegBg),
+                    BorderBrush = new SolidColorBrush(SplitButtonBorder),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Margin = new Thickness(10, 0, 6, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+
+                var segPanel = new StackPanel { Orientation = Orientation.Horizontal };
+                foreach (HunkPick side in new[] { HunkPick.Base, HunkPick.Current, HunkPick.New })
+                {
+                    bool active = pick == side;
+                    var btn = new Button
+                    {
+                        Content = PickSegmentLabel(side),
+                        FontSize = 10,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = new SolidColorBrush(active ? PickSegActiveFg : HunkHeaderText),
+                        Background = active ? new SolidColorBrush(HunkHeaderHighlight) : Brushes.Transparent,
+                        BorderThickness = new Thickness(0),
+                        Padding = new Thickness(7, 2, 7, 2),
+                        ToolTip = active
+                            ? "This hunk is taken from " + PickVersionName(side) + " — click to clear the decision"
+                            : "Take this whole hunk from " + PickVersionName(side),
+                    };
+
+                    HunkPick captured = side;
+                    btn.Click += delegate { SetHunkPick(entry, s, sp, active ? null : captured); };
+                    segPanel.Children.Add(btn);
+                }
+
+                seg.Child = segPanel;
+                wrap.Children.Add(seg);
+
+                bool resolved = pick.HasValue;
+                var pill = new Border
+                {
+                    Background = new SolidColorBrush(resolved ? PillOkBg : PillBadBg),
+                    BorderBrush = new SolidColorBrush(resolved ? PillOkBorder : PillBadBorder),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(9),
+                    Padding = new Thickness(9, 2, 9, 3),
+                    Margin = new Thickness(0, 0, 4, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                pill.Child = new TextBlock
+                {
+                    Text = resolved ? "✓ from " + PickVersionName(pick.Value) : "⚡ unresolved",
+                    FontSize = 10,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = new SolidColorBrush(resolved ? PillOkFg : PillBadFg),
+                };
+                wrap.Children.Add(pill);
+            }
+
             bar.Child = wrap;
             host.Children.Add(bar);
         }
@@ -1023,6 +1104,102 @@ namespace SlideCreater
         {
             menu.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
             menu.IsOpen = true;
+        }
+
+        /// <summary>
+        /// R5-2/D4: the version a hunk currently RESOLVES to — its explicit pick from
+        /// <see cref="ElementUiState.HunkPicks"/> when present, otherwise the classification default:
+        /// GENERATED_UPDATED hunks are implicitly NEW (shown decided in green); CONFLICT hunks start
+        /// unresolved (null). The header's segmented control highlights and the status pill report this.
+        /// </summary>
+        private static HunkPick? EffectivePick(ElementDiff entry, ElementUiState s, ThreeWayHunk hunk)
+        {
+            string key = MergeProductComposer.HunkSpanKey(hunk);
+            if (s.HunkPicks != null && s.HunkPicks.TryGetValue(key, out HunkPick pk))
+            {
+                return pk;
+            }
+
+            return entry.Classification == ChunkClassification.GENERATED_UPDATED ? (HunkPick?)HunkPick.New : null;
+        }
+
+        /// <summary>
+        /// R5-2: the single pick handler — writes the span-keyed pick into
+        /// <see cref="ElementUiState.HunkPicks"/> (or clears it back to the classification default) and
+        /// re-renders the viewer + decision label in place. D14: setting a concrete version also deletes
+        /// every merge-display line edit inside the hunk's span (the lines re-derive from the new pick);
+        /// clearing to unresolved leaves edits alone, as does splitting.
+        /// </summary>
+        private void SetHunkPick(ElementDiff entry, ElementUiState s, ThreeWayHunk hunk, HunkPick? pick)
+        {
+            string key = MergeProductComposer.HunkSpanKey(hunk);
+
+            if (pick.HasValue)
+            {
+                if (s.HunkPicks == null)
+                {
+                    s.HunkPicks = new Dictionary<string, HunkPick>();
+                }
+
+                s.HunkPicks[key] = pick.Value;
+                ClearEditsInSpan(s, hunk); // D14: the lines re-derive from the new pick
+            }
+            else if (s.HunkPicks != null)
+            {
+                s.HunkPicks.Remove(key); // clearing keeps line edits (D14)
+            }
+
+            UpdateDecisionLabel(entry, s);
+            RerenderViewer(_currentEntry);
+        }
+
+        /// <summary>D14: deletes every merge-display line edit whose row falls inside the hunk's span.</summary>
+        private static void ClearEditsInSpan(ElementUiState s, ThreeWayHunk hunk)
+        {
+            var doomed = new List<int>();
+            foreach (int r in s.HunkLineEdits.Keys)
+            {
+                if (r >= hunk.FirstRow && r <= hunk.LastRow)
+                {
+                    doomed.Add(r);
+                }
+            }
+
+            for (int i = 0; i < doomed.Count; i++)
+            {
+                s.HunkLineEdits.Remove(doomed[i]);
+            }
+        }
+
+        /// <summary>
+        /// D6: the number of CHANGED rows inside effective hunks that have no effective pick — the live
+        /// "unresolved lines" count the decision label reports at all times.
+        /// </summary>
+        private int UnresolvedLineCount(ElementDiff entry, ElementUiState s)
+        {
+            List<ThreeWayLineRow> rows = entry.ThreeWayLines ?? new List<ThreeWayLineRow>();
+            int n = 0;
+            foreach (ThreeWayHunk h in EffectiveHunks(entry, s))
+            {
+                if (!EffectivePick(entry, s, h).HasValue)
+                {
+                    n += ChangedRows(rows, h).Count;
+                }
+            }
+
+            return n;
+        }
+
+        /// <summary>The short segment label for a pick (R5-2): BASE / CUR / NEW.</summary>
+        private static string PickSegmentLabel(HunkPick side)
+        {
+            return side == HunkPick.Base ? "BASE" : side == HunkPick.Current ? "CUR" : "NEW";
+        }
+
+        /// <summary>The full version name used in tooltips and the status pill (BASE / CURRENT / NEW).</summary>
+        private static string PickVersionName(HunkPick side)
+        {
+            return side == HunkPick.Base ? "BASE" : side == HunkPick.Current ? "CURRENT" : "NEW";
         }
 
         /// <summary>

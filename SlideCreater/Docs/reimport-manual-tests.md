@@ -1199,6 +1199,28 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 **Note:** WPF is manual-only — the menu and the clamping are render-side. Mechanism: `AppendRowTriple` attaches a `MouseRightButtonUp` handler to each row's grid → new `ShowRowSplitMenu(entry, rowIndex)` resolves the containing effective hunk by its CHANGED span (context-padded window rows outside the span are not splittable) and builds a programmatic WPF `ContextMenu` (house style — no XAML); enabled items call the existing `ApplySplit` (D3 inheritance + re-render), so menu and ⎇ buttons share one code path. D11: `RenderItems` computes every hunk's natural ±ctx window first, then a single left-to-right pass clamps each overlapping consecutive pair to a shared boundary at the midpoint of the overlap (`mid = floor((hiPrev + loCur)/2)`; prev.hi = mid, cur.lo = mid+1) — an exact port of the mockup's `buildItems5`; the header's "shown lo–hi" now reflects the clamped window while split-button validity stays span-based.
 
+### R47 — Round 5 Phase C: per-hunk version pick in hunk headers (R5-2) + live unresolved count (D6)
+
+> **Supersedes (decision label only, 2026-11-26):** R45 steps 2–3's whole-element mode strings ("Decision: ADOPT NEW — applied to this element" / "Decision: KEEP CURRENT — new changes discarded") and step 1's "(Phase C)" placeholder — for decidable classes (CONFLICT / GENERATED_UPDATED) the label now reports live per-hunk state instead of a whole-element mode. The decision bar itself is unchanged from R45 ([Adopt NEW] · [Keep current] as bulk picks + CONFLICT "Remove from project"), and all viewer mechanics are unchanged from R46.
+
+**Setup:** R15's hand-crafted conflict setup (a CONFLICT element whose hunk reads `changed 7–8, 10`) plus R4's GENERATED_UPDATED row.
+
+**Steps:**
+1. **Conflict header control:** select the CONFLICT row → each hunk header carries a segmented **BASE · CUR · NEW** control and a red **⚡ unresolved** pill (no explicit pick yet); the decision label reads "⚡ 3 unresolved lines — pick a version per hunk, or edit the merge result directly" (the changed-row count of unpicked hunks).
+2. **Pick NEW:** click the header's **NEW** segment → that segment turns amber and the pill flips to green **✓ from NEW**; the label becomes "✓ All lines resolved — the merge result is final".
+3. **Clear by re-clicking active:** click the now-active **NEW** segment again → the pick clears back to the classification default (CONFLICT = unresolved): the highlight disappears, the red ⚡ pill returns and the label reports the unresolved count again.
+4. **Generated-updated implicit default:** select R4's GENERATED_UPDATED row → its hunk header shows no explicit pick but a green **✓ from NEW** pill (D4: implicitly adopts NEW); click **CUR** → CUR turns amber + "✓ from CURRENT"; re-clicking CUR clears back to the implicit NEW.
+5. **Bulk actions still set every hunk:** [Adopt NEW] / [Keep current] in the decision bar pick a version for all effective hunks at once — every header's control and pill re-renders to match, and the label updates accordingly.
+6. **Split inherits picks (D3):** with an explicit pick on a hunk, split it (⎇ button or right-click menu) → both sub-hunks inherit that pick; each renders its own segmented control + green pill. `reset splits` clears the inherited picks along with the manual list.
+7. **Non-decidable classes:** ADDED / REMOVED / UNCHANGED rows keep informational-only headers — no pick control, no pill.
+
+**Expect:**
+- The header's segmented control highlights exactly one segment (the effective pick) and the pill reports it: green "✓ from BASE/CURRENT/NEW" when resolved, red "⚡ unresolved" otherwise; clicking an inactive segment sets that hunk's explicit pick, clicking the active segment clears it back to the classification default.
+- The decision label always reflects live state for decidable classes: "⚡ N unresolved lines — …" (N = changed rows inside unpicked effective hunks) or the resolved string; the CONFLICT "Remove from project" checkbox still wins ("Decision: REMOVE from project").
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **464/464**; `SlideCreaterTests` green (`MergeProductComposerTests` 18/18).
+
+**Note:** WPF is manual-only — the controls are render-side. Mechanism: `AppendHunkHeaderRow` appends, for decidable classes only, a segmented BASE/CUR/NEW control + status pill (dark-header palette matching the mockup's `.pickseg` / `.hpill`); all three segments route through one handler `SetHunkPick`, which writes the span-keyed pick into `ElementUiState.HunkPicks` (or removes it on clear) and re-renders viewer + decision label in place. `EffectivePick` resolves explicit picks against D4's classification default; `UnresolvedLineCount` counts changed rows inside unpicked effective hunks for the D6 label. Setting a concrete version also deletes every merge-display line edit inside that hunk's span (D14 — lines re-derive from the new pick); clearing to unresolved and splitting leave edits alone, as does bulk picking per hunk (`SetMode` now clears + re-renders too). The D14 edit-clearing is wired but unobservable until Phase D makes merge-display lines editable.
+
 ---
 
 ## 4. Deferred items visible in this matrix (for the log, not failures)
@@ -1266,5 +1288,6 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R44 W5.3 Round-4 Style B: 3-pane row-triple viewer + split + cards | | | WPF-only (render + interaction); engine half unit-tested (`ThreeWayLineDiffTests` 34/34, `ThreeWayChunkDifferTests`); gates: build 0/339, tests 464/464 |
 | R45 Round 5 Phase A: decision state model + merge-product composition | | | WPF manual (window opens; bulk actions apply byte-exact); composition half unit-tested (`MergeProductComposerTests` 18/18 in the new `SlideCreaterTests` project); gates: build 0/339, engine tests 464/464 |
 | R46 Round 5 Phase B: right-click split menu (R5-1) + partitioned hunk windows after splits (D11) | | | WPF-only (menu + clamping are render-side; `CanSplit` semantics unit-tested in the engine); gates: build 0/339, engine tests 464/464, SlideCreaterTests 18/18 |
+| R47 Round 5 Phase C: per-hunk version pick in hunk headers (R5-2) + live unresolved count (D6) | | | WPF-only (controls are render-side; `EffectivePick` / D4 defaults unit-tested via `MergeProductComposerTests`); gates: build 0/339, engine tests 464/464, SlideCreaterTests 18/18 |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

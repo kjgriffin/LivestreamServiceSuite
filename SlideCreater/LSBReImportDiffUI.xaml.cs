@@ -1937,9 +1937,9 @@ namespace SlideCreater
 
         private void BuildConflictControls(ElementDiff entry, ElementUiState s)
         {
-            // Round 5 (Phase A): per-hunk version picks live in the hunk headers (Phase C); until
-            // then the decision bar's bulk actions pick a version for every effective hunk at
-            // once (D5). Unresolved hunks keep their current text on apply.
+            // Round 5: per-hunk version picks live in the hunk headers (Phase C, R5-2); the decision
+            // bar's bulk actions pick a version for every effective hunk at once (D5). Unresolved
+            // hunks keep their current text on apply.
             diffExtrasHost.Children.Add(MakeDetailNote(
                 "Pick a version per hunk from its header, or use the bulk actions below to set every hunk at once. " +
                 "Unresolved hunks keep their current text."));
@@ -2060,9 +2060,9 @@ namespace SlideCreater
 
         private void BuildGeneratedControls(ElementDiff entry, ElementUiState s)
         {
-            // Round 5 (Phase A): the new run's changes are adopted by default per hunk (D4); the
-            // bulk actions below pick a version for every effective hunk at once (per-hunk picks
-            // land in the hunk headers — Phase C).
+            // Round 5: the new run's changes are adopted by default per hunk (D4); the bulk actions
+            // below pick a version for every effective hunk at once, and per-hunk picks land in the
+            // hunk headers' segmented controls (Phase C, R5-2).
             diffExtrasHost.Children.Add(MakeDetailNote(
                 "The new run's changes are adopted by default. Use the bulk actions below to set every hunk at once, or pick a version per hunk from its header."));
 
@@ -2130,6 +2130,8 @@ namespace SlideCreater
         /// The decision bar's whole-element action (round 5, D5): a BULK PICK — every effective
         /// hunk gets the picked version, keyed by row span so it survives re-grouping. Also sets
         /// the derived mode materialization consumes and cancels "Remove from project" (R2-6).
+        /// Phase C: bulk picks clear line edits per hunk like a single pick does (D14), and the
+        /// viewer re-renders so each header's segmented control + status pill reflect the new state.
         /// </summary>
         private void SetMode(ElementDiff entry, ElementUiState s, DecisionMode mode)
         {
@@ -2153,9 +2155,11 @@ namespace SlideCreater
             for (int i = 0; i < eff.Count; i++)
             {
                 s.HunkPicks[MergeProductComposer.HunkSpanKey(eff[i])] = pick;
+                ClearEditsInSpan(s, eff[i]); // D14: bulk picks clear line edits per hunk too
             }
 
             UpdateDecisionLabel(entry, s);
+            RerenderViewer(_currentEntry); // the headers' pick controls + pills reflect the new state
         }
 
         private void UpdateDecisionLabel(ElementDiff entry, ElementUiState s)
@@ -2165,9 +2169,10 @@ namespace SlideCreater
                 return;
             }
 
-            // S4: de-jargoned status — the mockup's defaultDecision / decisionFor strings.
+            // S4: de-jargoned status — the mockup's defaultDecision / decisionFor strings. The
+            // initializer is a fallback for any classification without an explicit branch (none today).
             ChunkClassification cls = entry.Classification;
-            string text;
+            string text = "Decision: none";
             if (cls == ChunkClassification.ADDED)
             {
                 text = s.AddToProject
@@ -2197,23 +2202,23 @@ namespace SlideCreater
                 // R2-6: the "Remove from project" checkbox wins over the content mode.
                 text = "Decision: REMOVE from project";
             }
-            else
+            else if (MergeProductComposer.IsDecidable(cls))
             {
-                switch (s.Mode)
+                // Round 5 Phase C (D6): per-hunk picks are the source of truth, so the label reports
+                // their live state — not a whole-element mode. The mockup's decision-bar strings.
+                int unres = UnresolvedLineCount(entry, s);
+                if (unres > 0)
                 {
-                    case DecisionMode.AdoptNew:
-                        text = "Decision: ADOPT NEW — applied to this element";
-                        break;
-
-                    case DecisionMode.KeepCurrent:
-                        text = "Decision: KEEP CURRENT — new changes discarded";
-                        break;
-
-                    default:
-                        text = cls == ChunkClassification.CONFLICT
-                            ? "Default: KEEP CURRENT — pick a version per hunk, or act on the whole element"
-                            : "Default: Adopt NEW — change with the buttons";
-                        break;
+                    text = "⚡ " + unres + " unresolved line" + (unres > 1 ? "s" : "")
+                         + " — pick a version per hunk, or edit the merge result directly";
+                }
+                else if (cls == ChunkClassification.CONFLICT)
+                {
+                    text = "✓ All lines resolved — the merge result is final";
+                }
+                else
+                {
+                    text = "✓ Adopting NEW by default — flip any hunk to BASE / CUR as needed";
                 }
             }
 
