@@ -11,7 +11,10 @@ namespace LutheRunTests.ReImport
     /// W3.2 — <see cref="ThreeWayChunkDiffer"/>: the seven-way (BASE, OURS, THEIRS) classification
     /// of plan §D5, the default decisions, the malformed-chunk KeepCurrent forcing (plan §6.1/§7 R2),
     /// the options-delta sentinel row, the G4 "why did this change?" reasons, the source-HTML
-    /// identity summary, and the report entry order.
+    /// identity summary, and the report entry order — plus the aux-file file pass
+    /// (reimport-multifile.plan.md D2/D3): the full classification matrix over whole-file texts,
+    /// the Q2 no-BASE degradation, the Q7 fetch-failure keep-by-default, and the single-file
+    /// regression gate.
     /// </summary>
     [TestClass]
     public class ThreeWayChunkDifferTests
@@ -898,6 +901,402 @@ namespace LutheRunTests.ReImport
             }
 
             Assert.HasCount(0, e.ThreeWayHunks, "no changed rows → no hunks");
+        }
+
+        // --- aux-file file pass (reimport-multifile.plan.md D2/D3) -------------------------
+
+        const string AuxName = "LSBImport-Panels.xenon";
+        const string MainFile = "main.xenon";
+
+        /// <summary>A result with CURRENT-side and/or NEW-side whole-file aux texts (no element chunks).</summary>
+        static ReImportResult AuxRun(Dictionary<string, string> curAux, Dictionary<string, string> newAux)
+        {
+            var r = new ReImportResult();
+            if (curAux != null)
+            {
+                foreach (var kv in curAux)
+                {
+                    r.CurrentAuxFiles[kv.Key] = kv.Value;
+                }
+            }
+
+            if (newAux != null)
+            {
+                foreach (var kv in newAux)
+                {
+                    r.NewAuxFiles[kv.Key] = kv.Value;
+                }
+            }
+
+            return r;
+        }
+
+        /// <summary>A snapshot with the target file name and optional BASE-side aux texts (D4).</summary>
+        static ImportSnapshot AuxSnap(string targetFile, Dictionary<string, string> baseAux)
+        {
+            var s = new ImportSnapshot { TargetFile = targetFile };
+            if (baseAux != null)
+            {
+                foreach (var kv in baseAux)
+                {
+                    s.AuxFileContents[kv.Key] = kv.Value;
+                }
+            }
+
+            return s;
+        }
+
+        static ElementDiff AuxEntry(ReImportDiffReport report, string name)
+        {
+            ElementDiff e = report.Elements.FirstOrDefault(x => x.Chunk != null && x.Chunk.Id == "aux:" + name);
+            Assert.IsNotNull(e, "expected an aux entry for " + name);
+            return e;
+        }
+
+        static int AuxEntryCount(ReImportDiffReport report)
+        {
+            return report.Elements.Count(x => x.Chunk != null && (x.Chunk.Id ?? "").StartsWith("aux:", StringComparison.Ordinal));
+        }
+
+        // --- D3 matrix over whole-file texts ----------------------------------------------
+
+        [TestMethod]
+        public void Aux_Unchanged_WhenAllThreeSidesIdentical()
+        {
+            ReImportDiffReport report = Run(
+                AuxRun(new Dictionary<string, string> { [AuxName] = "p1\np2" }, new Dictionary<string, string> { [AuxName] = "p1\np2" }),
+                AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1\np2" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.UNCHANGED, e.Classification);
+            Assert.AreEqual(ChunkDecision.Default, e.Decision);
+            Assert.AreEqual("", e.ChangeReason);
+            Assert.AreEqual(AuxName, e.FileName);
+            Assert.AreEqual("aux:" + AuxName, e.Chunk.Id);
+            Assert.AreEqual("auxfile", e.Chunk.Type);
+            Assert.IsFalse(e.Chunk.Marked, "a whole-file entry is not a marker-delimited region");
+            Assert.AreEqual("p1\np2", e.BaseText);
+            Assert.AreEqual("p1\np2", e.CurrentText);
+            Assert.AreEqual("p1\np2", e.NewText);
+            // Folded into the summary totals (D5).
+            Assert.AreEqual(1, report.UnchangedCount);
+        }
+
+        [TestMethod]
+        public void Aux_GeneratedUpdated_WhenBaseEqualsCurrentAndNewDiffers()
+        {
+            // O == B != T: online panel drift / option change → adopt NEW by default.
+            ReImportDiffReport report = Run(
+                AuxRun(new Dictionary<string, string> { [AuxName] = "p1\np2" }, new Dictionary<string, string> { [AuxName] = "p1\np3" }),
+                AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1\np2" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification);
+            Assert.AreEqual(ChunkDecision.AdoptNew, e.Decision);
+            Assert.AreEqual("panel definitions changed between runs", e.ChangeReason);
+            Assert.IsTrue(e.Hunks.Count > 0, "GENERATED_UPDATED carries line-level hunks");
+            Assert.AreEqual(1, report.GeneratedUpdatedCount);
+        }
+
+        [TestMethod]
+        public void Aux_UserEdited_TheReportedCase()
+        {
+            // O != B, T == B: the user edited the panel file, generation unchanged → keep CURRENT.
+            ReImportDiffReport report = Run(
+                AuxRun(new Dictionary<string, string> { [AuxName] = "p1 (user edit)" }, new Dictionary<string, string> { [AuxName] = "p1" }),
+                AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.USER_EDITED, e.Classification);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, e.Decision);
+            Assert.AreEqual("user edited panel file", e.ChangeReason);
+            Assert.HasCount(0, e.Hunks, "hunks are only computed for CONFLICT / GENERATED_UPDATED");
+            Assert.AreEqual(1, report.UserEditedCount);
+        }
+
+        [TestMethod]
+        public void Aux_GeneratedUpdated_WhenUserAlreadyEditedToExactlyTheNewOutput()
+        {
+            // O == T != B: adopt-new and keep-current are byte-identical → nothing forced on the user.
+            ReImportDiffReport report = Run(
+                AuxRun(new Dictionary<string, string> { [AuxName] = "p1 (user)" }, new Dictionary<string, string> { [AuxName] = "p1 (user)" }),
+                AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification);
+            Assert.AreEqual(ChunkDecision.AdoptNew, e.Decision);
+        }
+
+        [TestMethod]
+        public void Aux_Conflict_WhenBothSidesDifferFromBaseAndEachOther()
+        {
+            // O != B, T != B, O != T: 3-way resolve over whole-file hunks; keep CURRENT by default.
+            ReImportDiffReport report = Run(
+                AuxRun(new Dictionary<string, string> { [AuxName] = "p1 (user)" }, new Dictionary<string, string> { [AuxName] = "p1 (new)" }),
+                AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.CONFLICT, e.Classification);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, e.Decision);
+            Assert.IsTrue(e.ThreeWayLines.Any(r => r.Status == ThreeWayStatus.Conflict),
+                "a CONFLICT aux entry must carry at least one Conflict row");
+            Assert.HasCount(1, e.ThreeWayHunks);
+            Assert.IsTrue(e.ThreeWayHunks[0].HasConflict);
+            // G4 heuristic (no per-file source markup): no options change in this run → source-changed string.
+            Assert.AreEqual(ThreeWayChunkDiffer.ReasonSourceChanged, e.ChangeReason);
+        }
+
+        [TestMethod]
+        public void Aux_Added_WhenOnlyTheNewSideIsPresent()
+        {
+            // Q4: a new panel file is adopted by default, like element ADDED.
+            ReImportDiffReport report = Run(
+                AuxRun(null, new Dictionary<string, string> { [AuxName] = "np1\nnp2" }),
+                AuxSnap(MainFile, null));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.ADDED, e.Classification);
+            Assert.AreEqual(ChunkDecision.AdoptNew, e.Decision);
+            Assert.AreEqual("new panel file in this run", e.ChangeReason);
+            foreach (ThreeWayLineRow row in e.ThreeWayLines)
+            {
+                Assert.AreEqual(ThreeWayStatus.AddedNew, row.Status);
+            }
+
+            Assert.AreEqual(1, report.AddedCount);
+        }
+
+        [TestMethod]
+        public void Aux_Removed_DefaultsToDelete()
+        {
+            // B + O present, no NEW: no longer generated by this run (Q6: delete by default).
+            ReImportDiffReport report = Run(
+                AuxRun(new Dictionary<string, string> { [AuxName] = "p1\np2" }, null),
+                AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1\np2" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.REMOVED, e.Classification);
+            Assert.AreEqual(ChunkDecision.Delete, e.Decision);
+            Assert.AreEqual("no longer generated by this run", e.ChangeReason);
+            foreach (ThreeWayLineRow row in e.ThreeWayLines)
+            {
+                Assert.AreEqual(ThreeWayStatus.RemovedNew, row.Status);
+            }
+
+            Assert.AreEqual(1, report.RemovedCount);
+        }
+
+        [TestMethod]
+        public void Aux_Removed_OnlineFetchFailedWarning_KeepsByDefault()
+        {
+            // Q7: the absence is caused by a network blip → keep by default + reason.
+            ReImportResult r = AuxRun(new Dictionary<string, string> { [AuxName] = "p1 (user)" }, null);
+            r.Warnings.Add(PipelineRunner.WarningOnlinePanelFetchFailed + " — no aux files landed");
+
+            ReImportDiffReport report = Run(r, AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.REMOVED, e.Classification);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, e.Decision);
+            Assert.AreEqual("online panel fetch failed — kept by default; delete if intentional", e.ChangeReason);
+        }
+
+        [TestMethod]
+        public void Aux_Removed_UnrelatedWarning_StillDeletesByDefault()
+        {
+            // Q7 is a prefix match on the fetch-failure warning only.
+            ReImportResult r = AuxRun(new Dictionary<string, string> { [AuxName] = "p1" }, null);
+            r.Warnings.Add("something else happened");
+
+            ReImportDiffReport report = Run(r, AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.REMOVED, e.Classification);
+            Assert.AreEqual(ChunkDecision.Delete, e.Decision);
+            Assert.AreEqual("no longer generated by this run", e.ChangeReason);
+        }
+
+        [TestMethod]
+        public void Aux_UserOwned_WhenOnlyTheCurrentSideIsPresent()
+        {
+            // A hand-added aux file the import never generated → never touched.
+            ReImportDiffReport report = Run(
+                AuxRun(new Dictionary<string, string> { [AuxName] = "hand added" }, null),
+                AuxSnap(MainFile, null));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.USER_OWNED, e.Classification);
+            Assert.AreEqual(ChunkDecision.Default, e.Decision);
+            Assert.AreEqual("", e.ChangeReason);
+            foreach (ThreeWayLineRow row in e.ThreeWayLines)
+            {
+                Assert.AreEqual(ThreeWayStatus.AddedCurrent, row.Status);
+            }
+
+            Assert.AreEqual(1, report.UserOwnedCount);
+        }
+
+        // --- Q2 no-BASE degradation --------------------------------------------------------
+
+        [TestMethod]
+        public void Aux_NoBaseRecorded_DegradesToUserEditedKeepDefault()
+        {
+            // Old snapshot (no aux BASE) with the file in CURRENT+NEW → keep-current + note, even when O == T.
+            ReImportDiffReport report = Run(
+                AuxRun(new Dictionary<string, string> { [AuxName] = "p1\np2" }, new Dictionary<string, string> { [AuxName] = "p1\np2" }),
+                AuxSnap(MainFile, null));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.USER_EDITED, e.Classification);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, e.Decision);
+            Assert.AreEqual("no base recorded for this file — showing new vs current only", e.ChangeReason);
+        }
+
+        [TestMethod]
+        public void Aux_NoBaseRecorded_DegradesToUserEdited_WhenSidesDiffer()
+        {
+            // No BASE, O != T → still keep-current + note: never adopt NEW over user text without a decision.
+            ReImportDiffReport report = Run(
+                AuxRun(new Dictionary<string, string> { [AuxName] = "p1 (user)" }, new Dictionary<string, string> { [AuxName] = "p1 (new)" }),
+                AuxSnap(MainFile, null));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.USER_EDITED, e.Classification);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, e.Decision);
+            Assert.AreEqual("no base recorded for this file — showing new vs current only", e.ChangeReason);
+        }
+
+        // --- user-deleted files (no CURRENT side) ------------------------------------------
+
+        [TestMethod]
+        public void Aux_UserDeleted_NotRegenerated_KeepsTheDeletion()
+        {
+            // B present, no CURRENT, T == B: the user deleted a generated file; generation unchanged → keep the deletion.
+            ReImportDiffReport report = Run(
+                AuxRun(null, new Dictionary<string, string> { [AuxName] = "p1" }),
+                AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.USER_EDITED, e.Classification);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, e.Decision);
+        }
+
+        [TestMethod]
+        public void Aux_UserDeleted_RegeneratedDifferently_IsAConflict()
+        {
+            // B present, no CURRENT, T != B: generator update vs. user deletion → CONFLICT keep-default.
+            ReImportDiffReport report = Run(
+                AuxRun(null, new Dictionary<string, string> { [AuxName] = "p1 (new)" }),
+                AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.CONFLICT, e.Classification);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, e.Decision);
+        }
+
+        [TestMethod]
+        public void Aux_BaseOnly_NoLongerGeneratedAndAlreadyDeleted()
+        {
+            // B present, no CURRENT and no NEW: REMOVED delete-by-default — a no-op since the file is already gone.
+            ReImportDiffReport report = Run(
+                AuxRun(null, null),
+                AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "p1" }));
+
+            ElementDiff e = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.REMOVED, e.Classification);
+            Assert.AreEqual(ChunkDecision.Delete, e.Decision);
+        }
+
+        // --- FileName grouping + single-file regression gate ---------------------------------
+
+        [TestMethod]
+        public void MainEntries_CarryTheTargetFileName()
+        {
+            // D5: main-file entries carry the snapshot's target file name so the UI can group.
+            ReImportDiffReport report = Run(
+                One(El(IdA, SrcA, TypeHymn, "body"), El(IdA, SrcA, TypeHymn, "body"), OursText(IdA, "body")),
+                AuxSnap(MainFile, null));
+
+            Assert.AreEqual(MainFile, report.Elements[0].FileName);
+        }
+
+        [TestMethod]
+        public void FileName_Empty_WhenNoSnapshot()
+        {
+            ReImportDiffReport report = ThreeWayChunkDiffer.Diff(
+                One(El(IdA, SrcA, TypeHymn, "body"), El(IdA, SrcA, TypeHymn, "body"), OursText(IdA, "body")),
+                null);
+
+            Assert.AreEqual("", report.Elements[0].FileName);
+        }
+
+        [TestMethod]
+        public void NoAuxFiles_NoAuxEntries_SingleFileShapeUnchanged()
+        {
+            // Regression gate: no aux files anywhere → zero "aux:" entries, element pass untouched.
+            ReImportDiffReport report = Run(
+                One(El(IdA, SrcA, TypeHymn, "line1\nline2"), El(IdA, SrcA, TypeHymn, "line1\nline2-new"), OursText(IdA, "line1\nline2")),
+                AuxSnap(MainFile, null));
+
+            Assert.AreEqual(0, AuxEntryCount(report));
+            ElementDiff e = report.Elements[0];
+            Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification);
+            Assert.AreEqual(MainFile, e.FileName);
+        }
+
+        [TestMethod]
+        public void MultipleAuxFiles_AppendedAfterElementEntries_InNameOrder()
+        {
+            // Two aux files + one element: the aux entries come after the element entry, name-sorted.
+            var r = new ReImportResult
+            {
+                BaseElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body") },
+                NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body") },
+                CurrentText = OursText(IdA, "body"),
+            };
+
+            r.CurrentAuxFiles["b-panels.xenon"] = "bb";
+            r.CurrentAuxFiles["a-panels.xenon"] = "aa (user)";
+            r.NewAuxFiles["a-panels.xenon"] = "aa (new)"; // CURRENT+NEW, no BASE → Q2 degradation
+
+            ReImportDiffReport report = Run(r, AuxSnap(MainFile, null));
+
+            Assert.HasCount(3, report.Elements);
+            Assert.IsFalse((report.Elements[0].Chunk.Id ?? "").StartsWith("aux:", StringComparison.Ordinal),
+                "element entries come first");
+            Assert.AreEqual("aux:a-panels.xenon", report.Elements[1].Chunk.Id);
+            Assert.AreEqual("aux:b-panels.xenon", report.Elements[2].Chunk.Id);
+            // No BASE recorded: a-panels is in CURRENT+NEW → Q2 degradation; b-panels is CURRENT-only → USER_OWNED.
+            Assert.AreEqual(ChunkClassification.USER_EDITED, report.Elements[1].Classification);
+            Assert.AreEqual(ChunkClassification.USER_OWNED, report.Elements[2].Classification);
+        }
+
+        [TestMethod]
+        public void Aux_OnlyDeltaIsEditedPanelFile_OneUserEditedAuxEntryAndZeroElementChanges()
+        {
+            // Phase B acceptance: the main text is unchanged between runs and the only delta is an
+            // edited panel file → exactly one USER_EDITED aux entry, zero element changes.
+            var r = new ReImportResult
+            {
+                BaseElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "line1\nline2") },
+                NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "line1\nline2") },
+                CurrentText = OursText(IdA, "line1\nline2"),
+            };
+
+            r.CurrentAuxFiles[AuxName] = "panel line 1 (user edit)";
+            r.NewAuxFiles[AuxName] = "panel line 1"; // regenerated identically to BASE
+
+            ReImportDiffReport report = Run(r, AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "panel line 1" }));
+
+            Assert.AreEqual(1, AuxEntryCount(report));
+            ElementDiff aux = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.USER_EDITED, aux.Classification);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, aux.Decision);
+            Assert.AreEqual("user edited panel file", aux.ChangeReason);
+
+            var elementEntries = report.Elements.Where(x => x.Chunk != null && !(x.Chunk.Id ?? "").StartsWith("aux:", StringComparison.Ordinal)).ToList();
+            Assert.HasCount(1, elementEntries);
+            Assert.AreEqual(ChunkClassification.UNCHANGED, elementEntries[0].Classification);
         }
     }
 }

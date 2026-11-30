@@ -64,9 +64,12 @@ namespace LutheRun.ReImport
     /// </para>
     /// <para>
     /// Pure apart from the one write it exists to make: <see cref="ImportSnapshotCodec.WriteToProject"/>
-    /// (mechanism A, plan §D3 / §10 decision 7) into the two reserved
-    /// <see cref="Project.ExtraMetadata"/> entries — <c>xtra/lsbimport.json</c> (the index) and
-    /// <c>xtra/lsbimport-base.xenon</c> (the merged text, verbatim). No I/O beyond that, no UI.
+    /// (mechanism A, plan §D3 / §10 decision 7) into the reserved
+    /// <see cref="Project.ExtraMetadata"/> entries — <c>xtra/lsbimport.json</c> (the index),
+    /// <c>xtra/lsbimport-base.xenon</c> (the merged text, verbatim), and the post-merge aux-file
+    /// companion entries <c>xtra/lsbimport-aux/&lt;name&gt;</c> (reimport-multifile.plan.md D4/D6:
+    /// carried forward from the prior snapshot, overlaid with this merge's applied aux texts,
+    /// minus the ones it deleted). No I/O beyond that, no UI.
     /// </para>
     /// <para>
     /// Never throws: every failure mode (null project, a null or failed
@@ -177,10 +180,79 @@ namespace LutheRun.ReImport
             // --- Build the snapshot (elements[]/regions[] from the merged text's markers). ---
             ImportSnapshot snapshot = BuildSnapshot(parse.Chunks, run, targetFile, appVersion, importedAtUtc, prior, result);
 
-            // --- Write it (mechanism A: the two reserved xtra/* entries, plan §D3 / §10.7). ---
+            // --- Aux files (reimport-multifile.plan.md D4/D6): the post-merge aux BASE texts. ---
+            // Three sources, ascending priority:
+            //   1. carry-forward — the prior snapshot's recorded aux BASE entries, still valid for
+            //      every aux file this merge neither applied nor deleted (D3 degradation self-heals:
+            //      the post-merge project keeps its aux BASEs);
+            //   2. applied — this merge's non-main MergedFiles entries (D6.1): the applied text IS
+            //      the file's new BASE, so it replaces any carried-forward entry (index + text);
+            //   3. deleted — the merge's DeletedFiles are removed from both the index and the
+            //      companion texts (the apply flow removes them from ExtraSourceFiles, D6).
+            Dictionary<string, string> auxContents = null;
+            if (prior != null)
+            {
+                foreach (SnapshotAuxFile aux in prior.AuxFiles ?? new List<SnapshotAuxFile>())
+                {
+                    snapshot.AuxFiles.Add(aux);
+                }
+
+                if (prior.AuxFileContents != null && prior.AuxFileContents.Count > 0)
+                {
+                    auxContents = new Dictionary<string, string>(prior.AuxFileContents, StringComparer.Ordinal);
+                }
+            }
+
+            if (mergeResult.MergedFiles != null)
+            {
+                foreach (KeyValuePair<string, string> file in mergeResult.MergedFiles)
+                {
+                    if (ReImportTargets.IsMain(file.Key))
+                    {
+                        continue; // the main entry is the snapshot's BaseText, not an aux entry
+                    }
+
+                    string text = file.Value ?? "";
+                    snapshot.AuxFiles.RemoveAll(f => string.Equals(f.Name, file.Key, StringComparison.Ordinal));
+                    snapshot.AuxFiles.Add(new SnapshotAuxFile
+                    {
+                        Name = file.Key,
+                        Sha256 = OptionsHasher.Sha256Hex(text),
+                        LineCount = CountLines(text),
+                    });
+
+                    if (auxContents == null)
+                    {
+                        auxContents = new Dictionary<string, string>(StringComparer.Ordinal);
+                    }
+
+                    auxContents[file.Key] = text;
+                }
+            }
+
+            if (mergeResult.DeletedFiles != null)
+            {
+                foreach (string name in mergeResult.DeletedFiles)
+                {
+                    snapshot.AuxFiles.RemoveAll(f => string.Equals(f.Name, name, StringComparison.Ordinal));
+
+                    if (auxContents != null)
+                    {
+                        auxContents.Remove(name);
+                    }
+                }
+            }
+
+            // Deterministic "auxFiles[]" order (the ImportSnapshotBuilder convention: name-sorted).
+            // A no-op for single-file projects (zero or one carried-forward entry), so the
+            // single-file apply stays byte-identical.
+            snapshot.AuxFiles.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+
+            // --- Write it (mechanism A: the reserved xtra/* entries — index + BASE text + the
+            //     post-merge aux companion entries, plan §D3 / §10.7). ---
             try
             {
-                ImportSnapshotCodec.WriteToProject(project, snapshot, mergeResult.MergedText);
+                ImportSnapshotCodec.WriteToProject(project, snapshot, mergeResult.MergedText, auxContents);
             }
             catch (Exception ex)
             {

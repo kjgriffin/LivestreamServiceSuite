@@ -6,6 +6,116 @@
         mc:Ignorable="d"
         Title="Re-Import LSB Service — Diff" Height="800" Width="1280" MinHeight="520" MinWidth="960"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
+
+    <!-- Round 6 F5: flat control palette (replaces the default WPF chrome). The programmatic
+         equivalents of these styles are the MakeFlatButton / MakePrimaryButton / MakeGhostButton
+         factories in LSBReImportDiffUI.xaml.cs. -->
+    <Window.Resources>
+        <SolidColorBrush x:Key="FlatBorderBrush" Color="#CBD5E1" />
+
+        <!-- Flat button: white fill, #CBD5E1 border, rounded corners; hover / pressed feedback. -->
+        <Style x:Key="FlatButton" TargetType="Button">
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="Foreground" Value="#374151" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" CornerRadius="5" BorderThickness="1" Padding="{TemplateBinding Padding}"
+                                Background="#FFFFFF" BorderBrush="{StaticResource FlatBorderBrush}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#F0F4F8" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#E2E8F0" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Primary action: #1E66C7 fill, white text. -->
+        <Style x:Key="PrimaryButton" TargetType="Button">
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="Foreground" Value="#FFFFFF" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" CornerRadius="5" BorderThickness="1" Padding="{TemplateBinding Padding}"
+                                Background="#1E66C7" BorderBrush="Transparent">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#1A5CB0" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#174F9E" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Ghost: no fill or border, muted text; hover fills. -->
+        <Style x:Key="GhostButton" TargetType="Button">
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="Foreground" Value="#6B7280" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" CornerRadius="5" BorderThickness="1" Padding="{TemplateBinding Padding}"
+                                Background="Transparent" BorderBrush="Transparent">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#F0F4F8" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#E2E8F0" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Flat tab headers for mainTabs: card-style, selected = white + primary text. -->
+        <Style x:Key="FlatTabItem" TargetType="TabItem">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="#6B7280" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabItem">
+                        <Border x:Name="bd" Background="Transparent" BorderBrush="{StaticResource FlatBorderBrush}"
+                                BorderThickness="1,1,1,0" CornerRadius="6,6,0,0" Padding="12,4" Margin="0,0,4,0">
+                            <ContentPresenter ContentSource="Header" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#F0F4F8" />
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#FFFFFF" />
+                                <Setter Property="Foreground" Value="#1E66C7" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
     <DockPanel Margin="12">
         <!-- S5 status bar (Proposal A): "N elements" + one clickable count chip per populated
              group (a chip click toggles that group's filter) + a single muted line combining the
@@ -27,14 +137,16 @@
         <!-- Bottom bar: Apply defaults… · Apply selection… · Export report (HTML) · Cancel. -->
         <StackPanel x:Name="buttonPanel" DockPanel.Dock="Bottom" Orientation="Horizontal"
                     HorizontalAlignment="Right" Margin="0,12,0,0">
+            <!-- Round 6 F5: flat chrome — [Apply selection…] is the primary action;
+                 [Apply defaults…] / [Export report] are flat; [Cancel] is a ghost. -->
             <Button x:Name="ApplyDefaultsButton" Content="Apply defaults…" MinWidth="130" Margin="0,0,8,0"
-                    Padding="10,4" Click="ApplyDefaultsButton_Click" />
+                    Style="{StaticResource FlatButton}" Click="ApplyDefaultsButton_Click" />
             <Button x:Name="ApplySelectionButton" Content="Apply selection…" MinWidth="130" Margin="0,0,8,0"
-                    Padding="10,4" Click="ApplySelectionButton_Click" />
+                    Style="{StaticResource PrimaryButton}" Click="ApplySelectionButton_Click" />
             <Button x:Name="ExportReportButton" Content="Export report (HTML)" MinWidth="150" Margin="0,0,8,0"
-                    Padding="10,4" Click="ExportReportButton_Click" />
+                    Style="{StaticResource FlatButton}" Click="ExportReportButton_Click" />
             <Button x:Name="CancelButton" Content="Cancel" MinWidth="90"
-                    Padding="10,4" IsCancel="True" Click="CancelButton_Click" />
+                    Style="{StaticResource GhostButton}" IsCancel="True" Click="CancelButton_Click" />
         </StackPanel>
 
         <!-- Two-column layout: a resizable sidebar (the element list, grouped by classification)
@@ -62,11 +174,13 @@
                 <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
                     <TextBlock Text="Order:" FontSize="11" Foreground="#666666"
                                VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <!-- Round 6 F5: flat chrome; the active sort mode stays bold (code toggles FontWeight). -->
                     <Button x:Name="btnSortGrouped" Content="Grouped" Padding="8,2" FontSize="12"
+                            Style="{StaticResource FlatButton}"
                             FontWeight="Bold" Margin="0,0,6,0" Click="SortGrouped_Click"
                             ToolTip="Group rows by classification (Conflicts · Updated · Edited · Added · Removed · User-owned · Unchanged)" />
                     <Button x:Name="btnSortSource" Content="Source order" Padding="8,2" FontSize="12"
-                            Click="SortSource_Click"
+                            Style="{StaticResource FlatButton}" Click="SortSource_Click"
                             ToolTip="Rows in the order they appear in the source file (new document order, then Removed, then User-owned)" />
                 </StackPanel>
 
@@ -94,8 +208,9 @@
                 <StackPanel x:Name="decisionBar" Grid.Row="1" Orientation="Horizontal"
                             Margin="0,0,0,8" />
 
+                <!-- Round 6 F5: flat card-style tab headers (FlatTabItem). -->
                 <TabControl x:Name="mainTabs" Grid.Row="2" Background="Transparent"
-                            BorderThickness="0">
+                            BorderThickness="0" ItemContainerStyle="{StaticResource FlatTabItem}">
                     <!-- Diff tab (default): THE 3-way diff gets the most real estate. Row 0 is
                          the panes (Star, min 200) and row 1 is the hunk/decision controls
                          (Auto, scroll-capped so the panes always keep the majority of the space). -->
@@ -140,16 +255,19 @@
                             <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,6">
                                 <TextBlock x:Name="txtPreviewTitle" FontSize="12" FontWeight="Bold"
                                            VerticalAlignment="Center" Margin="0,0,12,0" />
+                                <!-- Round 6 F5: flat chrome; the active preview mode stays bold (code toggles FontWeight). -->
                                 <Button x:Name="btnPreviewSbs" Content="BASE | NEW" Padding="8,2"
-                                        Margin="0,0,6,0" FontSize="12" FontWeight="Bold"
-                                        Click="PreviewSbs_Click" />
+                                        Margin="0,0,6,0" FontSize="12" Style="{StaticResource FlatButton}"
+                                        FontWeight="Bold" Click="PreviewSbs_Click" />
                                 <Button x:Name="btnPreviewNewOnly" Content="NEW only" Padding="8,2"
-                                        Margin="0,0,12,0" FontSize="12" Click="PreviewNewOnly_Click" />
+                                        Margin="0,0,12,0" FontSize="12" Style="{StaticResource FlatButton}"
+                                        Click="PreviewNewOnly_Click" />
                                 <Button x:Name="btnPreviewRaw" Content="View raw (debug)…"
                                         Padding="8,2" Margin="0,0,6,0" FontSize="12"
-                                        Click="PreviewRaw_Click" />
+                                        Style="{StaticResource FlatButton}" Click="PreviewRaw_Click" />
                                 <Button x:Name="btnPreviewBrowser" Content="Open in browser…"
-                                        Padding="8,2" FontSize="12" Click="PreviewBrowser_Click" />
+                                        Padding="8,2" FontSize="12" Style="{StaticResource FlatButton}"
+                                        Click="PreviewBrowser_Click" />
                                 <TextBlock x:Name="txtPreviewStatus" FontSize="11" Foreground="#666666"
                                            VerticalAlignment="Center" Margin="12,0,0,0" />
                             </StackPanel>

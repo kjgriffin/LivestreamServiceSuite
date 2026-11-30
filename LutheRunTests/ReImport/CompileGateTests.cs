@@ -524,6 +524,110 @@ namespace LutheRun.ReImport.Tests
 
         #endregion
 
+        #region whole file set (reimport-multifile.plan.md D6) — the candidate is the exact post-write state
+
+        /// <summary>
+        /// A minimal cross-file reference fixture: the main file calls a named script that is defined in an
+        /// aux file. Deleting the aux file leaves a dangling call — the compiler's Error-level "Failed to
+        /// resolved called script" diagnostic (SlideVariableSubstituter.cs:112), logged at Generate time,
+        /// AFTER the compile stage's success flag is computed (the same shape as the R9 Missing-Asset case).
+        /// </summary>
+        static string MainWithScriptCall() => JoinLines(new[]
+        {
+            "#scripted",
+            "{",
+            "    first=#callscript{scriptname(test-script)}",
+            "    #customdraw",
+            "    {",
+            "        text(pretrim,trimat:`)=",
+            "        {",
+            "            `Hello main",
+            "        }",
+            "    }",
+            "}",
+        });
+
+        /// <summary>The aux file that defines the named script the main file calls.</summary>
+        static string NamedScriptAux() => JoinLines(new[]
+        {
+            "#namedscript",
+            "{",
+            "    name=(test-script)",
+            "    script=#script",
+            "    {",
+            "        !forcerunonload;",
+            "    }",
+            "}",
+        });
+
+        [TestMethod]
+        public void BuildCandidate_MultiFile_OverridesAndDeletions_AppliedToExtras_LiveProjectUntouched()
+        {
+            // D6: the candidate is the EXACT post-write state — every override applied (main → SourceCode,
+            // aux → ExtraSourceFiles REPLACE), every decided deletion removed — and the live project is
+            // never mutated (MultiCompile mutates its input; that is why there is a candidate).
+            var project = new Project(false, false)
+            {
+                SourceCode = "old main",
+            };
+            project.ExtraSourceFiles["a.xenon"] = "A OLD";
+            project.ExtraSourceFiles["b.xenon"] = "B OLD";
+            project.ExtraSourceFiles["c.xenon"] = "C OLD";
+
+            var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["main.xenon"] = "merged main",
+                ["a.xenon"] = "A NEW",
+            };
+
+            Project candidate = CompileGate.BuildCandidate(project, overrides, new List<string> { "b.xenon" });
+
+            Assert.AreEqual("merged main", candidate.SourceCode, "the main override lands in SourceCode");
+            Assert.AreEqual("A NEW", candidate.ExtraSourceFiles["a.xenon"], "the aux override replaces the entry (REPLACE semantics)");
+            Assert.IsFalse(candidate.ExtraSourceFiles.ContainsKey("b.xenon"), "the decided deletion is removed from the candidate");
+            Assert.AreEqual("C OLD", candidate.ExtraSourceFiles["c.xenon"], "untouched extras are carried over verbatim");
+
+            // The live project keeps its pre-apply state, including the file slated for deletion.
+            Assert.AreEqual("old main", project.SourceCode, "the live main is untouched");
+            CollectionAssert.AreEqual(new[] { "A OLD", "B OLD", "C OLD" },
+                new[] { project.ExtraSourceFiles["a.xenon"], project.ExtraSourceFiles["b.xenon"], project.ExtraSourceFiles["c.xenon"] },
+                "the live extras are untouched (including the file slated for deletion)");
+        }
+
+        [TestMethod]
+        public async Task Gate_DeletedAuxFile_StillReferencedByMain_Blocks_CrossFileConsistency()
+        {
+            // D6 cross-file consistency: the main file calls #callscript{scriptname(test-script)} and that
+            // named script is defined in an aux file. An apply that deletes the aux file leaves a dangling
+            // reference — a compile error in the candidate, blocking the WHOLE apply (R9).
+            const string AuxName = "LSBImport-Panels.xenon";
+            var project = new Project(false, false)
+            {
+                SourceCode = MainWithScriptCall(),
+            };
+            project.ExtraSourceFiles[AuxName] = NamedScriptAux();
+
+            // Positive control: with the panel file present (no deletion), the cross-file reference
+            // resolves and the gate passes.
+            CompileGateResult ok = await CompileGate.RunAsync(
+                project,
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["main.xenon"] = project.SourceCode },
+                null);
+            Assert.IsTrue(ok.Passed, "with the panel file present the reference resolves and the gate passes. Blocking: " + Describe(ok.Blocking));
+
+            // The apply deletes the aux file the main file still references → block.
+            CompileGateResult blocked = await CompileGate.RunAsync(
+                project,
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["main.xenon"] = project.SourceCode },
+                new List<string> { AuxName });
+
+            Assert.IsFalse(blocked.Passed, "deleting a panel file that main still references must block the gate. Blocking: " + Describe(blocked.Blocking));
+            CompileGateMessage unresolved = FindByErrorName(blocked.Blocking, "Failed to resolved called script");
+            Assert.AreEqual("Error", unresolved.Level, "the dangling call is an Error-level diagnostic");
+        }
+
+        #endregion
+
         #region helpers (assertion helpers)
 
         /// <summary>Renders a diagnostic list for an assertion message (null-safe — the engine types are nullable-oblivious, see the handoff "Environment notes").</summary>

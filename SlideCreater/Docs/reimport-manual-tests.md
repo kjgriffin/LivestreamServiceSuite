@@ -1250,6 +1250,257 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ---
 
+### R50 — Round 6 F2: equal-width three panes with linked per-pane horizontal scrolling (one scrollbar set)
+
+**Setup:** an element with at least one long line (> ~57 chars ≈ a third of a typical window in Consolas 11) on any side — e.g. a minified / inline-CSS line from a real service pair, or R15's hand-crafted conflict setup with a long attribute string added to one hunk line.
+
+**Steps:**
+1. **Equal panes, always all three visible:** select the element → each pane gets exactly 1/3 of the viewer width (star columns), so BASE / CURRENT / NEW are side by side at every window size — no matter how long the lines are. Resizing the window or dragging the merge-pane handle re-splits the thirds live.
+2. **No wrapping + ONE set of linked scrollbars:** every cell renders its full line on ONE row (no mid-line wrap). When lines are wider than a pane's 1/3 slot, exactly ONE set of horizontal scrollbars appears — under the widest line block, one bar per pane in the same row; no other scrollbar rows anywhere. Dragging ANY of them scrolls ALL THREE panes together to the same character range (side-by-side comparison). Where a pane's lines are shorter than another's, that pane clamps at its own max and never loses content — scrolling back always shows whole lines.
+3. **Rows stay aligned:** vertical scrolling is shared across the whole viewer, and every cell has a uniform explicit height (measured single-line height + the conflict-mod bottom edge), so rows line up across panes whether or not any pane is scrolled horizontally.
+4. **Headers are static:** the pane-header row (BASE / CURRENT / NEW + REF badge + line counts) sits in fixed star columns above its panes — no scroll sync needed, since panes never move as a whole.
+5. **Full-width items span all panes:** separators ("ELEMENT BEGINS/ENDS"), "+N" collapse bars, and hunk headers stretch across the full viewer width (all three panes) in the shared flow — they never scroll away from their lines.
+6. **Stable under state changes:** toggle a collapse open/closed, change Context ±, switch reference → re-renders keep the same 1/3-1/3-1/3 layout (star columns can't reflow); short lines still fill their full band width (cells carry MinWidth = the pane's viewport width).
+
+**Expect:**
+- All three panes visible side by side at every size; long lines never wrap; exactly ONE row of linked scrollbars (under the widest line block) drives all three panes to the same character range, with shorter panes clamping without losing content; rows stay line-aligned across panes under any combination of vertical/horizontal scrolling; headers always above their panes.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **all passing** (528/528 at writing — includes the parallel multi-file test additions).
+
+**Note:** WPF is manual-only — purely render-side (`LSBReImportDiffUI.ThreeWay.cs` only; the merge pane keeps its own independent ScrollViewer and needs no sync). REVISED after first implementation (the original F2 sized panes to content in one shared horizontal scroll, which pushed panes off-screen): each pane is now a star column (1/3 of the viewer); consecutive line rows are buffered per pane and flushed as a "line block" — a 3-star grid whose cells are each pane's own horizontal `ScrollViewer` over that pane's cell stack; chrome items (separator / collapse / hunk header) go straight into the shared full-width flow. Every cell gets a uniform explicit height (`MeasureLineHeight()` + 2.5 for CONFLICT mod bottom edges) so independent per-pane stacks can't drift out of row alignment, and each cell binds `MinWidth` to its own pane's `ViewportWidth` (FindAncestor binding — level **1**, since code-set `AncestorLevel` is 1-based and 0 throws) so short lines still fill the full band. The body is one shared vertical ScrollViewer with horizontal scrolling disabled; pane headers are static star columns — the old header/body offset-mirroring code is gone. REVISED #2 after user feedback (a bunch of unlinked scrollbars): only the line block with the widest content across all three panes keeps `Auto` bars in every pane (one visible row); every other per-pane ScrollViewer is `Hidden` but still programmatically scrollable; ALL per-pane viewers are linked via bidirectional `ScrollChanged` with a re-entrancy guard — dragging any visible bar sets every viewer's horizontal offset, each clamped to its own max so shorter lines never lose content. Per-run display widths are measured (`MeasurePaneText`, Consolas 11) while rows are buffered to pick the master block.
+
+---
+
+### R51 — Round 6 F3: default reference side is CURRENT (SPEC CHANGE)
+
+**Setup:** any service pair with a PAIRED element where BASE, CURRENT and NEW differ (e.g. a user-edited element from a real pair).
+
+**Steps:**
+1. **Default REF = CURRENT:** open the window and select any PAIRED element → the pane-header REF badge reads **CURRENT**, and the toolbar's Reference combo is pre-selected to CURRENT.
+2. **Coloring against CURRENT:** lines are colored relative to CURRENT — lines equal to CURRENT render unchanged (no change color), differences from CURRENT get their change coloring; BASE / NEW panes show their own text with gutter tags as before.
+3. **Switching still works:** pick BASE or NEW in the combo → REF badge, coloring and merge-pane provenance all follow; a manual split made under one reference is invalidated on switch (existing W5.3 behavior).
+4. **Nothing else moved:** hunk grouping, file-context location (`LocateFileContext` priority) and the apply flow are byte-identical to before — only the initial side changed.
+
+**Expect:** the window opens with CURRENT as REF; every other behavior is unchanged from pre-F3 except that initial side.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **464/464**.
+
+**Note:** one-line SPEC CHANGE — `_referenceSide` initializer `ReferenceSide.Base` → `ReferenceSide.Current` (`LSBReImportDiffUI.xaml.cs`). Rationale: the project's own text is what you are deciding against, so it starts as the REF badge. Everything else derives from this initializer alone (combo restore, pane coloring, merge-pane provenance); `LocateFileContext` priority and hunk grouping are untouched.
+
+---
+
+### R52 — Round 6 F5: flat control restyle (no default WPF chrome)
+
+**Setup:** any service pair; open the diff window with at least one CONFLICT element (for the decision-bar checkbox).
+
+**Steps:**
+1. **Bottom bar:** [Apply selection…] is filled primary blue (#1E66C7, white text); [Apply defaults…] and [Export report (HTML)] are flat — white fill, #CBD5E1 border, rounded corners; [Cancel] is a ghost (no fill or border, muted gray text). All show hover (#F0F4F8) / pressed (#E2E8F0) feedback.
+2. **Order row:** [Grouped] / [Source order] are flat buttons; the active sort mode stays bold.
+3. **Preview tab:** [BASE | NEW] (bold = default mode), [NEW only], [View raw (debug)…], [Open in browser…] are all flat; the active preview mode stays bold.
+4. **Tabs:** Diff / Preview / Details headers are flat cards — unselected muted gray, selected white with primary-blue text and a hover fill; no default WPF tab chrome.
+5. **Toolbar:** the Reference combo is a flat white rounded box with a ▾ glyph and a plain white popup (no default WPF chrome); the changed-chars / modified toggles and [Colors…] are flat buttons.
+6. **Decision bar:** per-classification action buttons — the class's default action is primary blue, the others flat; CONFLICT's "Remove from project" checkbox is a rounded square that fills primary blue with a white ✓ when checked.
+
+**Expect:** no default WPF gradient/border chrome anywhere in this window; hover/pressed feedback on every button; bold-when-active preserved for the Order and Preview mode toggles.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **464/464**.
+
+**Note:** WPF is manual-only — purely render-side (`LSBReImportDiffUI.xaml` `Window.Resources` + programmatic factories in `LSBReImportDiffUI.xaml.cs`). Mechanism: palette constants (flat #FFFFFF / border #CBD5E1 / hover #F0F4F8 / pressed #E2E8F0; primary #1E66C7 → hover #1A5CB0 → pressed #174F9E, white text; ghost transparent / #6B7280); `MakeFlatButton` / `MakePrimaryButton` / `MakeGhostButton` factories build rounded (5px) templates with hover/pressed triggers and per-button Padding flowing through a TemplatedParent binding (`TemplateBindingExpression` is internal to WPF — code-behind uses plain `Binding` + `RelativeSource.TemplatedParent`); `MakeDecisionButton` now delegates to the flat / primary factories; XAML-declared buttons use matching styles in `Window.Resources`; `mainTabs.ItemContainerStyle` = FlatTabItem (card headers, selected = white + primary text); the Reference combo gets a custom template (white rounded box, ▾ glyph, plain white popup whose PART_Popup binds IsDropDownOpen via TemplatedParent; an invisible header ToggleButton two-way bound to IsDropDownOpen opens/closes it); decision-bar checkboxes get a flat check template (rounded square → primary fill + ✓). The context combo keeps default chrome until F1 replaces it with flat buttons (R53).
+
+---
+
+### R53 — Round 6 F1: context control — [±N] [−10] [+10 lines] [Whole file] replaces the dropdown
+
+**Setup:** any service pair; open the diff window and select an element with at least one hunk.
+
+**Steps:**
+1. **No dropdown anywhere:** the viewer toolbar's context area is now `Context  ±3  [−10] [+10 lines] [Whole file]` — a read-only value label plus three flat buttons (F5 chrome). The old combo (3 / 5 / 10 / All) is gone.
+2. **Default = engine's own hunks:** the window opens at `±3` (`LineDiff.DefaultContext`) and [−10] is disabled — starting at 3, that is the floor.
+3. **[+10 lines]:** each click adds exactly 10 (3 → 13 → 23 → …) and re-renders in place; the label tracks it (`±13`, `±23`, …).
+4. **[−10]:** subtracts exactly 10 back down (… → 13 → 3); at 3 it is disabled again.
+5. **[Whole file]:** reveals all file-context stretches at once; the label reads `All`; [+10 lines] and [Whole file] are then disabled (not hidden).
+6. **Split invalidation unchanged:** with a manual split in place, any context change clears that element's splits (they were made under the old snapshot) while per-hunk picks survive (span-keyed); the window-level value persists across element switches.
+
+**Expect:** no context dropdown anywhere in the window; the label always shows the effective window; stepping is exactly ±10 with 3 as the floor; whole-file disables the grow buttons but not [−10].
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **464/464**.
+
+**Note:** WPF is manual-only — render-side (`LSBReImportDiffUI.xaml.cs` only). Mechanism: `MakeContextControls()` builds the value label + three flat buttons (F5 helpers) per render, so enabled state is always fresh; every button funnels through `SetContext(int ctx)` — clamp to the `LineDiff.DefaultContext` floor, set `_contextLines`, invalidate the entry's snapshot (`ManualHunks/ManualRef/ManualCtx = null`) and `BuildDetail(entry)` in place (no combo-restore plumbing, so `_suppressContextEvent` is deleted). Deleted: `MakeContextCombo`, `ContextCombo_SelectionChanged`. Default stays `_contextLines = LineDiff.DefaultContext` (= 3 — the first render matches the engine's own hunks exactly).
+
+---
+
+### R54 — Round 6 F4: per-element selections persist across element switches + ↺ Reset (SPEC CHANGE)
+
+**Setup:** a service pair with at least two CONFLICT or USER_EDITED elements that have hunks (call them A and B), plus one UNCHANGED element.
+
+**Steps:**
+1. **No more discard-on-leave:** on element A, split a hunk (⎇ button) and pick versions in its hunk headers; switch to element B, then back to A → the manual splits AND the per-hunk picks are exactly as left (the merge pane re-derives identically). Pre-F4 this discarded both when leaving.
+2. **Mode / checkbox persist:** on a USER_EDITED element pick [Adopt NEW] (or check "Remove from project" on CONFLICT), switch away and back → the choice is still applied, decision label included.
+3. **↺ Reset appears only when dirty:** with a fresh element the decision bar shows no reset button; make ANY change (mode, checkbox, hunk pick, split, or a merge-line edit) → a ghost "↺ Reset" button appears at the end of the decision-bar row (next to the status label for UNCHANGED / USER_OWNED elements, which have no other buttons). Undo everything back to defaults → it disappears again.
+4. **Reset clears one element only:** with A dirty and B clean, click ↺ Reset on A → A re-renders fresh (mode Auto, per-classification remove-default, picks/splits/merge-line edits all cleared) and the button vanishes; B's state is untouched. Tooltip: "Reset this element — clear picks, splits and edits back to defaults."
+5. **Apply flow unchanged:** [Apply selection…] still materializes every element's persistent state (`MaterializeDecisions` iterates all entries); D6's unresolved-hunk warning still fires per element at apply time.
+
+**Expect:** selections are window-session-scoped and keyed by element — work through many elements, then apply once; ↺ Reset is visible only while its element is dirty and clears exactly that element (including merge-line edits), leaving all others alone.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **464/464**.
+
+**Note:** SPEC CHANGE — supersedes W5.3's discard-on-leave (`BuildDetail` no longer nulls the outgoing element's `ManualHunks/HunkPicks`; re-entry restores everything from `_uiState[entry]`: manual splits via the snapshot check, span-keyed picks, merge pane). Mechanism: `ElementUiState.IsDirty(entry)` (dirty when `Mode != Auto`, `RemoveFromProject` differs from its per-classification default, `!AddToProject`, `ManualHunks != null`, or non-empty `HunkPicks`/`HunkLineEdits`) drives a ghost "↺ Reset" button appended to the decision bar after the per-classification control rows; visibility is refreshed from every state-change path via `UpdateDecisionLabel` (mode / checkbox / picks / merge-line edits) and `RerenderViewer` (splits, collapse toggles); click calls `ResetToDefaults(cls)` then `BuildDetail(entry)` in place. Reference/context changes still invalidate the CURRENT entry's splits as before (snapshot semantics unchanged).
+
+---
+
+### R55 — Round 6 F6: Details-tab asset list is a sortable 3-column table grouped by action
+
+**Setup:** an element that references at least one asset of each kind where possible — e.g. a real service pair whose new run adds, drops and replaces assets (or hand-craft the three text sides so `oldNames`/`newNames` differ as needed).
+
+**Steps:**
+1. **Table layout:** the Details tab's "N assets referenced by this element:" title is followed by a column-headed table — [icon ~48px | Name (star) | Action ~170px]; rows are [28×28 thumbnail | name | bold short action label]. The long reason ("no longer referenced" / "new asset" / "content changed") is no longer inline — it shows as a row tooltip.
+2. **Default order = grouped by action:** Dropped rows first (the risky ones), then Added, Replaced, Unchanged; within each group names are ascending. No interleaving of actions anymore. The Action header carries the direction marker (▼) from the start.
+3. **Click Name:** sorts alphabetically (A→Z) and marks the Name header active with its arrow; click again → Z→A (arrow flips). Clicking a column that is already active only toggles its direction.
+4. **Click Action:** re-groups by action rank; clicking it again reverses the group order (Unchanged first) while names stay ascending within each group. The sort choice persists across element switches (window-level, like context/reference).
+5. **Thumbnails unchanged (R29):** real thumbnails still show the magnifier cursor on hover and open the shared preview window on click; the "?" placeholder gets neither. Added/replaced rows thumbnail from this run's staged bitmap; dropped/unchanged from the project file.
+6. **Colors:** Dropped = red, Replaced = orange, Added = green, Unchanged = gray — same colors as before, now under the short bold label. No-assets elements still show no section at all (S3).
+
+**Expect:** a column-headed table grouped by action by default; Name/Action headers toggle their direction with ▲/▼ on the active one; rows rebuild in place on every re-sort; thumbnails keep hover-magnify + click-preview; replaced/unchanged rows present with their labels and colors.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **464/464**.
+
+**Note:** WPF is manual-only — render-side (`LSBReImportDiffUI.xaml.cs` only). Mechanism: `AssetRowInfo` now carries an `AssetAction` enum {Added, Dropped, Replaced, Unchanged} + a sort rank (Dropped=0 → Added=1 → Replaced=2 → Unchanged=3) and the long reason (tooltip); `BuildAssetPanel` builds header grid [48 | star | 170] with clickable ghost-chrome Name/Action headers plus a row host panel; window-level `_assetSortKey`/`_assetSortAsc` (default Action ascending = Dropped first) drive `CompareAssetRows`, and every re-sort clears + refills the row host in place (no data binding, house style). `ThumbImageFor(name, action)` and `StatusBrush(action)` now key off the enum (same staged-bitmap logic and same colors as before); `AssetStatusFor`'s string statuses are gone.
+
+---
+
+### R56 — Phase A aux-file data model (plan slot "R55 = Phase A/B visibility", Phase A half)
+
+**Numbering note:** the plan's manual cases were numbered assuming round 6 ended at R54; F6 consumed R55, so this case takes the next free number. The full "visibility" check (aux-file rows in the diff window) completes in Phase B — this case verifies only the data-model half: what lands in the project, and that nothing user-visible changes yet.
+
+**Setup:** a real service HTML with sub-panels (or any fixture), default options (sub-panels on, online panel versions on — both are defaults). Plus one single-file project for the regression gate.
+
+**Steps:**
+1. **Fresh import records aux BASE text.** Import the service with default options; save and close. Open the project's `.trusty.zip` in Explorer/7-Zip: alongside `xtra/lsbimport.json` and `xtra/lsbimport-base.xenon`, an `xtra/lsbimport-aux/` folder now exists — one entry per aux file this run generated (online mode fetches every resource from the live ResourceMap, so typically several; local/offline mode lands exactly one: `LSBImport-Panels.xenon`). Each entry's content is base64 of UTF-8 — decode any and you get that aux file's exact generated text. Decode `xtra/lsbimport.json` (base64 → JSON): it now carries an `auxFiles` array with one `{name, sha256, lineCount}` entry per file, sorted by name.
+   - **No network:** the run still succeeds; no `xtra/lsbimport-aux/*` entries land and `auxFiles` is empty (the Q7 warning + REMOVED-keep-default behavior is Phase C).
+2. **Single-file project unchanged (regression gate).** Import with sub-panels off → the zip carries only the two reserved `xtra/lsbimport*` entries (no aux folder, no `auxFiles`). Re-import behaves exactly as before this change: same diff rows, same apply behavior.
+3. **Re-import after fresh import: zero visible UI change.** In the new build, re-import the same HTML + options → run succeeds; the diff window shows only main-file elements — no aux-file rows and no grouping chrome yet (Phase B adds file entries, Phase D adds section headers); apply works as today. The UI's engine call does not pass CURRENT-side aux files in this phase, so nothing new is computed either.
+4. **Post-merge snapshot carries aux forward.** After applying a re-import merge, save and reopen the zip: `xtra/lsbimport-aux/*` entries are still present (the post-merge snapshot carries the prior aux BASEs — the merge writes only the main target), and their decoded text matches the project's actual panel files (nothing in this phase writes to them; a hand edit in between is exactly what Phase B will classify).
+5. **v1-era degradation.** Re-import a project imported with an older app version (snapshot without `xtra/lsbimport-aux/*` entries) → run succeeds, no error — the aux set decodes empty and everything else behaves as today. *(If you don't have an old-version project at hand: open the zip, delete the `xtra/lsbimport-aux/` folder, decode `xtra/lsbimport.json`, remove its `auxFiles` property, re-encode; or just cite the unit test `Decode_OldV1Snapshot_NoAuxEntries_DecodesEmptySet`.)*
+
+**Expect:** aux BASE text rides in the project zip as companion entries (additive — old snapshots decode to an empty set without error); single-file projects behave byte-identically to pre-change; no new UI chrome in this phase.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **478/478** (+14 vs R55's 464: snapshot-codec aux region, pipeline aux capture + local-panel + zero-aux regression, engine CURRENT-side copy semantics).
+
+**Note:** engine-only — no WPF change. Mechanism: `ImportSnapshot.AuxFiles` (index: name/sha256/lineCount, sorted) + `[JsonIgnore] AuxFileContents`; the codec writes one companion entry per aux file under `xtra/lsbimport-aux/<name>` (base64 UTF-8, same mechanism as the main BASE text), sorted by name; `Encode`'s dictionary is authoritative (null → ""), stale companion keys are removed on write, corrupt entries are skipped not refused (D3/Q2 safe degradation); schema stays FormatVersion 1 — additive, no version bump. `ReImportResult.NewAuxFiles/CurrentAuxFiles/Warnings`; `PipelineRunner` captures `parser.ExtraFileContents` + the Q7 warning when an online fetch lands nothing; `LSBReImportEngine.RunAsync` takes an optional trailing `currentAuxFiles` (copied into the result, null → ""); `WriteImportSnapshot` records aux BASEs on fresh import; `PostMergeSnapshot.Write` carries prior aux entries forward. The engine stays project-blind and UI-free — the UI re-import call does not pass CURRENT-side aux files yet (Phase C wires that from `Project.ExtraSourceFiles`). Hermetic pipeline tests serve the ResourceMap from a local `HttpListener` via an internal URL-override seam in `XenonGenerator`.
+
+---
+
+### R57 — Phase B aux-file rows in the diff report (plan slot "R55 = Phase A/B visibility", Phase B half)
+
+**Numbering note:** continues from R56 (Phase A half of the same plan slot). The plan's next slot ("R56 = Phase B/C conflict") splits across phases: this case is the report-visibility half (Phase B); the apply-writes-only-the-panel-file half lands with Phase C, and the section-header grouping with Phase D.
+
+**Setup:** a project imported with the new build (R56's data model) with sub-panels on — online versions off for the deterministic single-aux-file shape, or on for the multi-file shape. Plus one single-file project (sub-panels off) for the regression gate.
+
+**Steps:**
+1. **Aux-file rows appear in the diff window.** Re-import the same HTML + options → the run succeeds; the diff window now lists one row per aux file the import generated, appended after all element rows (flat — no section headers yet, Phase D adds grouping). Sub-panels on / online off: exactly one row, `aux:LSBImport-Panels.xenon`; online on: one row per fetched panel file.
+2. **Classification (transitional).** The glue does not pass the project's aux files as CURRENT until Phase C, so the rows' CURRENT side is empty and the classification reads: unchanged generation → USER_EDITED group, default keep-current, reason "user edited panel file"; online drift since the import → CONFLICT group, keep-current; a file this run no longer generates → REMOVED group, default delete. Row detail shows the three-way panes (BASE = the recorded generation, NEW = this run's generation); the whole file is the diff unit (Q1 — no hunk splits inside).
+3. **The reported symptom is now visible; apply still main-only.** Hand-edit `LSBImport-Panels.xenon` in the project → re-import → the panel file now has a row in the diff window (before this phase it was invisible at every stage); [Apply selection…] still writes only the main target (aux apply is Phase C) → the hand edit survives byte-identical and the main text merges exactly as today.
+4. **Network-down variant (Q7 rail).** Online mode with the network down: the run succeeds and carries the warning "online panel fetch failed — no aux files landed…"; the aux rows show REMOVED with default **keep** (not delete), reason "online panel fetch failed — kept by default; delete if intentional".
+5. **Single-file regression gate.** Sub-panels off → the re-import report has no aux rows at all: same element rows, counts and apply behavior as before this phase (byte-identical report shape).
+
+**Expect:** aux files are now first-class rows in the re-import report (one per file, whole-file three-way, appended after the element rows); single-file projects are untouched; no new UI chrome beyond the flat rows.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **498/498** (+20 vs R56's 478: the differ's aux-file matrix — D3 rows, Q2 no-BASE degradation, Q6/Q7 REMOVED defaults, no-aux regression, ordering, acceptance case).
+
+**Note:** engine-only — no WPF change; the rows are visible because the round-5 UI is entry-agnostic (flat list, classification-grouped sidebar). Mechanism: `ThreeWayChunkDiffer`'s file pass appends one synthetic whole-file entry per aux-file name in the union of BASE (`snapshot.AuxFileContents`) / CURRENT (`result.CurrentAuxFiles`) / NEW (`result.NewAuxFiles`), name-sorted, after the element + USER_OWNED rows (`Id = "aux:<name>"`, type `auxfile`); classification per the D3 matrix with the six reason constants (Q2 no-BASE → USER_EDITED keep + note; Q6 REMOVED delete-default; Q7 keep-default when the run carries the `PipelineRunner.WarningOnlinePanelFetchFailed` warning, matched by prefix); `ElementDiff.FileName` set on every row (main rows = the snapshot's target file, aux rows = their own name) — Phase D's grouping key. `MergeRunner`/apply untouched this phase. Transitional: the re-import glue still does not pass CURRENT-side aux files (Phase C wires that from `Project.ExtraSourceFiles`) — hence step 2's keep-default rows and the empty CURRENT pane. Engine pins updated to carry the aux row (Scenarios A/B/C + the TrustySave round-trip: UNCHANGED row, counts +1; the no-CURRENT test now pins the user-deletion branch USER_EDITED keep-current); the round-trip test persists the aux companion entries exactly like the production wiring (4-arg `WriteToProject`) and asserts the reader pairs them back.
+
+---
+
+### R58 — Phase C apply generalization: whole-file-set apply (plan slot "R56 = Phase B/C conflict", Phase C half)
+
+**Numbering note:** continues from R57 (Phase B half of the same plan slot). This case is the apply-writes-only-the-panel-file half; the section-header grouping lands with Phase D.
+
+**Setup:** a project imported with the new build (R56's data model) with sub-panels on — online versions off for the deterministic single-aux-file shape, or on for the multi-file shape. Plus one single-file project (sub-panels off) for the regression gate.
+
+**Steps:**
+1. **The CURRENT side is now wired — classifications are correct.** Re-import the same HTML + options → the glue passes the project's aux files as the CURRENT side, so the aux rows' three-way panes are all populated: unchanged generation → UNCHANGED (no action); panel definitions changed since the import → GENERATED_UPDATED, default adopt; a hand-edited panel file → USER_EDITED, default keep-current. The Phase B transitional "keep-default with empty CURRENT pane" rows are gone — an untouched generated file is now simply UNCHANGED.
+2. **Apply writes only the files that changed.** [Apply selection…] with defaults: unchanged aux files stay byte-identical (not rewritten); GENERATED_UPDATED files are replaced in place; REMOVED files (no longer generated this run) are deleted from the project's extra source files; a newly generated file is added as a new entry. The main file is written exactly as before.
+3. **Undo restores everything, including deletions.** After a multi-file apply that rewrote and/or deleted aux files: undo → every affected file returns byte-identical — rewritten files revert to their pre-apply text and DELETED aux keys come back with their original content (the backup's full extra-files snapshot is re-applied in place).
+4. **Cross-file consistency gate.** A main file that references a named script defined in an aux file (`#callscript{scriptname(…)}`), where this run no longer generates that aux file → the row shows REMOVED, default delete; [Apply selection…] → the compile gate compiles the EXACT post-write state (aux removed) and blocks with Error "Failed to resolved called script" — NO partial write (the main file is not written either), the captured backup stays as the rollback path, and the override path works per R11b.
+5. **Idempotence.** Apply a multi-file merge (e.g. adopt a GENERATED_UPDATED panel file); re-import the same HTML + options → zero changed elements, zero changed aux files (everything UNCHANGED); apply is a no-op — nothing written, nothing deleted; the post-merge snapshot's recorded BASEs are stable across runs.
+6. **Single-file regression gate.** Sub-panels off → byte-identical behavior to pre-Phase C: same diff rows, same single-target write path (the old single-target contract is preserved — `result.Write` carries the main file's per-file entry), no aux rows, no deletions.
+
+**Expect:** apply operates on the whole project file set — only changed files written, decided deletions applied, undo restores every affected file including deleted ones; a cross-file dangling reference blocks the WHOLE apply at the gate (no partial writes); re-running an identical import is a zero-delta no-op; single-file projects are byte-identical to today.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **528/528** (+30 vs R57's 498: MergeRunner aux materialization + single-file regression gate, ProjectWriter.WriteBatch region, CompileGate multi-file candidate + cross-file block, PreImportBackup restore-after-deletion, PostMergeSnapshot aux rebaseline/carry-forward/deletion/single-file regression, ReImportApply whole-file-set apply/undo/gate-block/idempotence).
+
+**Note:** engine-only — no WPF change beyond the glue already wired (MainWindow passes `currentAuxFiles` from `Project.ExtraSourceFiles` into `RunAsync`; `ReImportApplyFlow` drives `ApplyAsync`). Mechanism: `MergeRunner` materializes aux entries per decision (`MergedFiles` = the main entry under the snapshot's target file + one entry per applied aux file; `DeletedFiles` = the decided deletions); `ProjectWriter.WriteBatch` writes changed files (REPLACE semantics, skip-if-unchanged preserves the string reference), applies deletions (a main key is ignored — the main file is never deletable) and returns per-file results (`WriteBatch.Files` Ordinal-sorted with `SkippedUnchanged`/`PreviousText`, `WriteBatch.Deleted`, `CreatedNewFile` for new entries) — the single-target `result.Write` is preserved as the batch's main entry; `CompileGate.RunAsync(project, mergedFiles, deletedFiles)` compiles the exact post-write candidate (overrides applied to SourceCode/ExtraSourceFiles, deletions removed) so a cross-file dangling reference blocks the whole apply (R9); `PostMergeSnapshot.Write` rebaselines aux BASEs — carry-forward prior entries → overlay applied texts (fresh index entry + companion text) → remove deleted ones (USER_OWNED files are never recorded as BASE — recording would flip them to REMOVED/delete-by-default on the next run, contradicting D3 "never touched"); `ReImportApply.ApplyAsync` drives merge → backup → asset apply → multi-file gate → batch write → snapshot, with the old single-target path delegating.
+
+---
+
+### R59 — Multi-file UI polish: aux-row file identification · source-order file separators · per-stretch ±10 context controls
+
+**Supersedes (context bar only):** R53's global stepper — the `±N` value label and `[−10]` / `[+10 lines]` buttons are gone; fine-grained stepping moved onto each collapse bar. Only **[Reset]** and **[Whole file]** remain in the viewer toolbar, and R53's split-invalidation semantics (context change clears manual splits, span-keyed picks survive) are unchanged.
+
+**Setup:** a project imported with sub-panels on — online versions off for the deterministic single-aux-file shape (`LSBImport-Panels.xenon`), or on for the multi-file shape (e.g. `anthempanel.xenon`). Re-import the same HTML + options so at least one aux row exists, ideally one whose file is long enough to produce a large hidden stretch (a panel file with ~1,000+ lines). Plus one single-file project (sub-panels off) for the regression gate.
+
+**(a) Aux rows are identified by their FILE NAME:**
+1. **Sidebar card:** an aux row's title is the file name itself (e.g. `anthempanel.xenon`) — not "auxfile" and not the first line of its content. Element rows keep the usual first-line caption.
+2. **Detail header:** the same file name appears bold at the top of the detail zone for aux entries (previously it fell back to the chunk type/id).
+3. **Viewer separators:** an aux entry's 3-way viewer reads **`FILE BEGINS — <file name>`** … **`FILE ENDS`** (not "ELEMENT BEGINS — AUX:<name>").
+
+**(b) The 3-way context of an aux row is its own file only (bug fix):**
+1. Select an aux row → the three panes show ONLY that file's BASE/CURRENT/NEW lines between the `file begins` / `file ends` separators, with **no surrounding "file context" lines at all**. Before the fix, the viewer sliced the MAIN target file's text around the aux entry (the stored line-range hint matched against the main file), so the 3-way area displayed main-file content (`/// @lsb-import` markers, `#scripted`, …) that had nothing to do with the panel file.
+2. The merge pane is unchanged and now agrees with the viewer: both show the same whole-file three-way lines (the user-reported "merge pane looks correct, 3-way shows the wrong file" asymmetry is gone).
+
+**(c) Source-order file separators:**
+1. In **Source order** mode, a slim uppercase file-name bar appears wherever the visible rows cross from one source file to another — the main target's elements first, then each aux file in report order (e.g. `…main service rows…` → `LSBIMPORT-PANELS.XENON` bar → its row(s)).
+2. The FIRST file earns no header: a single-file project looks exactly as before this change (no bars anywhere).
+3. Grouped mode is unchanged (no file bars there); the separators are non-selectable like group headers — keyboard navigation skips them, selection never lands on one, and chip filters still narrow the rows across them.
+
+**(d) Per-stretch ±10 collapse controls + simplified global bar:**
+1. The viewer toolbar's context area is now just **`[Reset] [Whole file]`** (F5 flat buttons). The `±N` label, `[−10]` and `[+10 lines]` are gone; the default window stays ±3 (`LineDiff.DefaultContext`).
+2. Each collapse bar reads **`[+10] ··· N hidden lines — click to reveal all`** (and gains a second button once something is revealed): **[+10]** reveals up to ten more lines of THAT stretch (the next ten of the remaining run); **[−10]** hides the last ten revealed lines; clicking anywhere else on the bar still opens / closes the whole run at once. The `[−10]` button appears only while that stretch has a revealed prefix.
+3. Stepping through a large gap (e.g. 1,311 hidden lines): each `[+10]` click adds exactly ten rows and re-renders in place; the bar's count drops by ten each time (`1,301 hidden lines`, …). When the run is fully open, a slim **`[−10] ··· showing N lines — click to collapse`** bar stands in its place — stepping back down works per-stretch.
+4. Per-stretch reveal state persists across element switches (like R54's decisions) and survives split reset/invalidation; it is NOT dirty state — it never affects what [Apply selection…] materializes, and the decision-bar ↺ Reset restores it along with everything else (parity with the old expand-set behavior).
+5. **[Reset]:** collapses every hidden stretch of the current element AND restores the ±3 window; disabled while already at the default window with nothing revealed. **[Whole file]:** shows every line at once (no collapse bars anywhere); [Reset] then returns to the default view. Split invalidation is unchanged: any context change clears that element's manual splits, span-keyed picks survive, and the window-level value persists across element switches.
+
+**Expect:** aux rows are identified by file name everywhere (sidebar · detail header · viewer separators) and their 3-way context contains only their own file's lines; source order distinguishes files with slim separator bars while single-file projects look unchanged; fine-grained context stepping lives on each collapse bar in exact ±10 increments, and the global bar is just Reset / Whole file.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **528/528** (no engine change this round — every fix here is render-side).
+
+**Note:** WPF-only (`LSBReImportDiffUI.ThreeWay.cs` + `LSBReImportDiffUI.xaml.cs`). Mechanism:
+- **(b) context bug:** `LocateFileContext` now returns early for `auxfile` chunks — the whole file IS the diff unit (D2/Q1), so there is no surrounding context to slice. Before, the stored-hint fallback (`LineStart=1..N`) matched against `WholeTextFor(side)`, which always returns the MAIN target's text, rendering main-file lines as "context" around the aux element.
+- **(a) naming:** new `RowTitle(entry)` — aux rows use `entry.FileName` (already set on every row by the differ), element rows keep `DeriveCaption`; used by both the sidebar card and the detail header. The viewer's separator labels switch to "file begins/ends" for aux entries, showing the file name instead of the `aux:<name>` id.
+- **(c) separators:** `RefreshList`'s source-order path tracks the last visible row's `FileName` and inserts a non-selectable `MakeFileHeader(file)` bar (a null slot in `_visibleEntries`, exactly like group headers) whenever it changes; no header for the first file, so single-file projects are visually untouched.
+- **(d) per-stretch ±10:** `ElementUiState.OpenStretches` (HashSet of fully-open keys) is replaced by `StretchRevealed` — a Dictionary stretch-key → revealed line count, read through `RevealedFor(key, total)` which clamps stale values to the run's current length. `RenderItems` renders each hidden run's revealed prefix plus its collapse bar for the rest (above / gaps / tail / below). `AppendCollapseRow(host, entry, s, key, hidden, total)` builds `[+10] [−10?] ··· N hidden lines — click to reveal all`, or when fully open `[−10] ··· showing N lines — click to collapse`; button clicks and bar-text clicks funnel through `SetStretchRevealed(s, key, value)`, which stores the count (removing zero entries) and re-renders in place. The global bar is rebuilt as `[Reset]` (`ResetContext`: clears the current element's reveals + `SetContext(LineDiff.DefaultContext)`) / `[Whole file]` (`SetContext(AllContextLines)`); `MakeContextControls` no longer builds the value label or the ±10 pair.
+
+---
+
+### R60 — Three-way viewer: wheeling over data rows scrolls vertically (bug fix)
+
+**Setup:** a project imported with sub-panels on; re-import the same HTML + options so at least one entry has enough lines for the shared vertical scrollbar to appear (a long aux panel file, or an element with many changed lines). Plus one short entry whose content fits in the viewport.
+
+1. **Wheeling over data rows now scrolls vertically.** Cursor on any line inside the BASE / CURRENT / NEW panes and wheel: the whole three-way view moves up/down by one step per notch — previously it did nothing (the event was swallowed by the per-pane horizontal viewers before it could reach the shared vertical viewer).
+2. **Step size matches chrome exactly:** each notch is 48px — identical to wheeling over hunk headers / separators, which always worked; with the fix in place, wheeling over a header still scrolls exactly once (no double scroll).
+3. **Both directions round-trip:** N notches down then N up returns to the exact original position.
+4. **Per-pane horizontal scrolling is unchanged:** each pane's own horizontal scrollbar still appears when a line overflows and drag/click works as before; wheeling never scrolls horizontally (it never did — WPF has no Shift+wheel mapping).
+5. **No-op when content fits:** for an entry whose lines fit in the viewport (no vertical scrollbar), wheeling does nothing — same as before.
+
+**Expect:** wheeling anywhere in the three-way viewer — data rows or chrome — scrolls vertically by one framework step per notch, and horizontal scrolling is untouched.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **528/528** (no engine change this round — render-side only).
+
+**Note:** WPF-only (`LSBReImportDiffUI.ThreeWay.cs`). Mechanism: the shared vertical ScrollViewer in `MakeThreeWayViewer` now handles `PreviewMouseWheel` — when `e.Delta != 0` and `sv.ComputedVerticalScrollBarVisibility == Visibility.Visible`, it calls `sv.ScrollToVerticalOffset(sv.VerticalOffset ± 48)` (mirroring `ScrollContentPresenter.MouseWheelUp/Down`'s fixed 48px-per-event step, decompiled from PresentationFramework 9.0.23) and marks the event Handled so the per-pane horizontal viewers' bubbling `OnMouseWheel` can no longer swallow it. Preview tunnels root→target, so this fires before any inner viewer sees the event; delta == 0 (trackpad pan) is left to bubble — unchanged from baseline.
+
+---
+
+### R61 — Merge pane: single-line row height matching the diff pane + multi-line editing restored (D12)
+
+**Setup:** a project imported with sub-panels on; re-import so at least one row is CONFLICT or GENERATED_UPDATED (the decidable classes whose merge lines are editable), ideally including an aux whole-file entry (e.g. `name=(load-master-panel)` — where the spacing bug was reported) plus one element entry to compare against its diff pane side by side.
+
+**(a) Spacing matches the diff pane:**
+1. Merge-pane rows are single-line height — no large uniform vertical gaps between lines (the reported symptom on aux whole-file entries). The phantom gap came from rendering each row's stored terminator as a trailing newline, which added an empty line to every row; display now strips only the final terminator, so every row is exactly one visual line tall.
+2. Typography matches the three-way diff pane: Consolas 11 in both editable and read-only rows (was 12), with cell margins / padding tightened to the diff pane's rhythm — side by side, merge-pane rows are the same height as diff-pane rows.
+
+**(b) Multi-line editing works:**
+1. Click an editable row (CONFLICT / GENERATED_UPDATED entry): it is a live TextBox; pressing Enter inserts a newline WITHIN that edit — the box grows and later lines shift down instead of committing or escaping the edit.
+2. Every keystroke commits into state: the row restyles in place to gold ✎ (no rebuild), so the caret stays where you left it and every other line keeps its styling and text; the decision label + merge-pane badge update live.
+3. Round-trip is byte-exact: on commit, user newlines are normalized to the original line's terminator and appended after EVERY visual line — a plain single-line edit still ends up terminated in storage (empty input keeps a blank line). Stored / provenance text keeps terminators per D10.
+4. Right-click menu: **Revert this line** clears the row's edit and re-renders so it re-derives from its pick/default (disabled when the row carries no edit); **Copy line text** copies the box's current text.
+5. Read-only rows (non-decidable classes) render as TextBlocks — same single-line height, not editable (D8).
+
+**Expect:** merge-pane rows are one visual line tall and match the diff pane's rhythm; multi-line edits work within a row with caret-preserving in-place restyle, revert/copy menu, and byte-exact round-trip.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **528/528** (no engine change this round — render-side only).
+
+**Note:** WPF-only (`LSBReImportDiffUI.MergePane.cs`). Mechanism: new `DisplayLineText` strips only the final terminator for display (stored text keeps terminators per D10); both the TextBox and TextBlock paths use it. FontSize 12→11 Consolas to match ThreeWay's MakeCell; cell Margin(0,1)→(0,0.5), TextBox Padding(2,1,8,1)→(2,0,8,0), TextBlock Margin likewise. `CommitMergeLineEdit` now appends the terminator after every visual line unconditionally (previously only when the box text already ended with one — which it never did once display strips terminators, so single-line edits lost their terminator in storage); the gold ✎ restyle stays a no-rebuild in-place patch, preserving the caret.
+
+---
+
 ## 4. Deferred items visible in this matrix (for the log, not failures)
 
 - **W5.1 options-delta review panel (plan §10.3, row :482):** still deferred — see R7's v1-rule note. The W5.1 *progress* fragment (status-bar phase labels) **is** in this build (R17).
@@ -1317,5 +1568,17 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R46 Round 5 Phase B: right-click split menu (R5-1) + partitioned hunk windows after splits (D11) | | | WPF-only (menu + clamping are render-side; `CanSplit` semantics unit-tested in the engine); gates: build 0/339, engine tests 464/464, SlideCreaterTests 18/18 |
 | R47 Round 5 Phase C: per-hunk version pick in hunk headers (R5-2) + live unresolved count (D6) | | | WPF-only (controls are render-side; `EffectivePick` / D4 defaults unit-tested via `MergeProductComposerTests`); gates: build 0/339, engine tests 464/464, SlideCreaterTests 18/18 |
 | R48 Round 5 Phase D: live MERGE RESULT pane (R5-3/R5-4) + per-line editing (D12) + canonical gutters (D13) | | | WPF-only (pane is render-side; its content = `ComposeMergeProvenance` output, unit-tested via `MergeProductComposerTests`); gates: build 0/339, engine tests 464/464, SlideCreaterTests 18/18 |
+| R50 round 6 F2: equal-width three panes with linked per-pane horizontal scrolling — one scrollbar set (REVISED ×2 after first implementation) | | | WPF-only (render-side); gates: build 0/339, engine tests all passing (528/528 at writing) |
+| R51 round 6 F3: default reference side is CURRENT (SPEC CHANGE — one-line initializer) | | | WPF-only; gates: build 0/339, engine tests 464/464 |
+| R52 round 6 F5: flat control restyle (no default WPF chrome) | | | WPF-only (render-side); gates: build 0/339, engine tests 464/464 |
+| R53 round 6 F1: context control — [±N] [−10] [+10 lines] [Whole file] replaces the dropdown | | | WPF-only (render-side); gates: build 0/339, engine tests 464/464 |
+| R54 round 6 F4: per-element selections persist across element switches + ↺ Reset (SPEC CHANGE) | | | WPF-only; gates: build 0/339, engine tests 464/464 |
+| R55 round 6 F6: Details-tab asset list is a sortable 3-column table grouped by action | | | WPF-only (render-side); gates: build 0/339, engine tests 464/464 |
+| R56 Phase A aux-file data model (aux BASEs in snapshot + result carry) | | | engine-only (no UI change); gates: build 0/339, engine tests 478/478 (+14 vs R55's 464) |
+| R57 Phase B aux-file rows in the diff report (D2/D3 file pass) | | | engine-only (rows visible via the entry-agnostic round-5 UI; transitional keep-default rows until Phase C passes the CURRENT side); gates: build 0/339, engine tests 498/498 (+20 vs R56's 478) |
+| R58 Phase C apply generalization (whole-file-set apply: batch write + deletions, multi-file gate, aux rebaseline) | | | engine-only (glue already wired); gates: build 0/339, engine tests 528/528 (+30 vs R57's 498) |
+| R59 Multi-file UI polish (aux-row file identification · source-order file separators · per-stretch ±10 context controls; supersedes R53's global stepper) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
+| R60 three-way viewer: wheeling over data rows scrolls vertically (bug fix — per-pane horizontal viewers swallowed the wheel event) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
+| R61 merge pane: single-line row height matching the diff pane + multi-line editing restored (D12; display strips only the final terminator, commit re-terminates every visual line) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

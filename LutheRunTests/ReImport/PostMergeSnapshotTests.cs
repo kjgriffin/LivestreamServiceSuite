@@ -436,6 +436,130 @@ namespace LutheRun.ReImport.Tests
 
         #endregion
 
+        #region aux files (reimport-multifile.plan.md D4/D6) — applied texts become the new BASE; deletions remove them
+
+        [TestMethod]
+        public void Write_AppliedAuxFiles_RecordedAsNewBaseEntries_WithCompanionTexts()
+        {
+            // D6: the aux texts this merge APPLIED are their new BASE — an index entry (name/sha/line
+            // count) plus a companion xtra/lsbimport-aux/<name> text, both readable by the next run.
+            const string AuxA = "LSBImport-Panels-A.xenon";
+            const string AuxB = "Z-panels.xenon";
+
+            var proj = BuildProject();
+            string merged = El("el-1", SrcA, "Hymn", "hymn one");
+
+            var merge = new MergeResult { MergedText = merged, Succeeded = true };
+            merge.MergedFiles["main.xenon"] = merged; // the main entry is the BaseText, not an aux entry
+            merge.MergedFiles[AuxA] = "p1\r\np2";
+            merge.MergedFiles[AuxB] = "z1";
+
+            PostMergeSnapshotResult result = PostMergeSnapshot.Write(proj, merge, null, "main.xenon", "2.1.0.6");
+
+            Assert.IsTrue(result.Succeeded, "Errors: " + string.Join(" ; ", result.Errors));
+
+            ImportSnapshot s = ReadBack(proj);
+            CollectionAssert.AreEqual(new[] { AuxA, AuxB }, s.AuxFiles.Select(f => f.Name).ToArray(),
+                "the applied aux files are indexed (name-sorted)");
+            SnapshotAuxFile a = s.AuxFiles.Single(f => f.Name == AuxA);
+            Assert.AreEqual(OptionsHasher.Sha256Hex("p1\r\np2"), a.Sha256, "the index entry carries the applied text's content identity");
+            Assert.AreEqual(2, a.LineCount, "two lines (a trailing newline does not add an extra line)");
+
+            // The companion texts round-trip verbatim — they ARE the next run's BASE-side aux texts.
+            Assert.AreEqual("p1\r\np2", s.AuxFileContents[AuxA]);
+            Assert.AreEqual("z1", s.AuxFileContents[AuxB]);
+            Assert.IsTrue(proj.ExtraMetadata.ContainsKey(ImportSnapshot.ExtraMetadataKeyAuxPrefix + AuxA),
+                "the companion entry is in the project's ExtraMetadata");
+        }
+
+        [TestMethod]
+        public void Write_DeletedAuxFiles_RemovedFromIndexAndStaleCompanions()
+        {
+            // D6: an aux file the merge DELETED is removed from BOTH the index and the companion texts —
+            // no stale BASE entry survives for a file that is gone from the project.
+            const string Gone = "gone-panels.xenon";
+            const string Kept = "kept-panels.xenon";
+
+            var proj = BuildProject();
+
+            // Seed a prior snapshot carrying two aux files (index + companions), as an earlier merge left it.
+            var prior = new ImportSnapshot { TargetFile = "main.xenon" };
+            prior.AuxFiles.Add(new SnapshotAuxFile { Name = Gone, Sha256 = OptionsHasher.Sha256Hex("GONE"), LineCount = 1 });
+            prior.AuxFiles.Add(new SnapshotAuxFile { Name = Kept, Sha256 = OptionsHasher.Sha256Hex("KEPT"), LineCount = 1 });
+            ImportSnapshotCodec.WriteToProject(proj, prior, El("el-0", "0011223344556677", "Hymn", "old body"),
+                new Dictionary<string, string> { [Gone] = "GONE", [Kept] = "KEPT" });
+
+            // The merge applies only the main file and deletes Gone.
+            string merged = El("el-1", SrcA, "Hymn", "new body");
+            var merge = new MergeResult { MergedText = merged, Succeeded = true };
+            merge.MergedFiles["main.xenon"] = merged;
+            merge.DeletedFiles.Add(Gone);
+
+            PostMergeSnapshotResult result = PostMergeSnapshot.Write(proj, merge, null, "main.xenon", "2.1.0.6");
+
+            Assert.IsTrue(result.Succeeded, "Errors: " + string.Join(" ; ", result.Errors));
+
+            ImportSnapshot s = ReadBack(proj);
+            CollectionAssert.AreEqual(new[] { Kept }, s.AuxFiles.Select(f => f.Name).ToArray(),
+                "the deleted file is out of the index; the untouched one survives");
+            Assert.IsFalse(s.AuxFileContents.ContainsKey(Gone), "no companion text for a deleted file");
+            Assert.AreEqual("KEPT", s.AuxFileContents[Kept], "the surviving aux BASE is carried forward verbatim");
+            Assert.IsFalse(proj.ExtraMetadata.ContainsKey(ImportSnapshot.ExtraMetadataKeyAuxPrefix + Gone),
+                "the stale companion entry is removed from the project (WriteToProject's authoritative set)");
+        }
+
+        [TestMethod]
+        public void Write_AuxNotTouchedByMerge_CarriedForwardFromPriorSnapshot()
+        {
+            // D6 carry-forward: an aux file this merge neither applied nor deleted keeps its recorded
+            // BASE — the post-merge project still carries it, so the next run diffs against the same text.
+            const string Aux = "LSBImport-Panels.xenon";
+
+            var proj = BuildProject();
+            var prior = new ImportSnapshot { TargetFile = "main.xenon" };
+            prior.AuxFiles.Add(new SnapshotAuxFile { Name = Aux, Sha256 = OptionsHasher.Sha256Hex("A OLD"), LineCount = 1 });
+            ImportSnapshotCodec.WriteToProject(proj, prior, El("el-0", "0011223344556677", "Hymn", "old body"),
+                new Dictionary<string, string> { [Aux] = "A OLD" });
+
+            // The merge applies only the main file — the aux file is untouched by this merge.
+            string merged = El("el-1", SrcA, "Hymn", "new body");
+            var merge = new MergeResult { MergedText = merged, Succeeded = true };
+            merge.MergedFiles["main.xenon"] = merged;
+
+            PostMergeSnapshotResult result = PostMergeSnapshot.Write(proj, merge, null, "main.xenon", "2.1.0.6");
+
+            Assert.IsTrue(result.Succeeded, "Errors: " + string.Join(" ; ", result.Errors));
+
+            ImportSnapshot s = ReadBack(proj);
+            CollectionAssert.AreEqual(new[] { Aux }, s.AuxFiles.Select(f => f.Name).ToArray(),
+                "the untouched aux file is carried forward from the prior snapshot");
+            Assert.AreEqual("A OLD", s.AuxFileContents[Aux], "its recorded BASE text survives verbatim");
+        }
+
+        [TestMethod]
+        public void Write_SingleFileMerge_NoAuxEntries_RegressionGate()
+        {
+            // Regression gate: a single-file merge (MergedFiles carries only the main entry) writes no aux
+            // index entries and no companion texts — exactly the pre-multi-file snapshot shape.
+            var proj = BuildProject();
+            string merged = El("el-1", SrcA, "Hymn", "body");
+
+            var merge = new MergeResult { MergedText = merged, Succeeded = true };
+            merge.MergedFiles["main.xenon"] = merged;
+
+            PostMergeSnapshotResult result = PostMergeSnapshot.Write(proj, merge, null, "main.xenon", "2.1.0.6");
+
+            Assert.IsTrue(result.Succeeded, "Errors: " + string.Join(" ; ", result.Errors));
+
+            ImportSnapshot s = ReadBack(proj);
+            Assert.HasCount(0, s.AuxFiles, "no aux files recorded for a single-file merge");
+            Assert.HasCount(0, s.AuxFileContents, "no companion texts");
+            Assert.IsFalse(proj.ExtraMetadata.Keys.Any(k => k.StartsWith(ImportSnapshot.ExtraMetadataKeyAuxPrefix, StringComparison.Ordinal)),
+                "the project carries no xtra/lsbimport-aux/* companion keys. Got: " + string.Join(" ; ", proj.ExtraMetadata.Keys));
+        }
+
+        #endregion
+
         #region input guards — never throw, project untouched (the W4.3 backup stays the recovery path)
 
         [TestMethod]

@@ -37,11 +37,54 @@ namespace LutheRun.ReImport
         /// </summary>
         public bool CreatedNewFile { get; set; }
 
+        /// <summary>
+        /// True when the batch write path (reimport-multifile.plan.md D6) skipped the file
+        /// because its merged text equals the project's CURRENT text — only files whose
+        /// outcome differs from CURRENT are written, so unchanged files are never touched
+        /// (plan §D6: "only files whose outcome differs from CURRENT are written").
+        /// <see cref="Succeeded"/> is still true: the file is in the post-write state either way.
+        /// Always false for the single-file <see cref="ProjectWriter.Write"/> path (it always
+        /// writes, preserving its byte-identical behavior).
+        /// </summary>
+        public bool SkippedUnchanged { get; set; }
+
         /// <summary>Errors that prevented the write (surface, never throw — plan §D4.5 style).</summary>
         public List<string> Errors { get; set; } = new List<string>();
 
         /// <summary>Non-fatal notes the UI may surface (kept for DTO symmetry with <see cref="MergeResult"/>).</summary>
         public List<string> Warnings { get; set; } = new List<string>();
+    }
+
+    /// <summary>
+    /// The outcome of a WHOLE-FILE-SET re-import write (reimport-multifile.plan.md D6 — the
+    /// multi-file generalization of <see cref="ProjectWriteResult"/>). Aggregate
+    /// <see cref="Succeeded"/>/<see cref="Errors"/> plus one <see cref="ProjectWriteResult"/>
+    /// PER WRITTEN FILE (<see cref="Files"/> — each carries its own <see cref="ProjectWriteResult.PreviousText"/>,
+    /// so W4.3's backup and the UI's per-file summary both work) and the names actually
+    /// removed from <c>ExtraSourceFiles</c> (<see cref="Deleted"/>). Same never-throw contract:
+    /// a failed batch is a populated result with <see cref="Succeeded"/> = false.
+    /// </summary>
+    public class ProjectBatchWriteResult
+    {
+        /// <summary>True when every requested write and deletion was applied (or skipped as unchanged).</summary>
+        public bool Succeeded { get; set; }
+
+        /// <summary>Errors that prevented the batch (or part of it) from being applied (surface, never throw).</summary>
+        public List<string> Errors { get; set; } = new List<string>();
+
+        /// <summary>
+        /// One result PER FILE in <paramref name="mergedFiles"/> (the batch entry point's input),
+        /// in Ordinal key order — the main file under <see cref="ReImportTargets.MainFile"/>
+        /// and each aux file under its own key. A file whose merged text equals the project's
+        /// current text is <see cref="ProjectWriteResult.SkippedUnchanged"/> (not written).
+        /// </summary>
+        public List<ProjectWriteResult> Files { get; set; } = new List<ProjectWriteResult>();
+
+        /// <summary>
+        /// The ExtraSourceFiles keys actually REMOVED by the batch (a key that was already
+        /// absent is not listed — nothing was deleted). The main file is never deletable.
+        /// </summary>
+        public List<string> Deleted { get; set; } = new List<string>();
     }
 
     /// <summary>
@@ -69,6 +112,13 @@ namespace LutheRun.ReImport
     /// Never throws: bad input (null project, empty text, a null <c>ExtraSourceFiles</c>) degrades
     /// to a failed <see cref="ProjectWriteResult"/> with NO mutation — the project is left
     /// byte-identical, so a failed write is safe to retry or roll back (plan §D6.5 step 4).
+    /// </para>
+    /// <para>
+    /// Whole-file-set (reimport-multifile.plan.md D6): <see cref="WriteBatch"/> applies a
+    /// multi-file apply — every merged file written (REPLACE semantics, the same reference),
+    /// every decided deletion removed — and skips files whose merged text equals the project's
+    /// current text (only files whose outcome differs from CURRENT are written, so unchanged
+    /// files keep their existing string reference — the byte-exactness rail).
     /// </para>
     /// </summary>
     public static class ProjectWriter
@@ -143,6 +193,200 @@ namespace LutheRun.ReImport
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// Applies a WHOLE-FILE-SET apply (reimport-multifile.plan.md D6) to the live
+        /// <see cref="Project"/>: <paramref name="mergedFiles"/> maps every file the apply writes
+        /// to its merged text (the main file under a key that is null/blank or exactly
+        /// "main.xenon" — <see cref="ReImportTargets"/> → <c>SourceCode</c>; each aux file under
+        /// its <c>ExtraSourceFiles</c> key, REPLACE semantics) and <paramref name="deletedFiles"/>
+        /// names the <c>ExtraSourceFiles</c> keys to REMOVE (the main file is never deletable —
+        /// a main key is ignored).
+        /// <para>
+        /// Skip-if-unchanged (plan §D6: "only files whose outcome differs from CURRENT are
+        /// written"): a file whose merged text equals the project's current text for that file
+        /// is NOT written — its result carries
+        /// <see cref="ProjectWriteResult.SkippedUnchanged"/> = true, and the file's
+        /// <c>SourceCode</c>/<c>ExtraSourceFiles</c> entry keeps its EXISTING string reference
+        /// (byte-identical, no copy, no reference churn). An empty aux text IS a legal write
+        /// (the user emptied the file) — unlike the single-file <see cref="Write"/> guard, which
+        /// exists to protect the main file (the compile gate blocks an empty main text anyway,
+        /// G7).
+        /// </para>
+        /// <para>
+        /// Never throws — see <see cref="ProjectBatchWriteResult"/>. A batch-level guard failure
+        /// (null project, a null <c>ExtraSourceFiles</c> while a non-main file is written or a
+        /// key deleted) writes NOTHING; a per-file failure aborts the remainder but leaves the
+        /// files already written (rollback is the backup's job, plan §D6.5 step 4).
+        /// </para>
+        /// </summary>
+        public static ProjectBatchWriteResult WriteBatch(
+            Project project,
+            IReadOnlyDictionary<string, string> mergedFiles,
+            IEnumerable<string> deletedFiles)
+        {
+            var batch = new ProjectBatchWriteResult();
+
+            // --- Input guards (never throw — the apply flow reads Succeeded, not exceptions). ---
+            if (project == null)
+            {
+                batch.Errors.Add(
+                    "no project to write into — the live project is missing (plan §D6.5 step 5); nothing was written");
+                return batch;
+            }
+
+            if (mergedFiles == null)
+            {
+                mergedFiles = new Dictionary<string, string>(StringComparer.Ordinal);
+            }
+
+            // Deterministic order (the input dictionary's order is unspecified): Ordinal keys.
+            var ordered = new List<KeyValuePair<string, string>>(mergedFiles.Count);
+            foreach (KeyValuePair<string, string> entry in mergedFiles)
+            {
+                ordered.Add(entry);
+            }
+            ordered.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+
+            bool touchesExtras = false;
+            foreach (KeyValuePair<string, string> entry in ordered)
+            {
+                if (!ReImportTargets.IsMain(entry.Key))
+                {
+                    touchesExtras = true;
+                    break;
+                }
+            }
+
+            if (deletedFiles != null)
+            {
+                foreach (string name in deletedFiles)
+                {
+                    if (!string.IsNullOrEmpty(name) && !ReImportTargets.IsMain(name))
+                    {
+                        touchesExtras = true;
+                        break;
+                    }
+                }
+            }
+
+            if (touchesExtras && project.ExtraSourceFiles == null)
+            {
+                // The single-file guard, generalized: a null ExtraSourceFiles is an inconsistent
+                // project state (TrustySave always initializes it, Xenon\SaveLoad\TrustySave.cs:71
+                // and Project.cs:36) — fail cleanly instead of silently inventing a dictionary
+                // the app's save path (TrustySave.cs:563) would then iterate.
+                batch.Errors.Add(
+                    "batch: project.ExtraSourceFiles is null — an inconsistent project state " +
+                    "(TrustySave always initializes it, Xenon\\SaveLoad\\TrustySave.cs:71); nothing was written");
+                return batch;
+            }
+
+            bool aborted = false;
+            foreach (KeyValuePair<string, string> entry in ordered)
+            {
+                bool isMain = ReImportTargets.IsMain(entry.Key);
+                string target = isMain ? ReImportTargets.MainFile : entry.Key;
+                string newText = entry.Value ?? "";
+
+                // The single-file guard, generalized for the main file only: an empty main text
+                // is the G7 case the compile gate already blocks; failing here (and writing
+                // NOTHING in the batch) mirrors the single-file contract. An empty AUX text is
+                // a legal write — the merge materialized it deliberately (plan §D6.1).
+                if (isMain && string.IsNullOrWhiteSpace(newText))
+                {
+                    batch.Errors.Add(
+                        target + ": empty merged text — there is nothing to write (plan §D6.5 step 5; the compile gate rejects this too, G7); nothing was written");
+                    batch.Succeeded = false;
+                    aborted = true;
+                    break;
+                }
+
+                string current = isMain
+                    ? (project.SourceCode ?? "")
+                    : (project.ExtraSourceFiles != null && project.ExtraSourceFiles.TryGetValue(entry.Key, out string existing)
+                        ? (existing ?? "")
+                        : "");
+
+                var file = new ProjectWriteResult
+                {
+                    Target = target,
+                    PreviousText = current,
+                };
+                batch.Files.Add(file);
+
+                try
+                {
+                    if (newText == current)
+                    {
+                        // Skip-if-unchanged (plan §D6): the file is already in its post-write
+                        // state — leave its existing string reference in place (no copy, no
+                        // reference churn). Recorded as a success: the outcome is identical.
+                        file.SkippedUnchanged = true;
+                        file.Succeeded = true;
+                        continue;
+                    }
+
+                    if (isMain)
+                    {
+                        project.SourceCode = newText; // same reference — byte-exact (Write semantics)
+                    }
+                    else
+                    {
+                        // Replace semantics (Write): capture existence BEFORE the assignment.
+                        file.CreatedNewFile = !project.ExtraSourceFiles.ContainsKey(entry.Key);
+                        project.ExtraSourceFiles[entry.Key] = newText;
+                    }
+
+                    file.Succeeded = true;
+                }
+                catch (Exception ex)
+                {
+                    // The assignments are plain POCO writes (they cannot realistically throw), but
+                    // the never-throw contract holds regardless: any escape becomes a failed
+                    // result, not an exception across the engine boundary (cf. Write's catch).
+                    file.Succeeded = false;
+                    file.Errors.Add(
+                        target + ": the write failed with " + ex.GetType().Name + " — " + ex.Message);
+                    batch.Errors.Add(file.Errors[0]);
+                    aborted = true;
+                    break;
+                }
+            }
+
+            if (aborted)
+            {
+                batch.Succeeded = false;
+                return batch;
+            }
+
+            // --- Deletions (after the writes — the merge materializes each aux entry exactly
+            //     once, so a name is never both written and deleted). ---
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            if (deletedFiles != null)
+            {
+                foreach (string name in deletedFiles)
+                {
+                    if (string.IsNullOrEmpty(name) || !seen.Add(name))
+                    {
+                        continue;
+                    }
+
+                    if (ReImportTargets.IsMain(name))
+                    {
+                        continue; // the main file is never deletable (plan §D6.5)
+                    }
+
+                    if (project.ExtraSourceFiles != null && project.ExtraSourceFiles.Remove(name))
+                    {
+                        batch.Deleted.Add(name);
+                    }
+                }
+            }
+
+            batch.Succeeded = true;
+            return batch;
         }
     }
 }

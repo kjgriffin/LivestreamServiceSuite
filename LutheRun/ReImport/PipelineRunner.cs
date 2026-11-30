@@ -38,6 +38,14 @@ namespace LutheRun.ReImport
     public class PipelineRunner
     {
         /// <summary>
+        /// Prefix of the Q7 online-fetch-failure warning (reimport-multifile.plan.md D5/Q7) — added to
+        /// <see cref="ReImportResult.Warnings"/> when online panel mode was requested but zero aux files
+        /// landed. Consumers (<see cref="ThreeWayChunkDiffer"/>'s REMOVED keep-by-default, the UI rail)
+        /// match on this prefix, not the full sentence.
+        /// </summary>
+        public const string WarningOnlinePanelFetchFailed = "online panel fetch failed";
+
+        /// <summary>
         /// R7 — the pipeline must run under the <c>LSBParser</c> static lock:
         /// <see cref="LSBParser.elementID"/> is a process-wide counter that <c>ParseHTML</c>
         /// resets, so two concurrent runs would interleave and corrupt element IDs.
@@ -56,6 +64,14 @@ namespace LutheRun.ReImport
         /// only the count + sha256 of the macros, so the live map must be injected — LutheRun has no
         /// project-layout library manager reference). <paramref name="progress"/> (optional) receives
         /// the phase labels <c>Parsing / Serviceifying / Compiling / LoadingAssets</c> (§D4.3).
+        /// </para>
+        /// <para>
+        /// Multi-file runs (reimport-multifile.plan.md D5): the run's generated aux-file texts land in
+        /// <see cref="ReImportResult.NewAuxFiles"/> (empty when none are produced), and a failed online
+        /// panel fetch — online mode requested but zero files landed — lands in
+        /// <see cref="ReImportResult.Warnings"/> so the UI can explain REMOVED aux rows (Q7). The
+        /// OURS-side aux texts are NOT captured here: they belong to the project, and the engine's
+        /// caller supplies them via <c>LSBReImportEngine.RunAsync</c>'s <c>currentAuxFiles</c>.
         /// </para>
         /// </summary>
         public async Task<ReImportResult> RunAsync(
@@ -166,6 +182,23 @@ namespace LutheRun.ReImport
             }
 
             result.NewText = newText;
+
+            // --- Aux files (reimport-multifile.plan.md D5): capture the run's generated aux-file
+            //     texts (parser.ExtraFileContents — today: panel definitions) into the result. ---
+            foreach (var kv in parser.ExtraFileContents)
+            {
+                result.NewAuxFiles[kv.Key] = kv.Value ?? "";
+            }
+
+            // Online panel fetch failed (Q7): online mode was requested but zero files landed —
+            // a network failure swallowed by the generator. The run still succeeds; this warning is
+            // what makes the resulting REMOVED aux rows explainable in the UI ("kept by default,
+            // delete if intentional"). Consumers match on <see cref="WarningOnlinePanelFetchFailed"/>
+            // (the prefix), not the full sentence.
+            if (materialized.OverrideRunWithSubPanelsToUseOnlineVersions && result.NewAuxFiles.Count == 0)
+            {
+                result.Warnings.Add(WarningOnlinePanelFetchFailed + " — no aux files landed; existing panel files will show as REMOVED (kept by default, delete if intentional)");
+            }
 
             // --- R2-5 (ui-improvement.plan.md): bridge the parser's live source DOM onto the
             //     NEW-side marker chunks — the Import Debugger's correlation (it walks

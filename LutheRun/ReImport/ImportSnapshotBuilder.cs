@@ -5,6 +5,7 @@ using LutheRun.Parsers.DataModel;
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 
 namespace LutheRun.ReImport
@@ -48,6 +49,13 @@ namespace LutheRun.ReImport
         /// <param name="targetFile">The target Xenon file name this snapshot applies to (e.g. "LSBImport.xenon" or "main.xenon").</param>
         /// <param name="appVersion">The app version that produced the import (e.g. <c>Xenon.Versioning.Versioning.Version.ToString()</c>).</param>
         /// <param name="importedAtUtc">The import timestamp (defaults to <c>DateTimeOffset.UtcNow</c>).</param>
+        /// <param name="auxFileContents">
+        /// The generated aux-file texts, keyed by file name (e.g. <c>parser.ExtraFileContents</c>;
+        /// reimport-multifile.plan.md D4). One <see cref="SnapshotAuxFile"/> index entry is added per
+        /// file — whole-file BASE-text identity (sha256 + line count), sorted by name for
+        /// deterministic output. The texts themselves are stored by the caller via
+        /// <c>ImportSnapshotCodec</c>'s companion entries; null writes no aux index entries.
+        /// </param>
         public static ImportSnapshot Build(
             IEnumerable<ParsedLSBElement> serviceElements,
             string xenonText,
@@ -57,7 +65,8 @@ namespace LutheRun.ReImport
             long sourceHtmlSizeBytes,
             string targetFile,
             string appVersion,
-            DateTimeOffset? importedAtUtc = null)
+            DateTimeOffset? importedAtUtc = null,
+            IReadOnlyDictionary<string, string> auxFileContents = null)
         {
             if (serviceElements == null)
             {
@@ -110,6 +119,30 @@ namespace LutheRun.ReImport
                         StartLine = chunk.LineStart,
                         EndLine = chunk.LineEnd,
                         Sha256 = OptionsHasher.Sha256Hex(chunk.XenonCode),
+                    });
+                }
+            }
+
+            // Aux files (reimport-multifile.plan.md D4): one index entry per aux file — the whole-file
+            // BASE-text identity (sha256 + line count, plan §6.2 hash rule). Sorted by name so the
+            // JSON "auxFiles[]" array is deterministic across runs. The texts themselves are stored
+            // verbatim in the companion xtra/lsbimport-aux/<name> entries by ImportSnapshotCodec.
+            if (auxFileContents != null)
+            {
+                foreach (string name in auxFileContents.Keys.OrderBy(n => n, StringComparer.Ordinal))
+                {
+                    string text;
+                    if (!auxFileContents.TryGetValue(name, out text))
+                    {
+                        continue; // defensive — a key that vanished mid-iteration is skipped, not thrown on
+                    }
+
+                    text = text ?? "";
+                    snapshot.AuxFiles.Add(new SnapshotAuxFile
+                    {
+                        Name = name,
+                        Sha256 = OptionsHasher.Sha256Hex(text),
+                        LineCount = CountLines(text),
                     });
                 }
             }

@@ -28,6 +28,14 @@ namespace LutheRun.ReImport.Tests
     /// 3 ADDED / 1 REMOVED; Scenario B (fixture1 → fixture1) = 15 UNCHANGED (idempotence);
     /// Scenario C (fixture1 → fixture1, FlightPlanning=false) = 12 UNCHANGED / 3 REMOVED pilot
     /// regions + 1 option-change row.
+    /// <para>
+    /// Phase B (reimport-multifile.plan.md D5): the pinned runs generate one aux file
+    /// (<c>LSBImport-Panels.xenon</c> — the local sub-panel blob, a static embedded resource
+    /// independent of the HTML and options, so it is byte-identical across the scenarios). The
+    /// snapshot records the aux BASE the way the production wiring does (Phase A) and the project
+    /// holds the file untouched, so every scenario now carries one more UNCHANGED aux row:
+    /// A = 13 UNCHANGED / 2 GENERATED_UPDATED / 3 ADDED / 1 REMOVED, B = 16 UNCHANGED,
+    /// C = 13 UNCHANGED / 3 REMOVED (+ 1 option-change row).
     /// </para>
     /// <para>
     /// The hermetic option pins mirror <c>LSBImportSmokeTests</c> (W1.3) — the fixture pipelines
@@ -107,9 +115,10 @@ namespace LutheRun.ReImport.Tests
         /// <summary>
         /// Builds the snapshot the way the production wiring (MainWindow <c>ClickImportService</c>)
         /// does, over an already-run parser: source-HTML name/sha256/size from the file, options
-        /// via <c>OptionsSnapshot.Capture</c>. The BASE text is then paired the way the reader does
-        /// (<c>ImportSnapshotCodec.Decode</c>) — the engine's contract is a snapshot as read from
-        /// the project.
+        /// via <c>OptionsSnapshot.Capture</c>, and — Phase A (reimport-multifile.plan.md D4) — the
+        /// generated aux-file texts recorded as the aux BASE index. The BASE texts (main + aux) are
+        /// then paired the way the reader does (<c>ImportSnapshotCodec.Decode</c>) — the engine's
+        /// contract is a snapshot as read from the project.
         /// </summary>
         static ImportSnapshot BuildSnapshot(LSBParser parser, string fixturePath, LSBImportOptions options)
         {
@@ -123,11 +132,16 @@ namespace LutheRun.ReImport.Tests
                 htmlBytes.Length,
                 "LSBImport.xenon",
                 "2.1.0.6-Debug",
-                FixedTimestamp);
+                FixedTimestamp,
+                parser.ExtraFileContents);
 
-            // Pair the BASE text the way the reader does — the engine's contract is a snapshot
+            // Pair the BASE texts the way the reader does — the engine's contract is a snapshot
             // as read from the project.
             snapshot.BaseText = parser.XenonText;
+            foreach (var kv in parser.ExtraFileContents)
+            {
+                snapshot.AuxFileContents[kv.Key] = kv.Value ?? "";
+            }
             return snapshot;
         }
 
@@ -142,6 +156,20 @@ namespace LutheRun.ReImport.Tests
             parser.Serviceify(options);
             parser.CompileToXenon();
             return BuildSnapshot(parser, fixturePath, options);
+        }
+
+        /// <summary>
+        /// The project's current aux-file texts (reimport-multifile.plan.md D5) — the pinned runs'
+        /// generated panel file held in the project exactly as the import generated it: the panel
+        /// blob is a static embedded resource (byte-identical across the scenarios), so with the
+        /// recorded BASE every scenario's aux row classifies UNCHANGED.
+        /// </summary>
+        static Dictionary<string, string> CurrentAuxFiles(ImportSnapshot snapshot)
+        {
+            return new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["LSBImport-Panels.xenon"] = snapshot.AuxFileContents["LSBImport-Panels.xenon"],
+            };
         }
 
         /// <summary>
@@ -183,7 +211,11 @@ namespace LutheRun.ReImport.Tests
             }
         }
 
-        /// <summary>Scenario B's 15-row table — also the expectation for the save→load round-trip re-import.</summary>
+        /// <summary>
+        /// Scenario B's 16-row table — the 15 element rows plus the aux-file row (Phase B: the panel
+        /// file, untouched in the project → UNCHANGED) — also the expectation for the save→load
+        /// round-trip re-import.
+        /// </summary>
         static readonly ExpectedRow[] ScenarioBRows =
         {
             new ExpectedRow { Id = "sys:header" },
@@ -201,9 +233,13 @@ namespace LutheRun.ReImport.Tests
             new ExpectedRow { Id = "el-b2d5", Type = "LSBElementHymn", Block = "HYMN", Order = 10 },
             new ExpectedRow { Id = "el-9341", Type = "ExternalPrefab", Block = "TITLEPAGE", Order = 12 },
             new ExpectedRow { Id = "el-b5b2", Type = "ExternalPrefab", Block = "IGNORED", Order = 13 },
+            new ExpectedRow { Id = "aux:LSBImport-Panels.xenon", Type = "auxfile" },
         };
 
-        /// <summary>Scenario A (fixture1 → fixture2) — the full 18-row golden table (probe-pinned 2026-11-11).</summary>
+        /// <summary>
+        /// Scenario A (fixture1 → fixture2) — the full 19-row golden table (probe-pinned 2026-11-11,
+        /// 18 element rows + the aux-file row, appended last by the Phase B file pass).
+        /// </summary>
         static readonly ExpectedRow[] ScenarioARows =
         {
             new ExpectedRow { Cls = ChunkClassification.GENERATED_UPDATED, Id = "sys:header", Decision = ChunkDecision.AdoptNew, Hunks = 1, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
@@ -224,6 +260,7 @@ namespace LutheRun.ReImport.Tests
             new ExpectedRow { Guess = true, Id = "el-e5d8", Type = "ExternalPrefab", Block = "TITLEPAGE", Order = 14 },
             new ExpectedRow { Guess = true, Id = "el-450a", Type = "ExternalPrefab", Block = "IGNORED", Order = 15 },
             new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "el-5fa2", Type = "LSBElementReading", Block = "READING", Order = 5, Decision = ChunkDecision.Delete, Reason = ThreeWayChunkDiffer.ReasonSourceChanged },
+            new ExpectedRow { Id = "aux:LSBImport-Panels.xenon", Type = "auxfile" },
         };
 
         /// <summary>
@@ -248,6 +285,7 @@ namespace LutheRun.ReImport.Tests
             new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "sys:pilot-a", Decision = ChunkDecision.Delete, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
             new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "sys:pilot-b", Decision = ChunkDecision.Delete, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
             new ExpectedRow { Cls = ChunkClassification.REMOVED, Id = "sys:pilot-c", Decision = ChunkDecision.Delete, Reason = ThreeWayChunkDiffer.ReasonNoSourceChange },
+            new ExpectedRow { Id = "aux:LSBImport-Panels.xenon", Type = "auxfile" },
         };
 
         /// <summary>A failed run's report shape: empty diff, all counts zero, no assets, no new text.</summary>
@@ -307,7 +345,8 @@ namespace LutheRun.ReImport.Tests
             OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions(flightPlanning: true));
 
             ReImportDiffReport r = await new LSBReImportEngine().RunAsync(
-                FixturePath("fixture2-variant-service.html"), baseText, ProjectAssets(), options, snapshot);
+                FixturePath("fixture2-variant-service.html"), baseText, ProjectAssets(), options, snapshot,
+                null, null, CurrentAuxFiles(snapshot));
 
             Assert.IsTrue(r.Result.Succeeded, string.Join(" | ", r.Result.Errors));
             Assert.IsEmpty(r.Result.Errors);
@@ -318,7 +357,8 @@ namespace LutheRun.ReImport.Tests
             Assert.AreEqual(Sha256Hex(File.ReadAllBytes(FixturePath("fixture2-variant-service.html"))), r.NewSourceHtmlSha256);
 
             // --- summary: the eight classification counts + no options change ---
-            Assert.AreEqual(12, r.UnchangedCount);
+            // (Phase B: the aux row is UNCHANGED — the panel blob is byte-identical across the runs.)
+            Assert.AreEqual(13, r.UnchangedCount);
             Assert.AreEqual(2, r.GeneratedUpdatedCount);
             Assert.AreEqual(0, r.UserEditedCount);
             Assert.AreEqual(0, r.ConflictCount);
@@ -328,7 +368,7 @@ namespace LutheRun.ReImport.Tests
             Assert.AreEqual(0, r.OptionsChangedCount);
             Assert.IsEmpty(r.OptionChanges);
 
-            // --- the full 18-row golden table (order + classification + identity + decision + hunks + reason) ---
+            // --- the full 19-row golden table (order + classification + identity + decision + hunks + reason) ---
             AssertRowTable("A", r.Elements, ScenarioARows);
 
             // --- hunk anchors for the two GENERATED_UPDATED rows (LineDiff's normative convention) ---
@@ -385,7 +425,8 @@ namespace LutheRun.ReImport.Tests
             OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions(flightPlanning: true));
 
             ReImportDiffReport r = await new LSBReImportEngine().RunAsync(
-                FixturePath("fixture1-full-service.html"), CurrentText(), ProjectAssets(), options, snapshot);
+                FixturePath("fixture1-full-service.html"), CurrentText(), ProjectAssets(), options, snapshot,
+                null, null, CurrentAuxFiles(snapshot));
 
             Assert.IsTrue(r.Result.Succeeded, string.Join(" | ", r.Result.Errors));
             Assert.IsEmpty(r.Result.Errors);
@@ -395,7 +436,8 @@ namespace LutheRun.ReImport.Tests
             Assert.AreEqual(sha1, r.SnapshotSourceHtmlSha256);
             Assert.AreEqual(sha1, r.NewSourceHtmlSha256);
 
-            Assert.AreEqual(15, r.UnchangedCount);
+            // (Phase B: 15 element rows + the aux row — all UNCHANGED, the G6 guarantee over both files.)
+            Assert.AreEqual(16, r.UnchangedCount);
             Assert.AreEqual(0, r.GeneratedUpdatedCount);
             Assert.AreEqual(0, r.UserEditedCount);
             Assert.AreEqual(0, r.ConflictCount);
@@ -429,7 +471,8 @@ namespace LutheRun.ReImport.Tests
             OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions(flightPlanning: false));
 
             ReImportDiffReport r = await new LSBReImportEngine().RunAsync(
-                FixturePath("fixture1-full-service.html"), CurrentText(), ProjectAssets(), options, snapshot);
+                FixturePath("fixture1-full-service.html"), CurrentText(), ProjectAssets(), options, snapshot,
+                null, null, CurrentAuxFiles(snapshot));
 
             Assert.IsTrue(r.Result.Succeeded, string.Join(" | ", r.Result.Errors));
             Assert.IsEmpty(r.Result.Errors);
@@ -439,7 +482,9 @@ namespace LutheRun.ReImport.Tests
             Assert.AreEqual(sha1, r.SnapshotSourceHtmlSha256);
             Assert.AreEqual(sha1, r.NewSourceHtmlSha256);
 
-            Assert.AreEqual(12, r.UnchangedCount);
+            // (Phase B: the aux row is UNCHANGED — the panel blob is byte-identical regardless of
+            // the FlightPlanning option, which only affects the pilot regions in the main text.)
+            Assert.AreEqual(13, r.UnchangedCount);
             Assert.AreEqual(0, r.GeneratedUpdatedCount);
             Assert.AreEqual(0, r.UserEditedCount);
             Assert.AreEqual(0, r.ConflictCount);
@@ -495,31 +540,37 @@ namespace LutheRun.ReImport.Tests
                 parser.CompileToXenon();
                 ImportSnapshot snapshot = BuildSnapshot(parser, fixturePath, importOptions);
 
-                // persist exactly the way the production wiring (ClickImportService) does
+                // persist exactly the way the production wiring (ClickImportService) does —
+                // including the aux-file companion entries (Phase A, reimport-multifile.plan.md D4)
                 Project proj = new Project(false, false);
                 proj.SourceCode = parser.XenonText;
-                ImportSnapshotCodec.WriteToProject(proj, snapshot, parser.XenonText);
+                ImportSnapshotCodec.WriteToProject(proj, snapshot, parser.XenonText, parser.ExtraFileContents);
                 await TrustySave.SaveTrustily(proj, zip, null, "2.1.0.6-Debug");
 
                 ResetLoadTempDir();
                 var (project, _, _, _, _) = await TrustySave.OpenTrustily(new BuildVersion(2, 1, 0, 6, "Debug"), zip, null, null);
                 loaded = project;
 
-                // read the snapshot back (the reader pairs the BASE text)
+                // read the snapshot back (the reader pairs the BASE text and the aux-file texts)
                 ImportSnapshot back = ImportSnapshotCodec.ReadFromProject(loaded);
                 Assert.IsFalse(string.IsNullOrEmpty(back.BaseText), "RT: the reader must have paired the base text");
+                Assert.IsTrue(
+                    back.AuxFileContents.ContainsKey("LSBImport-Panels.xenon"),
+                    "RT: the reader must have paired the aux-file BASE text (Phase A companion entry)");
 
                 // re-import against the reloaded snapshot — must be Scenario-B-equivalent
+                // (Phase B: 16 UNCHANGED rows — the aux row included)
                 OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions(flightPlanning: true));
                 ReImportDiffReport r = await new LSBReImportEngine().RunAsync(
-                    fixturePath, CurrentText(), ProjectAssets(), options, back);
+                    fixturePath, CurrentText(), ProjectAssets(), options, back,
+                    null, null, CurrentAuxFiles(back));
 
                 Assert.IsTrue(r.Result.Succeeded, string.Join(" | ", r.Result.Errors));
                 string sha1 = Sha256Hex(File.ReadAllBytes(fixturePath));
                 Assert.IsFalse(r.SourceHtmlChanged);
                 Assert.AreEqual(sha1, r.SnapshotSourceHtmlSha256);
                 Assert.AreEqual(sha1, r.NewSourceHtmlSha256);
-                Assert.AreEqual(15, r.UnchangedCount);
+                Assert.AreEqual(16, r.UnchangedCount);
                 Assert.AreEqual(0, r.GeneratedUpdatedCount);
                 Assert.AreEqual(0, r.UserEditedCount);
                 Assert.AreEqual(0, r.ConflictCount);
@@ -538,6 +589,65 @@ namespace LutheRun.ReImport.Tests
                     Directory.Delete(dir, true);
                 }
             }
+        }
+
+        #endregion
+
+        #region aux files (reimport-multifile.plan.md D5)
+
+        [TestMethod]
+        public async Task Run_NoCurrentAuxFiles_EmptySet_BehavesAsToday()
+        {
+            // reimport-multifile.plan.md D5: existing callers do not pass currentAuxFiles — the result's
+            // CURRENT-side aux set is empty. Phase B: with a recorded aux BASE, no CURRENT side and an
+            // unchanged regeneration (this run still generates the panel file, byte-identical), the aux
+            // row classifies USER_EDITED keep-default (D3: the user deleted a generated file whose
+            // generation is unchanged — keep the deletion, like the element rule for deleted chunks).
+            ImportSnapshot snapshot = await BuildBaseSnapshot();
+            OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions(flightPlanning: true));
+
+            ReImportDiffReport r = await new LSBReImportEngine().RunAsync(
+                FixturePath("fixture1-full-service.html"), CurrentText(), ProjectAssets(), options, snapshot);
+
+            Assert.IsTrue(r.Result.Succeeded, string.Join(" | ", r.Result.Errors));
+            Assert.IsEmpty(r.Result.CurrentAuxFiles, "no aux files supplied → empty CURRENT-side set");
+            Assert.AreEqual(0, r.RemovedCount, "no element or aux row is REMOVED (element pins unchanged)");
+            Assert.AreEqual(1, r.UserEditedCount, "the aux row is the only USER_EDITED entry");
+            ElementDiff aux = r.Elements[^1];
+            Assert.AreEqual("aux:LSBImport-Panels.xenon", aux.Chunk.Id);
+            Assert.AreEqual(ChunkClassification.USER_EDITED, aux.Classification);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, aux.Decision);
+            Assert.AreEqual(ThreeWayChunkDiffer.ReasonUserEditedPanelFile, aux.ChangeReason);
+        }
+
+        [TestMethod]
+        public async Task Run_CurrentAuxFilesSupplied_CopiedIntoResult_NotAliased()
+        {
+            // reimport-multifile.plan.md D5: the OURS-side aux texts are caller-supplied, exactly like
+            // currentText — copied into the result (a later mutation of the caller's dictionary must not
+            // change what was captured), null values land as "". Phase A: the differ does not yet consume
+            // them (Phase B), so everything else behaves as today.
+            ImportSnapshot snapshot = await BuildBaseSnapshot();
+            OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions(flightPlanning: true));
+
+            Dictionary<string, string> currentAux = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["LSBImport-Panels.xenon"] = "/// ours panel text",
+                ["LSBImport-Extras.xenon"] = null, // a missing file degrades to the empty string
+            };
+
+            ReImportDiffReport r = await new LSBReImportEngine().RunAsync(
+                FixturePath("fixture1-full-service.html"), CurrentText(), ProjectAssets(), options, snapshot,
+                null, null, currentAux);
+
+            Assert.IsTrue(r.Result.Succeeded, string.Join(" | ", r.Result.Errors));
+            Assert.HasCount(2, r.Result.CurrentAuxFiles);
+            Assert.AreEqual("/// ours panel text", r.Result.CurrentAuxFiles["LSBImport-Panels.xenon"]);
+            Assert.AreEqual("", r.Result.CurrentAuxFiles["LSBImport-Extras.xenon"], "null lands as the empty string");
+
+            // copy, not alias: mutating the caller's dictionary after the run must not change the result.
+            currentAux["LSBImport-Panels.xenon"] = "mutated";
+            Assert.AreEqual("/// ours panel text", r.Result.CurrentAuxFiles["LSBImport-Panels.xenon"]);
         }
 
         #endregion

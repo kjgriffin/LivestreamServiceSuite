@@ -1368,6 +1368,11 @@ namespace SlideCreater
         /// the project so a later re-import can three-way diff/merge onto the user's edits (plan
         /// §D1/§D5). Never breaks the import itself — on failure the import stays delivered and the
         /// project degrades to re-import-blocked (plan §10.5 safe degradation).
+        /// <para>
+        /// Multi-file (reimport-multifile.plan.md D4): also records every generated aux file's BASE
+        /// text — one index entry per file plus a verbatim <c>xtra/lsbimport-aux/&lt;name&gt;</c>
+        /// companion entry — so a later re-import can three-way diff the aux files too.
+        /// </para>
         /// </summary>
         private void WriteImportSnapshot(LSBParser parser, string sourceHtmlPath, string targetFile)
         {
@@ -1381,6 +1386,8 @@ namespace SlideCreater
                     sha256 = BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
                 }
 
+                // Multi-file (reimport-multifile.plan.md D4): record the aux files' BASE texts —
+                // one index entry per file plus a verbatim companion entry each.
                 ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
                     parser.ServiceElements,
                     parser.XenonText,
@@ -1389,9 +1396,11 @@ namespace SlideCreater
                     sha256,
                     htmlBytes.Length,
                     targetFile,
-                    Xenon.Versioning.Versioning.Version?.ToString() ?? "");
+                    Xenon.Versioning.Versioning.Version?.ToString() ?? "",
+                    null,
+                    parser.ExtraFileContents);
 
-                ImportSnapshotCodec.WriteToProject(_proj, snapshot, parser.XenonText);
+                ImportSnapshotCodec.WriteToProject(_proj, snapshot, parser.XenonText, parser.ExtraFileContents);
             }
             catch (Exception ex)
             {
@@ -1582,6 +1591,25 @@ namespace SlideCreater
                 // window's WPF sync context, so the callback already lands on the UI
                 // thread (no Dispatcher needed). Labels: Parsing / Serviceifying /
                 // Compiling / LoadingAssets (PipelineRunner).
+                // Multi-file runs (reimport-multifile.plan.md D5): the CURRENT-side aux texts —
+                // every non-main ExtraSourceFiles entry, keyed by file name. The engine is
+                // project-blind (it never reads the project), so the caller supplies the texts
+                // exactly like the main currentText. Without this, existing aux files would be
+                // misclassified as ADDED in the diff (the R56/R57 note).
+                var currentAuxFiles = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (_proj.ExtraSourceFiles != null)
+                {
+                    foreach (KeyValuePair<string, string> aux in _proj.ExtraSourceFiles)
+                    {
+                        if (ReImportTargets.IsMain(aux.Key)
+                            || string.Equals(aux.Key, targetFile, StringComparison.Ordinal))
+                        {
+                            continue; // the main text travels as currentText, not as an aux file
+                        }
+                        currentAuxFiles[aux.Key] = aux.Value ?? "";
+                    }
+                }
+
                 report = await new LSBReImportEngine().RunAsync(
                     ofd.FileName,
                     ResolveTargetText(targetFile),
@@ -1593,7 +1621,8 @@ namespace SlideCreater
                     {
                         tbActionStatus.Text = "Re-import: " + label + "…";
                         tbSubActionStatus.Text = "";
-                    }));
+                    }),
+                    currentAuxFiles);
             }
             catch (Exception ex)
             {

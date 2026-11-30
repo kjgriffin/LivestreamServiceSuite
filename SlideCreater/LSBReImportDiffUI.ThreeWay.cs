@@ -3,8 +3,11 @@ using LutheRun.ReImport;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -16,7 +19,14 @@ namespace SlideCreater
     /// W5.3 (round 4, Style B) — the kdiff3-style three-pane (BASE | CURRENT | NEW) row-triple
     /// viewer: every rendered item is one aligned row across all three panes (or a full-width
     /// hunk header / "+N" collapse / grey element-boundary separator), so the panes stay
-    /// line-aligned by construction — no cross-pane scroll sync. The reference selector changes
+    /// line-aligned by construction — no cross-pane scroll sync. Round 6 F2 (revised): each pane
+    /// gets exactly 1/3 of the viewer width (star columns) so all three are always visible side
+    /// by side; long lines scroll horizontally INSIDE their own pane, and every cell carries a
+    /// uniform explicit height so the independent per-pane stacks can't drift out of row
+    /// alignment. All per-pane horizontal viewers are LINKED — one visible set of scrollbars (on
+    /// the widest line block) drives every pane to the same character range, each clamped to its
+    /// own max. The reference selector
+    /// changes
     /// COLORING ONLY, never the hunk list (spec §3.4); the context combo re-runs
     /// <see cref="ThreeWayLineDiff.GroupHunks"/> per render; user-driven splits splice
     /// <see cref="ThreeWayLineDiff.Split"/> results into a per-element manual hunk list keyed by
@@ -112,6 +122,13 @@ namespace SlideCreater
         private static readonly Color PaneHeaderBg = Color.FromRgb(0xF7, 0xF8, 0xFA);
         private static readonly Color PaneHeaderText = Color.FromRgb(0x6B, 0x72, 0x80);
         private static readonly Color GridGapBg = Color.FromRgb(0xE6, 0xE8, 0xEB);
+
+        // F2 (round 6): the pane text metrics — Consolas 11, the same family/size every cell and
+        // gutter renders in. Monospace means one measurement per display string is exact; the
+        // fallback glyph for "⚡" is measured through FormattedText's own shaping, so it matches
+        // what actually renders.
+        private static readonly Typeface PaneMeasureTypeface = new Typeface(
+            new FontFamily("Consolas"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
 
         // ── intra-line char diff (port of the round-4 oracle's charDiff) ────────────
 
@@ -329,12 +346,25 @@ namespace SlideCreater
             string[] ctxAfter;
             LocateFileContext(entry, out ctxBefore, out ctxAfter);
 
+            // F2 (round 6, revised): each pane gets exactly 1/3 of the viewer width (star columns)
+            // so all three are always visible side by side. Long lines scroll horizontally INSIDE
+            // their own pane (a per-pane horizontal ScrollViewer per line block), never pushing a
+            // sibling pane off-screen; vertical scrolling is shared, so rows stay aligned across
+            // panes. Every cell gets a uniform explicit height — the measured single-line height
+            // plus the conflict-mod bottom edge — so the independent per-pane stacks can't drift
+            // out of row alignment (a CONFLICT mod cell's 2.5px red bottom edge is the only state-
+            // dependent overhead).
+            bool conflict = entry.Classification == ChunkClassification.CONFLICT;
+            double rowH = MeasureLineHeight() + (conflict ? 2.5 : 0);
+
             var root = new Grid();
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // pane headers
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // body
 
             // Pane headers: one per side — the REF badge on the selected reference, then the
-            // side's line count (that side's chunk text).
+            // side's line count (that side's chunk text). Static star columns — no scrolling: each
+            // header always sits above its pane because panes no longer move as a whole; only their
+            // content scrolls inside its own 1/3 slot.
             var headGrid = new Grid();
             for (int i = 0; i < 3; i++)
             {
@@ -393,23 +423,154 @@ namespace SlideCreater
                 Grid.SetColumn(cell, i);
                 headGrid.Children.Add(cell);
             }
+
             Grid.SetRow(headGrid, 0);
             root.Children.Add(headGrid);
 
-            // Body: one shared ScrollViewer over the item host — the #E6E8EB background shows
-            // through the items' half-pixel margins as the 1px gap-grid lines.
-            var host = new StackPanel { Background = new SolidColorBrush(GridGapBg) };
-            RenderItems(entry, s, rows, ctxBefore, ctxAfter, host);
+            // Body: one shared vertical ScrollViewer (horizontal disabled — the panes never move as
+            // a whole) over the item flow. The #E6E8EB background shows through the items' half-
+            // pixel margins as the 1px gap-grid lines; full-width chrome items stretch to the
+            // viewport, and each line block is a 3-star grid of per-pane horizontal ScrollViewers.
+            var body = new StackPanel { Background = new SolidColorBrush(GridGapBg) };
+            var paneSvs = new List<PaneScroll>();
+            RenderItems(entry, s, rows, ctxBefore, ctxAfter, body, rowH, paneSvs);
+
+            // F2 (round 6, revised): ONE set of horizontal scrollbars + linked panes. The line block
+            // with the widest content (across all three panes) keeps Auto bars in every pane; every
+            // other per-pane ScrollViewer is Hidden but still programmatically scrollable. All of
+            // them are LINKED — dragging any visible bar moves every pane to the same character
+            // range, each clamped to its own max, so a shorter line never loses content (scrolling
+            // back to 0 always shows the whole line). The guard stops a programmatic set from
+            // re-entering the other handlers.
+            if (paneSvs.Count > 0)
+            {
+                int master = -1;
+                double best = -1;
+                for (int b = 0; b * 3 < paneSvs.Count; b++)
+                {
+                    double span = Math.Max(paneSvs[b * 3].MaxWidth,
+                        Math.Max(paneSvs[b * 3 + 1].MaxWidth, paneSvs[b * 3 + 2].MaxWidth));
+                    if (span > best)
+                    {
+                        best = span;
+                        master = b;
+                    }
+                }
+
+                bool[] syncing = new bool[1]; // re-entrancy guard for the bidirectional link
+                for (int i = 0; i < paneSvs.Count; i++)
+                {
+                    PaneScroll ps = paneSvs[i];
+                    ps.Sv.HorizontalScrollBarVisibility = (i / 3) == master ? ScrollBarVisibility.Auto : ScrollBarVisibility.Hidden;
+
+                    int idx = i;
+                    ps.Sv.ScrollChanged += delegate(object o, ScrollChangedEventArgs e)
+                    {
+                        if (syncing[0])
+                        {
+                            return; // a programmatic set from the link — don't re-propagate
+                        }
+
+                        syncing[0] = true;
+                        double x = ((ScrollViewer)o).HorizontalOffset;
+                        for (int j = 0; j < paneSvs.Count; j++)
+                        {
+                            if (j == idx)
+                            {
+                                continue;
+                            }
+
+                            ScrollViewer other = paneSvs[j].Sv;
+                            if (Math.Abs(other.HorizontalOffset - x) > 0.5)
+                            {
+                                other.ScrollToHorizontalOffset(x); // clamps to this pane's own max
+                            }
+                        }
+                        syncing[0] = false;
+                    };
+                }
+            }
 
             var sv = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Content = host,
+                Content = body,
             };
+
+            // Wheel fix: a plain ScrollViewer's bubbling OnMouseWheel marks every wheel event Handled
+            // as soon as it arrives — and each line block carries its own per-pane horizontal viewers
+            // between the cursor and this viewer, so wheels over data rows were swallowed there (their
+            // vertical scroll no-ops with VerticalScrollBarVisibility = Disabled) before any vertical
+            // scroll could happen. Wheeling over hunk headers / separators still worked — those are
+            // direct children of the body. PreviewMouseWheel tunnels root→target, so we get first look:
+            // mirror the framework's own wheel step exactly (ScrollContentPresenter.MouseWheelUp/Down
+            // moves a fixed 48px per wheel event, independent of e.Delta magnitude) and stop the event
+            // from being swallowed below. Delta == 0 (trackpad pans) is left to bubble — unchanged.
+            sv.PreviewMouseWheel += delegate(object o, MouseWheelEventArgs e)
+            {
+                if (e.Delta == 0 || sv.ComputedVerticalScrollBarVisibility != Visibility.Visible)
+                {
+                    return; // no vertical wheel intent, or nothing to scroll — let it bubble as before
+                }
+
+                sv.ScrollToVerticalOffset(sv.VerticalOffset + (e.Delta < 0 ? 48.0 : -48.0));
+                e.Handled = true;
+            };
+
             Grid.SetRow(sv, 1);
             root.Children.Add(sv);
             return root;
+        }
+
+        /// <summary>One Consolas-11 line's height in DIU (pixelsPerDip = 1 keeps it in layout units).</summary>
+        private static double MeasureLineHeight()
+        {
+            var ft = new FormattedText("M", CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                PaneMeasureTypeface, 11.0, Brushes.Black, 1.0);
+            return ft.Height;
+        }
+
+        /// <summary>The cell's state prefix as rendered by <see cref="MakeCell"/> ("⚡ " is the same two-char width).</summary>
+        private static string PanePrefix(TwCellState st)
+        {
+            switch (st)
+            {
+                case TwCellState.Add: return "+ ";
+                case TwCellState.Del: return "- ";
+                case TwCellState.Mod: return "~ ";
+                default: return ""; // Ctx / Gap render no prefix
+            }
+        }
+
+        /// <summary>The cell's display text — the char tokens' concatenation when marks are on, else the plain line.</summary>
+        private static string PaneDisplayText(CellSpec c)
+        {
+            if (c.Tokens != null)
+            {
+                var sb = new StringBuilder();
+                foreach (CharToken t in c.Tokens)
+                {
+                    sb.Append(t.Text);
+                }
+
+                return sb.ToString();
+            }
+
+            return c.Text ?? "";
+        }
+
+        /// <summary>One display string's width in DIU at Consolas 11 — used to pick the master line block.</summary>
+        private static double MeasurePaneText(string s)
+        {
+            if (s == null || s.Length == 0)
+            {
+                return 0;
+            }
+
+            var ft = new FormattedText(s, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                PaneMeasureTypeface, 11.0, Brushes.Black, 1.0);
+            return ft.Width;
         }
 
         /// <summary>
@@ -425,6 +586,16 @@ namespace SlideCreater
             after = new string[0];
 
             if (entry.Chunk == null || _report == null || _report.Result == null)
+            {
+                return;
+            }
+
+            // Whole-file aux entries: the three-way rows ARE the file — there is no surrounding
+            // context to show. Slicing here would fall through to the stored-hint branch and cut
+            // the chunk's line range out of the MAIN target's text (WholeTextFor), rendering the
+            // wrong file around the element (reimport-multifile.plan.md D2/Q1: the whole file is
+            // the diff unit).
+            if (entry.Chunk.Type == "auxfile")
             {
                 return;
             }
@@ -477,46 +648,148 @@ namespace SlideCreater
         /// file context above (hidden top lines first when expanded), the "element begins"
         /// separator, each hunk's own window [max(0, s−ctx), min(n−1, e+ctx)] with its header and
         /// inter-window gap collapses, the tail collapse, the "element ends" separator, then the
-        /// file context below (context lines first). Expanded stretches come from
-        /// <see cref="ElementUiState.OpenStretches"/>; toggling one re-renders the whole viewer.
+        /// file context below (context lines first). Each hidden stretch shows its revealed
+        /// prefix (per-stretch ±10 stepping in <see cref="ElementUiState.StretchRevealed"/>) plus
+        /// a collapse bar for the rest; changing one re-renders the whole viewer.
         /// </summary>
         private void RenderItems(ElementDiff entry, ElementUiState s, List<ThreeWayLineRow> rows,
-            string[] ctxBefore, string[] ctxAfter, StackPanel host)
+            string[] ctxBefore, string[] ctxAfter, StackPanel body, double rowH, List<PaneScroll> paneSvs)
         {
             int n = rows.Count;
             int ctx = _contextLines;
             List<ThreeWayHunk> spans = EffectiveHunks(entry, s);
 
-            if (ctxBefore.Length > ctx)
+            // F2 (round 6, revised): consecutive line rows are buffered per pane and flushed as a
+            // "line block" — a 3-star grid whose cells are each pane's own horizontal ScrollViewer
+            // over that pane's cell stack. Chrome items (separators / collapses / hunk headers) go
+            // straight into the shared flow at full width, so they always span all three panes and
+            // flush any pending run first.
+            var run = new List<FrameworkElement>[3];
+            var runW = new double[3]; // per-pane max display width of the pending run (master-block pick)
+            for (int p = 0; p < 3; p++)
             {
-                string key = "above";
-                int count = ctxBefore.Length - ctx;
-                if (s.OpenStretches.Contains(key))
+                run[p] = new List<FrameworkElement>();
+            }
+
+            Action flushRun = delegate
+            {
+                if (run[0].Count == 0)
                 {
-                    for (int i = 0; i < count; i++)
+                    return;
+                }
+
+                body.Children.Add(MakeLineBlock(run, runW, paneSvs));
+                for (int p = 0; p < 3; p++)
+                {
+                    run[p].Clear();
+                    runW[p] = 0;
+                }
+            };
+
+            Action<string> addFileCtx = delegate (string text)
+            {
+                // The same neutral line in every pane — D13: no element number on file-context rows.
+                double w = MeasurePaneText(text);
+                for (int p = 0; p < 3; p++)
+                {
+                    run[p].Add(MakeFileCtxCell(text, rowH));
+                    if (w > runW[p])
                     {
-                        AppendFileCtxRow(host, ctxBefore[i]);
+                        runW[p] = w;
                     }
                 }
-                else
+            };
+
+            Action<ThreeWayLineRow, int> addRowTriple = delegate (ThreeWayLineRow row, int rowIndex)
+            {
+                bool conflictRow = entry.Classification == ChunkClassification.CONFLICT;
+                for (int p = 0; p < 3; p++)
                 {
-                    AppendCollapseRow(host, entry, s, key, count);
+                    CellSpec c = MakeCellSpec(row, p);
+
+                    // Display width of this cell's text — feeds the master-block pick below.
+                    double w = MeasurePaneText(PanePrefix(c.State) + PaneDisplayText(c));
+                    if (w > runW[p])
+                    {
+                        runW[p] = w;
+                    }
+
+                    // D13: every cell that has a line shows the canonical aligned-row number; gap
+                    // cells show "·". The numbers are static row-model values — independent of which
+                    // stretches are open and of Context ±.
+                    int gutterValue;
+                    Color gutterColor;
+                    switch (c.State)
+                    {
+                        case TwCellState.Del:
+                            gutterValue = rowIndex + 1; // the aligned row it ghosts
+                            gutterColor = GutterDel;
+                            break;
+
+                        case TwCellState.Gap:
+                            gutterValue = -1; // renders "·"
+                            gutterColor = GutterGap;
+                            break;
+
+                        default: // Add / Mod / Ctx — every cell that has a line carries the row number
+                            gutterValue = rowIndex + 1;
+                            gutterColor = c.State == TwCellState.Add ? GutterAdd
+                                : c.State == TwCellState.Mod ? (_modifiedHueBlue ? ModBlueMarkFg : ModPurpleMarkFg)
+                                : GutterDefault;
+                            break;
+                    }
+
+                    FrameworkElement cell = MakeCell(c, gutterValue, conflictRow && c.State == TwCellState.Mod);
+                    cell.Height = rowH; // uniform — keeps the independent per-pane stacks row-aligned
+
+                    // R5-1: right-click a line → split its hunk before/after that line (the header's ⎇
+                    // buttons stay alongside as the quick path — Q5). The containing hunk is resolved
+                    // at click time against the CURRENT effective hunks, so a stale render can never
+                    // offer a dead split (every state change re-renders before the next click).
+                    int captured = rowIndex;
+                    cell.MouseRightButtonUp += delegate(object o, MouseButtonEventArgs e) { ShowRowSplitMenu(entry, captured); };
+
+                    run[p].Add(cell);
                 }
+            };
+
+            if (ctxBefore.Length > ctx)
+            {
+                // Per-stretch ±10: reveal the first `revealed` lines of the hidden run, then the
+                // collapse bar for whatever is still hidden; the last ctx lines always show.
+                string key = "above";
+                int count = ctxBefore.Length - ctx;
+                int revealed = s.RevealedFor(key, count);
+                for (int i = 0; i < revealed; i++)
+                {
+                    addFileCtx(ctxBefore[i]);
+                }
+
+                flushRun();
+                AppendCollapseRow(body, entry, s, key, count - revealed, count);
+
                 for (int i = count; i < ctxBefore.Length; i++)
                 {
-                    AppendFileCtxRow(host, ctxBefore[i]);
+                    addFileCtx(ctxBefore[i]);
                 }
             }
             else
             {
                 foreach (string t in ctxBefore)
                 {
-                    AppendFileCtxRow(host, t);
+                    addFileCtx(t);
                 }
             }
 
+            bool auxFile = entry.Chunk != null && entry.Chunk.Type == "auxfile";
             string name = entry.Chunk != null ? entry.Chunk.Id : "";
-            AppendSeparatorRow(host, "element begins — " + name);
+            if (auxFile && !string.IsNullOrEmpty(entry.FileName))
+            {
+                name = entry.FileName; // the file IS the unit — show its name, not the aux:<name> id
+            }
+
+            flushRun();
+            AppendSeparatorRow(body, (auxFile ? "file begins — " : "element begins — ") + name);
 
             // D11 (the mockup's buildItems5): each hunk renders its own natural ±ctx window;
             // consecutive windows that overlap — which happens exactly after a split, when two
@@ -553,25 +826,24 @@ namespace SlideCreater
 
                 if (lo > prevHi + 1)
                 {
+                    // Per-stretch ±10: the revealed prefix of the gap, then its collapse bar.
                     string key = "gap" + i;
                     int count = lo - (prevHi + 1);
-                    if (s.OpenStretches.Contains(key))
+                    int revealed = s.RevealedFor(key, count);
+                    for (int k = prevHi + 1; k < prevHi + 1 + revealed; k++)
                     {
-                        for (int k = prevHi + 1; k < lo; k++)
-                        {
-                            AppendRowTriple(host, rows[k], k, entry);
-                        }
+                        addRowTriple(rows[k], k);
                     }
-                    else
-                    {
-                        AppendCollapseRow(host, entry, s, key, count);
-                    }
+
+                    flushRun();
+                    AppendCollapseRow(body, entry, s, key, count - revealed, count);
                 }
 
-                AppendHunkHeaderRow(host, entry, s, i + 1, sp, lo, hi); // hnum is 1-based display order
+                flushRun();
+                AppendHunkHeaderRow(body, entry, s, i + 1, sp, lo, hi); // hnum is 1-based display order
                 for (int k = lo; k <= hi; k++)
                 {
-                    AppendRowTriple(host, rows[k], k, entry);
+                    addRowTriple(rows[k], k);
                 }
                 if (hi > prevHi)
                 {
@@ -581,89 +853,134 @@ namespace SlideCreater
 
             if (prevHi + 1 < n)
             {
+                // Per-stretch ±10: the revealed prefix of the tail, then its collapse bar.
                 string key = "tail";
                 int count = n - (prevHi + 1);
-                if (s.OpenStretches.Contains(key))
+                int revealed = s.RevealedFor(key, count);
+                for (int k = prevHi + 1; k < prevHi + 1 + revealed; k++)
                 {
-                    for (int k = prevHi + 1; k < n; k++)
-                    {
-                        AppendRowTriple(host, rows[k], k, entry);
-                    }
+                    addRowTriple(rows[k], k);
                 }
-                else
-                {
-                    AppendCollapseRow(host, entry, s, key, count);
-                }
+
+                flushRun();
+                AppendCollapseRow(body, entry, s, key, count - revealed, count);
             }
 
-            AppendSeparatorRow(host, "element ends");
+            flushRun();
+            AppendSeparatorRow(body, auxFile ? "file ends" : "element ends");
 
             if (ctxAfter.Length > ctx)
             {
+                // Per-stretch ±10: the ctx context lines first, then the revealed prefix of the
+                // hidden run and its collapse bar.
                 for (int i = 0; i < ctx; i++)
                 {
-                    AppendFileCtxRow(host, ctxAfter[i]);
+                    addFileCtx(ctxAfter[i]);
                 }
 
                 string key = "below";
                 int count = ctxAfter.Length - ctx;
-                if (s.OpenStretches.Contains(key))
+                int revealed = s.RevealedFor(key, count);
+                for (int i = ctx; i < ctx + revealed; i++)
                 {
-                    for (int i = ctx; i < ctxAfter.Length; i++)
-                    {
-                        AppendFileCtxRow(host, ctxAfter[i]);
-                    }
+                    addFileCtx(ctxAfter[i]);
                 }
-                else
-                {
-                    AppendCollapseRow(host, entry, s, key, count);
-                }
+
+                flushRun();
+                AppendCollapseRow(body, entry, s, key, count - revealed, count);
             }
             else
             {
                 foreach (string t in ctxAfter)
                 {
-                    AppendFileCtxRow(host, t);
+                    addFileCtx(t);
                 }
             }
+
+            flushRun(); // trailing run after the "element ends" separator / file context
+        }
+
+        /// <summary>F2 (round 6, revised): one pane's horizontal ScrollViewer for a line block + that block's widest content in this pane.</summary>
+        private sealed class PaneScroll
+        {
+            public ScrollViewer Sv;
+            public double MaxWidth;
         }
 
         /// <summary>
-        /// One neutral file-context line — the same text in every pane. D13: it carries no
-        /// element line number (every gutter shows "·") — element numbering starts at the
-        /// "element begins" separator, so file context never shifts the canonical row numbers.
+        /// F2 (round 6, revised): one contiguous run of line rows as a 3-star grid — each cell is
+        /// that pane's own horizontal ScrollViewer over its cell stack, so long lines scroll inside
+        /// their pane while the sibling panes stay put. Every cell carries MinWidth = this pane's
+        /// viewport width (bound to its own ScrollViewer), so short lines still fill the full band —
+        /// the familiar uniform look — and longer ones extend into the scrollable area. Each pane's
+        /// viewer is registered in <paramref name="sink"/> with the block's widest content for that
+        /// pane, so the caller can pick the master block (the one set of visible scrollbars) and
+        /// link all viewers together.
         /// </summary>
-        private void AppendFileCtxRow(StackPanel host, string text)
+        private FrameworkElement MakeLineBlock(List<FrameworkElement>[] cells, double[] maxW, List<PaneScroll> sink)
         {
-            var grid = new Grid { Margin = new Thickness(0, 0.5, 0, 0.5) };
-            for (int c = 0; c < 3; c++)
+            var grid = new Grid();
+            for (int i = 0; i < 3; i++)
             {
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             }
 
             for (int p = 0; p < 3; p++)
             {
-                var cell = new Border
+                var stack = new StackPanel { Background = new SolidColorBrush(GridGapBg) };
+                foreach (FrameworkElement cell in cells[p])
                 {
-                    Background = new SolidColorBrush(CtxBg),
-                    Margin = new Thickness(0.5),
+                    // Fill at least the pane's visible width — bound to THIS pane's ScrollViewer so
+                    // each band spans its 1/3 slot even when the line is short. AncestorLevel is
+                    // 1-based in code (0 throws) — level 1 = the nearest ancestor.
+                    cell.SetBinding(FrameworkElement.MinWidthProperty, new Binding("ViewportWidth")
+                    {
+                        RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(ScrollViewer), 1),
+                    });
+                    stack.Children.Add(cell);
+                }
+
+                var sv = new ScrollViewer
+                {
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, // master / non-master set by the caller
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    Content = stack,
                 };
-                var sp = new StackPanel { Orientation = Orientation.Horizontal };
-                sp.Children.Add(MakeGutter(-1, GutterGap)); // D13: no element number on file-context rows
-                sp.Children.Add(new TextBlock
-                {
-                    Text = text,
-                    FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                    FontSize = 11,
-                    Foreground = new SolidColorBrush(CtxFg),
-                    TextWrapping = TextWrapping.Wrap,
-                });
-                cell.Child = sp;
-                Grid.SetColumn(cell, p);
-                grid.Children.Add(cell);
+                Grid.SetColumn(sv, p);
+                grid.Children.Add(sv);
+                sink.Add(new PaneScroll { Sv = sv, MaxWidth = maxW[p] });
             }
 
-            host.Children.Add(grid);
+            return grid;
+        }
+
+        /// <summary>
+        /// One neutral file-context cell — the same text in every pane. D13: it carries no element
+        /// line number (the gutter shows "·") — element numbering starts at the "element begins"
+        /// separator, so file context never shifts the canonical row numbers.
+        /// </summary>
+        private FrameworkElement MakeFileCtxCell(string text, double rowH)
+        {
+            var cell = new Border
+            {
+                Background = new SolidColorBrush(CtxBg),
+                Margin = new Thickness(0.5),
+                Height = rowH,
+            };
+
+            var sp = new StackPanel { Orientation = Orientation.Horizontal };
+            sp.Children.Add(MakeGutter(-1, GutterGap)); // D13: no element number on file-context rows
+            sp.Children.Add(new TextBlock
+            {
+                Text = text,
+                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                FontSize = 11,
+                Foreground = new SolidColorBrush(CtxFg),
+                TextWrapping = TextWrapping.NoWrap, // F2: long lines scroll horizontally instead of wrapping
+            });
+
+            cell.Child = sp;
+            return cell;
         }
 
         /// <summary>
@@ -677,7 +994,7 @@ namespace SlideCreater
             {
                 Background = new SolidColorBrush(SeparatorBg),
                 Height = 15,
-                Margin = new Thickness(0, 0.5, 0, 0.5),
+                Margin = new Thickness(0, 0.5, 0, 0.5), // stretches to the viewport — spans all three panes
             };
 
             var grid = new Grid();
@@ -705,40 +1022,95 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// One clickable "+N" expander for a hidden context stretch (the oracle's collapse row).
-        /// Toggling its key in <see cref="ElementUiState.OpenStretches"/> re-renders the whole
-        /// viewer; D13 gutters are static canonical row numbers, so they stay exact either way.
+        /// The collapse bar for one hidden context stretch (the oracle's collapse row), with
+        /// per-stretch ±10 stepping: [+10] reveals up to ten more lines of THIS run, [−10] hides
+        /// ten again, and clicking the bar text still opens / closes the whole run at once. When
+        /// the run is fully open (hidden == 0) a slim "[−10] showing N lines — click to collapse"
+        /// bar stands in its place so the stretch can be stepped back down. Every change re-renders
+        /// the whole viewer; D13 gutters are static canonical row numbers, so they stay exact
+        /// either way.
         /// </summary>
-        private void AppendCollapseRow(StackPanel host, ElementDiff entry, ElementUiState s, string key, int count)
+        private void AppendCollapseRow(StackPanel host, ElementDiff entry, ElementUiState s, string key, int hidden, int total)
         {
+            int revealed = total - hidden; // 0..total — the run's currently revealed prefix
+
             var bar = new Border
             {
                 Background = new SolidColorBrush(CollapseBg),
                 Padding = new Thickness(14, 4, 14, 4),
-                Margin = new Thickness(0, 0.5, 0, 0.5),
+                Margin = new Thickness(0, 0.5, 0, 0.5), // stretches to the viewport — spans all three panes
                 Cursor = Cursors.Hand,
-                ToolTip = "Click to reveal " + count + (count > 1 ? " hidden lines" : " hidden line"),
             };
 
             var sp = new StackPanel { Orientation = Orientation.Horizontal };
-            sp.Children.Add(new Border
-            {
-                Background = Brushes.White,
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0xCB, 0xD5, 0xE1)),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(4, 1, 4, 1),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = "+" + count,
-                    FontSize = 10,
-                    FontWeight = FontWeights.Bold,
-                    Foreground = new SolidColorBrush(Color.FromRgb(0x33, 0x41, 0x55)),
-                },
-            });
 
-            sp.Children.Add(new Rectangle
+            if (hidden > 0)
+            {
+                bar.ToolTip = "Step this stretch by ten lines at a time — or click the text to reveal all " + total.ToString(CultureInfo.InvariantCulture) + " lines";
+
+                var plusBtn = MakeFlatButton("+10");
+                plusBtn.ToolTip = "Reveal up to 10 more lines of this stretch";
+                int stepUp = Math.Min(total, revealed + 10);
+                plusBtn.Click += delegate { SetStretchRevealed(s, key, stepUp); };
+                sp.Children.Add(plusBtn);
+
+                if (revealed > 0)
+                {
+                    var minusBtn = MakeFlatButton("−10");
+                    minusBtn.ToolTip = "Hide the last 10 revealed lines of this stretch";
+                    int stepDown = Math.Max(0, revealed - 10);
+                    minusBtn.Margin = new Thickness(3, 0, 0, 0);
+                    minusBtn.Click += delegate { SetStretchRevealed(s, key, stepDown); };
+                    sp.Children.Add(minusBtn);
+                }
+
+                sp.Children.Add(MakeCollapseRule());
+
+                sp.Children.Add(new TextBlock
+                {
+                    Text = hidden.ToString(CultureInfo.InvariantCulture) + (hidden > 1 ? " hidden lines" : " hidden line") + " — click to reveal all",
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(CollapseFg),
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+
+                // Clicking anywhere but a button opens the whole run at once (the buttons handle
+                // their own clicks — WPF marks them handled, so this never fires for them).
+                bar.MouseLeftButtonDown += delegate { SetStretchRevealed(s, key, total); };
+            }
+            else
+            {
+                bar.ToolTip = "This stretch is fully open — hide it ten lines at a time, or click to collapse it";
+
+                var minusBtn = MakeFlatButton("−10");
+                minusBtn.ToolTip = "Hide the last 10 lines of this stretch";
+                int stepDown = Math.Max(0, revealed - 10);
+                minusBtn.Click += delegate { SetStretchRevealed(s, key, stepDown); };
+                sp.Children.Add(minusBtn);
+
+                sp.Children.Add(MakeCollapseRule());
+
+                sp.Children.Add(new TextBlock
+                {
+                    Text = "showing " + total.ToString(CultureInfo.InvariantCulture) + (total > 1 ? " lines" : " line") + " — click to collapse",
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(CollapseFg),
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+
+                bar.MouseLeftButtonDown += delegate { SetStretchRevealed(s, key, 0); };
+            }
+
+            bar.Child = sp;
+            host.Children.Add(bar);
+        }
+
+        /// <summary>The dashed rule between the ±10 buttons and the collapse-bar caption.</summary>
+        private static Rectangle MakeCollapseRule()
+        {
+            return new Rectangle
             {
                 Height = 1,
                 Stroke = new SolidColorBrush(SepRule),
@@ -746,28 +1118,22 @@ namespace SlideCreater
                 StrokeDashArray = new DoubleCollection { 6, 5 },
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(9, 0, 9, 0),
-            });
-
-            sp.Children.Add(new TextBlock
-            {
-                Text = count + (count > 1 ? " hidden lines" : " hidden line") + " — click to reveal",
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(CollapseFg),
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-
-            bar.Child = sp;
-            bar.MouseLeftButtonDown += delegate (object o, MouseButtonEventArgs e)
-            {
-                if (!s.OpenStretches.Add(key))
-                {
-                    s.OpenStretches.Remove(key); // already open — collapse it again
-                }
-                RerenderViewer(_currentEntry);
             };
+        }
 
-            host.Children.Add(bar);
+        /// <summary>Steps one stretch's revealed count (0..total) and re-renders the viewer in place.</summary>
+        private void SetStretchRevealed(ElementUiState s, string key, int value)
+        {
+            if (value <= 0)
+            {
+                s.StretchRevealed.Remove(key); // collapsed — drop the entry rather than store a zero
+            }
+            else
+            {
+                s.StretchRevealed[key] = value;
+            }
+
+            RerenderViewer(_currentEntry);
         }
 
         /// <summary>
@@ -785,7 +1151,7 @@ namespace SlideCreater
             {
                 Background = new SolidColorBrush(HunkHeaderBg),
                 Padding = new Thickness(14, 3, 14, 3),
-                Margin = new Thickness(0, 0.5, 0, 0.5),
+                Margin = new Thickness(0, 0.5, 0, 0.5), // stretches to the viewport — spans all three panes
             };
 
             var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
@@ -1240,73 +1606,6 @@ namespace SlideCreater
             return string.Join(", ", parts);
         }
 
-        /// <summary>
-        /// One aligned row across all three panes. D13 gutter semantics: every cell that has a
-        /// line (add / ctx / mod / del-ghost) shows the CANONICAL aligned-row number
-        /// (<c>rowIndex + 1</c>) — stable under Context ± and identical to the numbers used by
-        /// hunk headers, split buttons and menus; gap cells show "·". File-context rows carry
-        /// no element number at all.
-        /// </summary>
-        private void AppendRowTriple(StackPanel host, ThreeWayLineRow row, int rowIndex, ElementDiff entry)
-        {
-            var cells = new CellSpec[3];
-            for (int p = 0; p < 3; p++)
-            {
-                cells[p] = MakeCellSpec(row, p);
-            }
-
-            var grid = new Grid { Margin = new Thickness(0, 0.5, 0, 0.5) };
-            for (int c = 0; c < 3; c++)
-            {
-                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            }
-
-            // D13: every cell that has a line shows the canonical aligned-row number; gap cells
-            // show "·". The numbers are static row-model values — independent of which stretches
-            // are open and of Context ±.
-            int[] gutters = new int[3];
-            Color[] gutterColors = new Color[3];
-            for (int p = 0; p < 3; p++)
-            {
-                CellSpec c = cells[p];
-                switch (c.State)
-                {
-                    case TwCellState.Del:
-                        gutters[p] = rowIndex + 1; // the aligned row it ghosts
-                        gutterColors[p] = GutterDel;
-                        break;
-
-                    case TwCellState.Gap:
-                        gutters[p] = -1; // renders "·"
-                        gutterColors[p] = GutterGap;
-                        break;
-
-                    default: // Add / Mod / Ctx — every cell that has a line carries the row number
-                        gutters[p] = rowIndex + 1;
-                        gutterColors[p] = c.State == TwCellState.Add ? GutterAdd
-                            : c.State == TwCellState.Mod ? (_modifiedHueBlue ? ModBlueMarkFg : ModPurpleMarkFg)
-                            : GutterDefault;
-                        break;
-                }
-            }
-
-            bool conflictRow = entry.Classification == ChunkClassification.CONFLICT;
-            for (int p = 0; p < 3; p++)
-            {
-                FrameworkElement cell = MakeCell(cells[p], gutters[p], conflictRow && cells[p].State == TwCellState.Mod);
-                Grid.SetColumn(cell, p);
-                grid.Children.Add(cell);
-            }
-
-            // R5-1: right-click a line → split its hunk before/after that line (the header's ⎇
-            // buttons stay alongside as the quick path — Q5). The containing hunk is resolved at
-            // click time against the CURRENT effective hunks, so a stale render can never offer
-            // a dead split (every state change re-renders before the next click).
-            grid.MouseRightButtonUp += delegate(object o, MouseButtonEventArgs e) { ShowRowSplitMenu(entry, rowIndex); };
-
-            host.Children.Add(grid);
-        }
-
         /// <summary>The right-aligned line-number column (or "·" for a gap cell).</summary>
         private static TextBlock MakeGutter(int value, Color color)
         {
@@ -1373,7 +1672,7 @@ namespace SlideCreater
                 FontFamily = new System.Windows.Media.FontFamily("Consolas"),
                 FontSize = 11,
                 Foreground = new SolidColorBrush(CellFg(c.State)),
-                TextWrapping = TextWrapping.Wrap,
+                TextWrapping = TextWrapping.NoWrap, // F2: long lines scroll horizontally instead of wrapping
             };
 
             if (prefix != "")
@@ -1603,6 +1902,10 @@ namespace SlideCreater
             }
 
             RebuildPaneGrid(entry);
+
+            // Round 6 F4: splits and collapse toggles change dirty state without going through
+            // UpdateDecisionLabel — refresh the ↺ Reset button's visibility here too.
+            UpdateResetVisibility();
         }
 
         /// <summary>

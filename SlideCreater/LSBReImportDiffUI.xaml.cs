@@ -13,6 +13,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -104,6 +105,10 @@ namespace SlideCreater
         // R2-6: the CONFLICT pane's "Remove from project" checkbox — one detail pane at a
         // time, reassigned on every BuildDetail like the other live references.
         private CheckBox _removeConflictCb;
+        // Round 6 F4: the decision bar's ↺ Reset ghost button — visible only while the current
+        // element is dirty (IsDirty); visibility refreshed from UpdateDecisionLabel and
+        // RerenderViewer, which every state-change path funnels through.
+        private Button _resetBtn;
 
         // ui-improvement item 2a: the context window behind the currently displayed hunk cards.
         // LineDiff.DefaultContext (3) = the engine's own hunks; anything else re-runs
@@ -112,14 +117,15 @@ namespace SlideCreater
         private const int AllContextLines = 1_000_000;
         private int _contextLines = LineDiff.DefaultContext;
         private ElementDiff _currentEntry;
-        private bool _suppressContextEvent;
 
         // ui-improvement item 2b: the reference side each pane's lines are colored against
         // (BASE / CURRENT / NEW). Window-level, like _contextLines, so the choice persists
         // across row selection. W5.3: it changes COLORING ONLY — never the hunk list
         // (spec §3.4) — but a user-driven split was made under one reference snapshot, so a
-        // reference change invalidates the manual split state.
-        private ReferenceSide _referenceSide = ReferenceSide.Base;
+        // reference change invalidates the manual split state. Round 6 F3 (SPEC CHANGE): the
+        // default is CURRENT — the project's own text is what you are deciding against, so it
+        // starts as the REF badge; everything else derives from this initializer alone.
+        private ReferenceSide _referenceSide = ReferenceSide.Current;
 
         // The live pane grid inside panesHost (item 2b) — replaced in place when the
         // reference changes so the classification notes below it keep their position.
@@ -156,6 +162,13 @@ namespace SlideCreater
         private Window _assetPreview;
         private string _assetPreviewName;
         private ImageSource _assetPreviewSource;
+
+        // Round 6 F6: the Details-tab asset table's sort state — window-level like
+        // _contextLines / _referenceSide, so the chosen column and direction persist across
+        // element switches. Default view = grouped by action (Dropped first), name ascending
+        // within a group; clicking a header makes it active (ascending) or flips its direction.
+        private AssetSortKey _assetSortKey = AssetSortKey.Action;
+        private bool _assetSortAsc = true;
 
         // R2-5: the rendered source-HTML main display — one persistent WebView2 in
         // previewHost (created lazily; the first EnsureCoreWebView2Async is awaited before
@@ -204,8 +217,9 @@ namespace SlideCreater
         /// The user's per-element UI state (W5.3, round 5 Phase A). The W5.3 split fields:
         /// <see cref="ManualHunks"/> is the user-driven sub-hunk list (null = defaults), stamped
         /// with the (reference, context) snapshot it was created under — a reference or context
-        /// change re-derives the default hunks; <see cref="OpenStretches"/> holds the expanded "+N"
-        /// collapse keys and survives split reset/invalidation. Round 5 decision state:
+        /// change re-derives the default hunks; <see cref="StretchRevealed"/> holds each hidden
+        /// run's revealed line count (the per-stretch ±10 stepping) and survives split
+        /// reset/invalidation. Round 5 decision state:
         /// <see cref="HunkPicks"/> maps each (sub-)hunk's row span to its version pick and
         /// survives re-grouping (picks are keyed by span, not position); a hunk with no explicit
         /// pick shows its classification default (CONFLICT unresolved / GENERATED_UPDATED
@@ -240,22 +254,120 @@ namespace SlideCreater
             // change clears every row inside it (D14), clearing to unresolved keeps them.
             public Dictionary<int, string> HunkLineEdits = new Dictionary<int, string>();
 
-            // W5.3: expanded "+N" collapse keys ("above", "gap{i}", "tail", "below") — survives
-            // split reset/invalidation so the view reopens where it was.
-            public HashSet<string> OpenStretches = new HashSet<string>();
+            // W5.3 / per-stretch ±10: hidden-run key ("above", "gap{i}", "tail", "below") → how
+            // many lines of that run are revealed from its top (0 = collapsed; >= the run's
+            // length = fully open). Survives split reset/invalidation so the view reopens where
+            // it was. The collapse bar steps this by ±10 instead of revealing the whole run at
+            // once.
+            public Dictionary<string, int> StretchRevealed = new Dictionary<string, int>();
+
+            /// <summary>The revealed count for a stretch, clamped to the run's length (stale values from other contexts/splits never over-reveal).</summary>
+            public int RevealedFor(string key, int total)
+            {
+                int v;
+                if (!StretchRevealed.TryGetValue(key, out v))
+                {
+                    return 0;
+                }
+
+                return Math.Min(Math.Max(v, 0), total);
+            }
+
+            /// <summary>
+            /// Round 6 F4: true when any decision field differs from fresh defaults (see
+            /// StateFor for the per-classification RemoveFromProject default) — i.e. this element
+            /// carries user decisions worth showing a ↺ Reset button for. StretchRevealed is
+            /// deliberately NOT dirty state: it only positions the view, never what [Apply
+            /// selection…] materializes.
+            /// </summary>
+            public bool IsDirty(ElementDiff entry)
+            {
+                return Mode != DecisionMode.Auto
+                    || RemoveFromProject != (entry.Classification == ChunkClassification.REMOVED)
+                    || !AddToProject
+                    || ManualHunks != null
+                    || (HunkPicks != null && HunkPicks.Count > 0)
+                    || HunkLineEdits.Count > 0;
+            }
+
+            /// <summary>
+            /// Round 6 F4: restore every field to fresh defaults — the same values StateFor gives
+            /// a first-seen element (RemoveFromProject per classification, R2-6). Other elements'
+            /// state is untouched.
+            /// </summary>
+            public void ResetToDefaults(ChunkClassification cls)
+            {
+                Mode = DecisionMode.Auto;
+                RemoveFromProject = cls == ChunkClassification.REMOVED;
+                AddToProject = true;
+                ManualHunks = null;
+                ManualRef = null;
+                ManualCtx = null;
+                HunkPicks = null;
+                HunkLineEdits.Clear();
+                StretchRevealed.Clear();
+            }
         }
 
-        /// <summary>One asset row in the per-element asset panel (W5.4).</summary>
+        /// <summary>Round 6 F6: what happened to an asset between BASE/CURRENT and NEW.</summary>
+        private enum AssetAction
+        {
+            Added,
+            Dropped,
+            Replaced,
+            Unchanged,
+        }
+
+        /// <summary>One asset row in the per-element asset panel (W5.4; Round 6 F6: action + reason).</summary>
         private class AssetRowInfo
         {
-            public AssetRowInfo(string name, string status)
+            public AssetRowInfo(string name, AssetAction action, string reason)
             {
                 Name = name;
-                Status = status;
+                Action = action;
+                Reason = reason; // the long reason for the row tooltip ("" when none — Unchanged)
             }
 
             public string Name { get; }
-            public string Status { get; }
+            public AssetAction Action { get; }
+            public string Reason { get; }
+
+            /// <summary>Round 6 F6: default sort rank — Dropped first (the risky ones), then Added, Replaced, Unchanged.</summary>
+            public int Rank
+            {
+                get
+                {
+                    switch (Action)
+                    {
+                        case AssetAction.Dropped: return 0;
+                        case AssetAction.Added: return 1;
+                        case AssetAction.Replaced: return 2;
+                        default: return 3; // Unchanged
+                    }
+                }
+            }
+
+            /// <summary>The short label for the Action cell (F6).</summary>
+            public string Label
+            {
+                get
+                {
+                    switch (Action)
+                    {
+                        case AssetAction.Dropped: return "Dropped";
+                        case AssetAction.Added: return "Added";
+                        case AssetAction.Replaced: return "Replaced";
+                        default: return "Unchanged";
+                    }
+                }
+            }
+        }
+
+        /// <summary>Round 6 F6: the Details-tab asset table's sortable column.</summary>
+        private enum AssetSortKey
+        {
+            Action,
+            Name,
         }
 
         /// <summary>
@@ -735,7 +847,10 @@ namespace SlideCreater
             {
                 // Source order (R43): the report's natural order — new (THEIRS) document
                 // order, then REMOVED, then USER_OWNED (the differ's assembly order). No
-                // group headers; the active group filter still narrows the rows.
+                // group headers; a file separator marks where one source file's rows end and
+                // another's begin (reimport-multifile.plan.md D2); the active group filter
+                // still narrows the rows.
+                string lastFile = null;
                 foreach (ElementDiff entry in _allEntries)
                 {
                     if (entry == null || (filtered && entry.Classification != _activeGroupFilter))
@@ -743,6 +858,15 @@ namespace SlideCreater
                         continue;
                     }
 
+                    string file = entry.FileName ?? "";
+                    if (lastFile != null && !string.IsNullOrEmpty(file) &&
+                        !string.Equals(file, lastFile, StringComparison.Ordinal))
+                    {
+                        elementList.Items.Add(MakeFileHeader(file));
+                        visible.Add(null); // non-selectable — like group headers
+                    }
+
+                    lastFile = file;
                     elementList.Items.Add(BuildRow(entry));
                     visible.Add(entry);
                     shown++;
@@ -966,6 +1090,34 @@ namespace SlideCreater
             return grid;
         }
 
+        /// <summary>
+        /// Source-order file separator (reimport-multifile.plan.md D2): shown when the visible rows
+        /// cross from one source file to another — the main target's elements first, then each aux
+        /// file. Non-selectable: its slot in _visibleEntries is null, like group headers. The FIRST
+        /// file earns no header (a single-file project looks exactly as before this change).
+        /// </summary>
+        private UIElement MakeFileHeader(string fileName)
+        {
+            var bar = new Border
+            {
+                Background = new SolidColorBrush(SeparatorBg),
+                Height = 18,
+                Margin = new Thickness(0, 5, 0, 2),
+            };
+
+            bar.Child = new TextBlock
+            {
+                Text = fileName.ToUpperInvariant(),
+                FontSize = 9.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = new SolidColorBrush(SeparatorLabel),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0),
+            };
+
+            return bar;
+        }
+
         // ── Layout: GridSplitter clamp + zone fitting (ui-improvement item 1) ────
 
         private const double SidebarMinWidth = 220;
@@ -1014,7 +1166,7 @@ namespace SlideCreater
 
             TextBlock name = new TextBlock
             {
-                Text = DeriveCaption(chunk),
+                Text = RowTitle(entry),
                 FontSize = 13,
                 FontWeight = FontWeights.SemiBold,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1188,21 +1340,12 @@ namespace SlideCreater
 
         private void BuildDetail(ElementDiff entry)
         {
-            // W5.3: leaving an element discards its user-driven split state and per-hunk picks
-            // (the mock's manual snapshot + pick set are per-viewed-element); the expanded "+N"
-            // stretches survive so the view reopens where it was.
-            if (_currentEntry != null && _currentEntry != entry)
-            {
-                ElementUiState old;
-                if (_uiState.TryGetValue(_currentEntry, out old))
-                {
-                    old.ManualHunks = null;
-                    old.ManualRef = null;
-                    old.ManualCtx = null;
-                    old.HunkPicks = null;
-                }
-            }
-
+            // Round 6 F4 (SPEC CHANGE — supersedes W5.3's discard-on-leave): selections persist per
+            // window session, keyed by element, so a user can work through many elements and then
+            // [Apply selection…] once. Re-entry restores everything from _uiState[entry]: manual
+            // splits via the snapshot check (ThreeWay.cs), hunk-header picks (span-keyed) and the
+            // merge pane — no other wiring needed. Reference / context changes still invalidate
+            // the CURRENT entry's splits as today (snapshot semantics unchanged).
             _currentEntry = entry;
 
             detailHeader.Children.Clear();
@@ -1217,6 +1360,7 @@ namespace SlideCreater
             // Rebind the live references (they belong to the pane we are about to build).
             _decisionLabel = null;
             _removeConflictCb = null;
+            _resetBtn = null;
 
             if (entry == null)
             {
@@ -1242,7 +1386,7 @@ namespace SlideCreater
 
             headRow.Children.Add(new TextBlock
             {
-                Text = DeriveCaption(entry.Chunk),
+                Text = RowTitle(entry),
                 FontSize = 14,
                 FontWeight = FontWeights.Bold,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -1385,6 +1529,17 @@ namespace SlideCreater
                 // "display only" status and the note under the panes explains why.
             }
 
+            // Round 6 F4: ↺ Reset — a ghost button after the per-classification control rows,
+            // visible ONLY while this element is dirty (IsDirty). UNCHANGED / USER_OWNED have no
+            // buttons of their own, so for those it sits next to the status label. Click restores
+            // fresh defaults and rebuilds in place; other elements' state is untouched.
+            _resetBtn = MakeGhostButton("↺ Reset");
+            _resetBtn.ToolTip = "Reset this element — clear picks, splits and edits back to defaults.";
+            _resetBtn.Margin = new Thickness(10, 0, 0, 0);
+            _resetBtn.Visibility = s.IsDirty(entry) ? Visibility.Visible : Visibility.Collapsed;
+            _resetBtn.Click += delegate { s.ResetToDefaults(entry.Classification); BuildDetail(entry); };
+            decisionBar.Children.Add(_resetBtn);
+
             BuildAssetPanel(entry);
             RefreshPreview(entry);
         }
@@ -1449,25 +1604,29 @@ namespace SlideCreater
             });
             headerRow.Children.Add(MakeReferenceCombo());
 
-            // The context window (3 / 5 / 10 / All) — re-runs GroupHunks per render; changing it
-            // invalidates the user-driven splits (they were made under the old snapshot).
+            // The context window — Round 6 F1, simplified: just [Reset] / [Whole file] (the ±10
+            // stepping moved onto each collapse bar); changing it invalidates the user-driven
+            // splits (they were made under the old snapshot).
             headerRow.Children.Add(new TextBlock
             {
-                Text = "Context ±:",
+                Text = "Context",
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(14, 0, 0, 0),
             });
-            headerRow.Children.Add(MakeContextCombo());
+            headerRow.Children.Add(MakeContextControls());
 
+            // Round 6 F5: flat chrome (the template picks up the button's own Padding).
             var charBtn = new Button
             {
                 Content = "changed chars: " + (_charMarks ? "on" : "off"),
                 FontSize = 11,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x37, 0x41, 0x51)),
                 Padding = new Thickness(8, 2, 8, 2),
                 Margin = new Thickness(14, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
+                Template = MakeFlatButtonTemplate(FlatBg, FlatHover, FlatPressed, false),
             };
             charBtn.Click += CharMarksToggle_Click;
             headerRow.Children.Add(charBtn);
@@ -1476,9 +1635,11 @@ namespace SlideCreater
             {
                 Content = "modified: " + (_modifiedHueBlue ? "blue" : "purple"),
                 FontSize = 11,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x37, 0x41, 0x51)),
                 Padding = new Thickness(8, 2, 8, 2),
                 Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
+                Template = MakeFlatButtonTemplate(FlatBg, FlatHover, FlatPressed, false),
             };
             hueBtn.Click += HueToggle_Click;
             headerRow.Children.Add(hueBtn);
@@ -1490,9 +1651,11 @@ namespace SlideCreater
             {
                 Content = "Colors…",
                 FontSize = 11,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x37, 0x41, 0x51)),
                 Padding = new Thickness(6, 1, 6, 1),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(12, 0, 0, 0),
+                Template = MakeFlatButtonTemplate(FlatBg, FlatHover, FlatPressed, false),
             };
             colorsButton.Click += ColorsButton_Click;
             headerRow.Children.Add(colorsButton);
@@ -1679,6 +1842,8 @@ namespace SlideCreater
                 MinWidth = 90,
                 Margin = new Thickness(8, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
+                // Round 6 F5: flat chrome (white rounded box + plain white popup).
+                Template = MakeFlatComboTemplate(),
             };
 
             foreach (string item in new[] { "BASE", "CURRENT", "NEW" })
@@ -2064,6 +2229,8 @@ namespace SlideCreater
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(10, 0, 0, 0),
                 ToolTip = "Delete this element from the project — it will not be in the merged output.",
+                // Round 6 F5: flat chrome (rounded square that fills primary blue when checked).
+                Template = MakeFlatCheckTemplate(),
             };
             // Phase D (R5-3): the pane content flips too — every line becomes a struck ghost when
             // "Remove from project" wins over the picks, and re-derives from them when cancelled.
@@ -2075,77 +2242,86 @@ namespace SlideCreater
             UpdateDecisionLabel(entry, s);
         }
 
-        // ── W5.3: context-window combo (viewer toolbar) ────────────────────────
+        // ── W5.3 / Round 6 F1: context-window controls (viewer toolbar) ───────────
 
         /// <summary>
-        /// Builds the "context ±" combo (3 / 5 / 10 / All) for the viewer toolbar. The current
-        /// selection is restored from <see cref="_contextLines"/>; the handler is wired AFTER
-        /// the selection so the restore cannot re-enter (and
-        /// <see cref="_suppressContextEvent"/> guards the rebuild path anyway).
+        /// Builds the context controls for the viewer toolbar (Round 6 F1, simplified): just
+        /// [Reset] and [Whole file]. The fine-grained ±10 stepping moved onto each collapse bar
+        /// (per-stretch), so the global bar only restores the default window or reveals everything.
+        /// Both funnel through SetContext, which invalidates the user-driven splits (they were
+        /// made under the old snapshot) and rebuilds in place — so the controls are re-created
+        /// with fresh enabled state on every render.
         /// </summary>
-        private ComboBox MakeContextCombo()
+        private StackPanel MakeContextControls()
         {
-            var combo = new ComboBox
+            var host = new StackPanel
             {
-                FontSize = 11,
-                MinWidth = 80,
-                Margin = new Thickness(8, 0, 0, 0),
+                Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0),
             };
 
-            foreach (string item in new[] { "3", "5", "10", "All" })
-            {
-                combo.Items.Add(item);
-            }
+            // [Reset] — back to the default ±3 window and every hidden stretch collapsed.
+            ElementDiff cur = _currentEntry;
+            bool hasReveals = cur != null && StateFor(cur).StretchRevealed.Count > 0;
+            var resetBtn = MakeFlatButton("Reset");
+            resetBtn.ToolTip = "Restore the default context (±3 lines) and collapse every hidden stretch";
+            resetBtn.IsEnabled = _contextLines != LineDiff.DefaultContext || hasReveals;
+            resetBtn.Click += delegate { ResetContext(); };
+            host.Children.Add(resetBtn);
 
-            combo.SelectedItem = _contextLines == AllContextLines
-                ? "All"
-                : _contextLines.ToString(CultureInfo.InvariantCulture);
+            // [Whole file] — show every line of both files at once.
+            var wholeBtn = MakeFlatButton("Whole file");
+            wholeBtn.ToolTip = "Show the whole file (no context window)";
+            wholeBtn.IsEnabled = _contextLines != AllContextLines;
+            wholeBtn.Margin = new Thickness(3, 0, 0, 0);
+            wholeBtn.Click += delegate { SetContext(AllContextLines); };
+            host.Children.Add(wholeBtn);
 
-            combo.SelectionChanged += ContextCombo_SelectionChanged;
-            return combo;
+            return host;
         }
 
         /// <summary>
-        /// Re-runs the hunk grouping with the picked context window and rebuilds the detail.
-        /// The user-driven splits were made under the old (reference, context) snapshot, so they
-        /// are invalidated — but the per-hunk picks SURVIVE: they are keyed by row span, not
-        /// position, so a span that still exists keeps its pick (the mock's behavior). The
-        /// element mode is an explicit whole-element choice from the bulk actions and persists
-        /// across re-grouping.
+        /// The context bar's [Reset]: collapses every hidden stretch of the current element and
+        /// restores the default ±<see cref="LineDiff.DefaultContext"/> window (SetContext does the
+        /// split invalidation + in-place rebuild).
         /// </summary>
-        private void ContextCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void ResetContext()
         {
-            if (_suppressContextEvent || _currentEntry == null)
+            ElementDiff entry = _currentEntry;
+            if (entry != null)
             {
-                return;
+                StateFor(entry).StretchRevealed.Clear();
             }
 
-            ComboBox combo = sender as ComboBox;
-            if (combo == null || combo.SelectedItem == null)
-            {
-                return;
-            }
+            SetContext(LineDiff.DefaultContext);
+        }
 
-            string label = combo.SelectedItem.ToString();
-            int ctx;
-            if (string.Equals(label, "All", StringComparison.Ordinal))
+        /// <summary>
+        /// W5.3 / Round 6 F1: applies a context window — sets <see cref="_contextLines"/>,
+        /// invalidates the current entry's manual-split snapshot (the splits were made under the
+        /// old (reference, context) pair), and rebuilds the detail in place. The per-hunk picks
+        /// SURVIVE: they are keyed by row span, not position, so a span that still exists keeps
+        /// its pick; the element mode is an explicit whole-element choice from the bulk actions
+        /// and persists across re-grouping. The toolbar's [Reset] / [Whole file] are the only
+        /// writers — default window or whole-file; finer stepping lives on each collapse bar.
+        /// The window-level value persists across element switches (as today).
+        /// </summary>
+        private void SetContext(int ctx)
+        {
+            if (ctx < LineDiff.DefaultContext)
             {
-                ctx = AllContextLines;
-            }
-            else if (!int.TryParse(label, NumberStyles.None, CultureInfo.InvariantCulture, out ctx))
-            {
-                return;
-            }
-
-            if (ctx == _contextLines)
-            {
-                return;
+                ctx = LineDiff.DefaultContext;
             }
 
             _contextLines = ctx;
 
             ElementDiff entry = _currentEntry;
+            if (entry == null)
+            {
+                return;
+            }
+
             ElementUiState s = StateFor(entry);
 
             // The context changes hunk boundaries — invalidate the user-driven splits (they were
@@ -2155,9 +2331,7 @@ namespace SlideCreater
             s.ManualRef = null;
             s.ManualCtx = null;
 
-            _suppressContextEvent = true;
             BuildDetail(entry);
-            _suppressContextEvent = false;
         }
 
         // ── W5.3: GENERATED_UPDATED controls ──────────────────────────────────
@@ -2373,28 +2547,267 @@ namespace SlideCreater
             // Phase D (R5-3): the merge-pane badge tracks this same live state — patched in place,
             // so a line edit's caret survives. PatchMergeBadge never calls back here.
             PatchMergeBadge(entry, s);
+
+            // Round 6 F4: mode / remove-toggle / pick changes all funnel through here — refresh
+            // the ↺ Reset button's visibility (visible only while dirty).
+            UpdateResetVisibility();
         }
 
         /// <summary>
-        /// A decision-bar button (S4). <paramref name="primary"/> renders the class's
-        /// default action filled with the classification-neutral blue (white text).
+        /// Round 6 F4: shows/hides the decision bar's ↺ Reset button for the CURRENT element —
+        /// visible only while its state is dirty (<see cref="ElementUiState.IsDirty"/>). Called
+        /// from every state-change path via UpdateDecisionLabel (mode, remove-toggle, picks,
+        /// merge-line edits) and RerenderViewer (splits, collapse toggles); a no-op before the
+        /// first BuildDetail or while no element is selected.
         /// </summary>
-        private static Button MakeDecisionButton(string text, Action onClick, bool primary = false)
+        private void UpdateResetVisibility()
+        {
+            if (_resetBtn == null || _currentEntry == null)
+            {
+                return;
+            }
+
+            ElementUiState s = StateFor(_currentEntry);
+            _resetBtn.Visibility = s.IsDirty(_currentEntry) ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // ── Round 6 F5: flat control palette + factories (replaces the default WPF chrome) ──
+        // The XAML-declared buttons (bottom bar, Order row, Preview tab) use the matching styles
+        // in Window.Resources; programmatic ones go through the factories below.
+
+        private static readonly Color FlatBg = Color.FromRgb(0xFF, 0xFF, 0xFF);
+        private static readonly Color FlatBorder = Color.FromRgb(0xCB, 0xD5, 0xE1);
+        private static readonly Color FlatHover = Color.FromRgb(0xF0, 0xF4, 0xF8);
+        private static readonly Color FlatPressed = Color.FromRgb(0xE2, 0xE8, 0xF0);
+        private static readonly Color PrimaryBg = Color.FromRgb(0x1E, 0x66, 0xC7);
+        private static readonly Color PrimaryHover = Color.FromRgb(0x1A, 0x5C, 0xB0);
+        private static readonly Color PrimaryPressed = Color.FromRgb(0x17, 0x4F, 0x9E);
+        private static readonly Color GhostFg = Color.FromRgb(0x6B, 0x72, 0x80);
+
+        /// <summary>
+        /// Round 6 F5: the flat button template — a rounded border + centered content with hover /
+        /// pressed triggers (the default WPF chrome is gone). <paramref name="borderless"/> draws
+        /// no border at all (ghost buttons).
+        /// </summary>
+        private static ControlTemplate MakeFlatButtonTemplate(Color bg, Color? hover, Color? pressed, bool borderless)
+        {
+            var template = new ControlTemplate(typeof(Button));
+
+            var bd = new FrameworkElementFactory(typeof(Border), "bd");
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            bd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            bd.SetValue(Border.BackgroundProperty, new SolidColorBrush(bg));
+            bd.SetValue(Border.BorderBrushProperty, borderless ? Brushes.Transparent : new SolidColorBrush(FlatBorder));
+            // Per-button padding flows through the template (toolbar toggles keep their own).
+            // TemplateBindingExpression is internal to WPF — a TemplatedParent binding is the
+            // code-behind equivalent of {TemplateBinding Padding}.
+            bd.SetBinding(Border.PaddingProperty, new Binding("Padding")
+            {
+                RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent),
+            });
+
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            bd.AppendChild(cp);
+            template.VisualTree = bd;
+
+            if (hover.HasValue)
+            {
+                var t = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+                t.Setters.Add(new Setter(Border.BackgroundProperty, new SolidColorBrush(hover.Value), "bd"));
+                template.Triggers.Add(t);
+            }
+
+            if (pressed.HasValue)
+            {
+                var t = new Trigger { Property = ButtonBase.IsPressedProperty, Value = true };
+                t.Setters.Add(new Setter(Border.BackgroundProperty, new SolidColorBrush(pressed.Value), "bd"));
+                template.Triggers.Add(t);
+            }
+
+            return template;
+        }
+
+        /// <summary>Round 6 F5: a flat button — white background, #CBD5E1 border, rounded corners, font 11.</summary>
+        private static Button MakeFlatButton(string text)
         {
             var b = new Button
             {
                 Content = text,
-                Padding = new Thickness(10, 4, 10, 4),
-                Margin = new Thickness(0, 0, 6, 0),
                 FontSize = 11,
+                Padding = new Thickness(8, 4, 8, 4),
+                Foreground = new SolidColorBrush(Color.FromRgb(0x37, 0x41, 0x51)),
+                Template = MakeFlatButtonTemplate(FlatBg, FlatHover, FlatPressed, false),
             };
-            if (primary)
+            return b;
+        }
+
+        /// <summary>Round 6 F5: the primary action button — #1E66C7 fill, white text.</summary>
+        private static Button MakePrimaryButton(string text)
+        {
+            var b = new Button
             {
-                b.Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x66, 0xC7));
-                b.Foreground = Brushes.White;
-                b.BorderBrush = new SolidColorBrush(Color.FromRgb(0x16, 0x4E, 0xA0));
-                b.FontWeight = FontWeights.SemiBold;
-            }
+                Content = text,
+                FontSize = 11,
+                Padding = new Thickness(8, 4, 8, 4),
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Brushes.White,
+                Template = MakeFlatButtonTemplate(PrimaryBg, PrimaryHover, PrimaryPressed, true),
+            };
+            return b;
+        }
+
+        /// <summary>Round 6 F5: a ghost button — transparent background, muted text, hover fill.</summary>
+        private static Button MakeGhostButton(string text)
+        {
+            var b = new Button
+            {
+                Content = text,
+                FontSize = 11,
+                Padding = new Thickness(8, 4, 8, 4),
+                Foreground = new SolidColorBrush(GhostFg),
+                Template = MakeFlatButtonTemplate(Colors.Transparent, FlatHover, FlatPressed, true),
+            };
+            return b;
+        }
+
+        /// <summary>
+        /// Round 6 F5: a flat CheckBox template — a rounded square that fills with the primary
+        /// blue and shows a white check when checked (the default WPF chrome is gone).
+        /// </summary>
+        private static ControlTemplate MakeFlatCheckTemplate()
+        {
+            var template = new ControlTemplate(typeof(CheckBox));
+
+            var sp = new FrameworkElementFactory(typeof(StackPanel));
+            sp.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+
+            var box = new FrameworkElementFactory(typeof(Border), "box");
+            box.SetValue(FrameworkElement.WidthProperty, 13.0);
+            box.SetValue(FrameworkElement.HeightProperty, 13.0);
+            box.SetValue(Border.CornerRadiusProperty, new CornerRadius(3));
+            box.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            box.SetValue(Border.BackgroundProperty, Brushes.White);
+            box.SetValue(Border.BorderBrushProperty, new SolidColorBrush(FlatBorder));
+
+            var check = new FrameworkElementFactory(typeof(TextBlock), "check");
+            check.SetValue(TextBlock.TextProperty, "✓");
+            check.SetValue(TextBlock.FontSizeProperty, 9.0);
+            check.SetValue(TextBlock.ForegroundProperty, Brushes.White);
+            check.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            check.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            check.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+            box.AppendChild(check);
+
+            var label = new FrameworkElementFactory(typeof(ContentPresenter));
+            label.SetValue(FrameworkElement.MarginProperty, new Thickness(6, 0, 0, 0));
+            label.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            sp.AppendChild(box);
+            sp.AppendChild(label);
+
+            template.VisualTree = sp;
+
+            var checkedT = new Trigger { Property = CheckBox.IsCheckedProperty, Value = true };
+            checkedT.Setters.Add(new Setter(Border.BackgroundProperty, new SolidColorBrush(PrimaryBg), "box"));
+            checkedT.Setters.Add(new Setter(Border.BorderBrushProperty, new SolidColorBrush(PrimaryBg), "box"));
+            checkedT.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "check"));
+            template.Triggers.Add(checkedT);
+
+            return template;
+        }
+
+        /// <summary>
+        /// Round 6 F5: a flat ComboBox template — white rounded selection box with a "▾" glyph and
+        /// a plain white popup (the default WPF chrome is gone). The two-way toggle binding plus
+        /// the named PART_Popup are all the control needs from its template.
+        /// </summary>
+        private static ControlTemplate MakeFlatComboTemplate()
+        {
+            var template = new ControlTemplate(typeof(ComboBox));
+
+            var grid = new FrameworkElementFactory(typeof(Grid));
+
+            var bd = new FrameworkElementFactory(typeof(Border), "bd");
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            bd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            bd.SetValue(Border.BackgroundProperty, Brushes.White);
+            bd.SetValue(Border.BorderBrushProperty, new SolidColorBrush(FlatBorder));
+
+            var arrow = new FrameworkElementFactory(typeof(TextBlock));
+            arrow.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right);
+            arrow.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            arrow.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 8, 0));
+            arrow.SetValue(TextBlock.TextProperty, "▾");
+            arrow.SetValue(TextBlock.FontSizeProperty, 10.0);
+            arrow.SetValue(TextBlock.ForegroundProperty, new SolidColorBrush(GhostFg));
+            // NOTE: the arrow is NOT a child of bd — a Border is a Decorator and accepts exactly
+            // one child (the content presenter). It is appended to the outer grid below as an
+            // overlay sibling instead.
+
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(FrameworkElement.MarginProperty, new Thickness(8, 0, 24, 0));
+            cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            // TemplatedParent binding = the code-behind equivalent of {TemplateBinding SelectionBoxItem}.
+            cp.SetBinding(ContentControl.ContentProperty, new Binding("SelectionBoxItem")
+            {
+                RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent),
+            });
+            bd.AppendChild(cp);
+
+            // The whole header toggles the drop-down — an invisible (transparent) toggle button
+            // over the border so clicks anywhere on it open/close the list.
+            var tTemplate = new ControlTemplate(typeof(ToggleButton));
+            var tBd = new FrameworkElementFactory(typeof(Border));
+            tBd.SetValue(Border.BackgroundProperty, Brushes.Transparent); // transparent still hit-tests
+            tTemplate.VisualTree = tBd;
+
+            var toggle = new FrameworkElementFactory(typeof(ToggleButton), "toggle");
+            toggle.SetValue(FrameworkElement.FocusableProperty, false);
+            toggle.SetValue(Control.TemplateProperty, tTemplate);
+            var openBinding = new Binding("IsDropDownOpen")
+            {
+                Mode = BindingMode.TwoWay,
+                RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent),
+            };
+            toggle.SetBinding(ToggleButton.IsCheckedProperty, openBinding);
+
+            grid.AppendChild(bd);
+            // The arrow overlays the box (appended after bd so it renders on top of it): right-
+            // aligned in the shared cell, cp's 24px right margin reserves its space.
+            grid.AppendChild(arrow);
+            grid.AppendChild(toggle);
+
+            var popup = new FrameworkElementFactory(typeof(Popup), "PART_Popup");
+            popup.SetValue(Popup.PlacementProperty, PlacementMode.Bottom);
+            // TemplatedParent binding = the code-behind equivalent of {TemplateBinding IsDropDownOpen}.
+            popup.SetBinding(Popup.IsOpenProperty, new Binding("IsDropDownOpen")
+            {
+                RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent),
+            });
+            var popBd = new FrameworkElementFactory(typeof(Border));
+            popBd.SetValue(Border.BackgroundProperty, Brushes.White);
+            popBd.SetValue(Border.BorderBrushProperty, new SolidColorBrush(FlatBorder));
+            popBd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            var items = new FrameworkElementFactory(typeof(ItemsPresenter));
+            items.SetValue(FrameworkElement.MarginProperty, new Thickness(2));
+            popBd.AppendChild(items);
+            popup.AppendChild(popBd);
+            grid.AppendChild(popup);
+
+            template.VisualTree = grid;
+            return template;
+        }
+
+        /// <summary>
+        /// A decision-bar button (S4). Round 6 F5: built on the flat / primary factories —
+        /// <paramref name="primary"/> renders the class's default action filled with the
+        /// classification-neutral blue (white text).
+        /// </summary>
+        private static Button MakeDecisionButton(string text, Action onClick, bool primary = false)
+        {
+            var b = primary ? MakePrimaryButton(text) : MakeFlatButton(text);
+            b.Margin = new Thickness(0, 0, 6, 0);
             b.Click += delegate { onClick(); };
             return b;
         }
@@ -2484,23 +2897,24 @@ namespace SlideCreater
 
             foreach (string name in oldNames)
             {
-                rows.Add(newNames.Contains(name)
-                    ? new AssetRowInfo(name, AssetStatusFor(name))
-                    : new AssetRowInfo(name, "dropped — no longer referenced"));
+                if (newNames.Contains(name))
+                {
+                    AssetAction action = AssetActionFor(name);
+                    rows.Add(new AssetRowInfo(name, action, ReasonFor(action)));
+                }
+                else
+                {
+                    rows.Add(new AssetRowInfo(name, AssetAction.Dropped, "no longer referenced"));
+                }
             }
 
             foreach (string name in newNames)
             {
                 if (!oldNames.Contains(name))
                 {
-                    rows.Add(new AssetRowInfo(name, "added — new asset"));
+                    rows.Add(new AssetRowInfo(name, AssetAction.Added, "new asset"));
                 }
             }
-
-            rows.Sort(delegate (AssetRowInfo a, AssetRowInfo b)
-            {
-                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-            });
 
             if (rows.Count == 0)
             {
@@ -2518,10 +2932,113 @@ namespace SlideCreater
                 TextWrapping = TextWrapping.Wrap,
             });
 
+            // Round 6 F6: a table-like list — [icon ~48px | Name (star) | Action ~170px] with
+            // clickable Name / Action headers (clicking makes the column active or flips its
+            // direction; ▲/▼ on the active header). Re-sorting rebuilds the rows in place (no
+            // data binding, house style); the sort state is window-level so it persists across
+            // element switches. Default view: grouped by action — Dropped first.
+            var headerGrid = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170) });
+
+            var nameHdr = MakeAssetHeader("Name");
+            Grid.SetColumn(nameHdr, 1);
+            headerGrid.Children.Add(nameHdr);
+
+            var actionHdr = MakeAssetHeader("Action");
+            Grid.SetColumn(actionHdr, 2);
+            headerGrid.Children.Add(actionHdr);
+
+            detailsPanel.Children.Add(headerGrid);
+
+            var rowHost = new StackPanel();
+            detailsPanel.Children.Add(rowHost);
+
+            nameHdr.Click += delegate { ToggleAssetSort(AssetSortKey.Name, rows, rowHost, nameHdr, actionHdr); };
+            actionHdr.Click += delegate { ToggleAssetSort(AssetSortKey.Action, rows, rowHost, nameHdr, actionHdr); };
+
+            ApplyAssetSort(rows, rowHost, nameHdr, actionHdr); // initial render (default: Dropped first)
+        }
+
+        /// <summary>Round 6 F6: a clickable asset-table column header — ghost chrome, bold label.</summary>
+        private static Button MakeAssetHeader(string label)
+        {
+            var b = new Button
+            {
+                Content = label,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x37, 0x41, 0x51)),
+                Template = MakeFlatButtonTemplate(Colors.Transparent, FlatHover, FlatPressed, true),
+                Padding = new Thickness(6, 2, 6, 2),
+            };
+            return b;
+        }
+
+        /// <summary>
+        /// Round 6 F6: header click — makes the column active (ascending) or flips its direction
+        /// when it is already active, then re-sorts and rebuilds the rows in place.
+        /// </summary>
+        private void ToggleAssetSort(AssetSortKey key, List<AssetRowInfo> rows, Panel rowHost, Button nameHdr, Button actionHdr)
+        {
+            if (_assetSortKey == key)
+            {
+                _assetSortAsc = !_assetSortAsc; // re-click flips the direction
+            }
+            else
+            {
+                _assetSortKey = key;
+                _assetSortAsc = true; // first click on a column: ascending (A→Z / Dropped-first)
+            }
+
+            ApplyAssetSort(rows, rowHost, nameHdr, actionHdr);
+        }
+
+        /// <summary>Round 6 F6: sorts the rows by the current window-level key/direction and rebuilds them in place.</summary>
+        private void ApplyAssetSort(List<AssetRowInfo> rows, Panel rowHost, Button nameHdr, Button actionHdr)
+        {
+            rows.Sort(delegate (AssetRowInfo a, AssetRowInfo b)
+            {
+                return CompareAssetRows(a, b);
+            });
+
+            rowHost.Children.Clear();
             foreach (AssetRowInfo row in rows)
             {
-                detailsPanel.Children.Add(MakeAssetRow(row));
+                rowHost.Children.Add(MakeAssetRow(row));
             }
+
+            UpdateAssetHeaderArrows(nameHdr, actionHdr);
+        }
+
+        /// <summary>Round 6 F6: the ▲/▼ marker on the active asset-table header (the inactive one stays bare).</summary>
+        private void UpdateAssetHeaderArrows(Button nameHdr, Button actionHdr)
+        {
+            nameHdr.Content = _assetSortKey == AssetSortKey.Name ? "Name " + (_assetSortAsc ? "▼" : "▲") : "Name";
+            actionHdr.Content = _assetSortKey == AssetSortKey.Action ? "Action " + (_assetSortAsc ? "▼" : "▲") : "Action";
+        }
+
+        /// <summary>
+        /// Round 6 F6: the row comparator — Name is case-insensitive; Action groups by rank
+        /// (Dropped → Added → Replaced → Unchanged) with name ascending within a group.
+        /// </summary>
+        private int CompareAssetRows(AssetRowInfo a, AssetRowInfo b)
+        {
+            if (_assetSortKey == AssetSortKey.Name)
+            {
+                int cmp = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                return _assetSortAsc ? cmp : -cmp;
+            }
+
+            // Action: rank first (Dropped → Added → Replaced → Unchanged), name ascending within a group.
+            int rankCmp = a.Rank - b.Rank;
+            if (rankCmp != 0)
+            {
+                return _assetSortAsc ? rankCmp : -rankCmp;
+            }
+
+            return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
         }
 
         private static void AddAssetNames(HashSet<string> set, string text)
@@ -2533,19 +3050,32 @@ namespace SlideCreater
             }
         }
 
-        private string AssetStatusFor(string name)
+        /// <summary>Round 6 F6: the engine-report action for an asset present on both sides.</summary>
+        private AssetAction AssetActionFor(string name)
         {
             if (InReplaced(name))
             {
-                return "replaced — content changed";
+                return AssetAction.Replaced;
             }
 
             if (InAdded(name))
             {
-                return "added — new asset";
+                return AssetAction.Added;
             }
 
-            return "unchanged";
+            return AssetAction.Unchanged;
+        }
+
+        /// <summary>Round 6 F6: the long reason for a row tooltip ("" when none — Unchanged).</summary>
+        private static string ReasonFor(AssetAction action)
+        {
+            switch (action)
+            {
+                case AssetAction.Dropped: return "no longer referenced";
+                case AssetAction.Added: return "new asset";
+                case AssetAction.Replaced: return "content changed";
+                default: return ""; // Unchanged
+            }
         }
 
         private bool InAdded(string name)
@@ -2582,10 +3112,17 @@ namespace SlideCreater
 
         private FrameworkElement MakeAssetRow(AssetRowInfo info)
         {
+            // Round 6 F6: [icon ~48px | name (star) | action ~170px] — the long reason moved to
+            // a row tooltip; the Action cell shows the short label in its StatusBrush color.
             var grid = new Grid { Margin = new Thickness(0, 2, 0, 2) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170) });
+
+            if (info.Reason.Length > 0)
+            {
+                grid.ToolTip = info.Reason; // "no longer referenced" / "new asset" / "content changed"
+            }
 
             var thumb = new Border
             {
@@ -2597,7 +3134,7 @@ namespace SlideCreater
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
-            ImageSource src = ThumbImageFor(info.Name, info.Status);
+            ImageSource src = ThumbImageFor(info.Name, info.Action);
             if (src != null)
             {
                 var img = new Image { Source = src, Stretch = Stretch.Uniform };
@@ -2637,16 +3174,19 @@ namespace SlideCreater
             Grid.SetColumn(name, 1);
             grid.Children.Add(name);
 
-            var status = new TextBlock
+            // Round 6 F6: the short action label (Added / Dropped / Replaced / Unchanged) in its
+            // StatusBrush color — bold so it reads at a glance down the Action column.
+            var action = new TextBlock
             {
-                Text = info.Status,
+                Text = info.Label,
                 FontSize = 11,
-                Foreground = StatusBrush(info.Status),
+                FontWeight = FontWeights.Bold,
+                Foreground = StatusBrush(info.Action),
                 Margin = new Thickness(8, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            Grid.SetColumn(status, 2);
-            grid.Children.Add(status);
+            Grid.SetColumn(action, 2);
+            grid.Children.Add(action);
 
             return grid;
         }
@@ -2820,12 +3360,12 @@ namespace SlideCreater
             _assetPreviewSource = null;
         }
 
-        private ImageSource ThumbImageFor(string name, string status)
+        private ImageSource ThumbImageFor(string name, AssetAction action)
         {
             // Added / replaced assets: the staged bitmap from this run (System.Drawing.Bitmap →
             // WPF BitmapImage via the house GraphicsHelper converter — fully qualified so the
             // System.Windows.Media.Color import stays unambiguous).
-            if ((status == "added — new asset" || status == "replaced — content changed")
+            if ((action == AssetAction.Added || action == AssetAction.Replaced)
                 && _report.Result != null && _report.Result.StagedAssets != null)
             {
                 StagedAsset staged;
@@ -2886,24 +3426,16 @@ namespace SlideCreater
             return null;
         }
 
-        private static Brush StatusBrush(string status)
+        /// <summary>Round 6 F6: the asset action's color (unchanged from W5.4's status mapping).</summary>
+        private static Brush StatusBrush(AssetAction action)
         {
-            if (status.StartsWith("dropped", StringComparison.Ordinal))
+            switch (action)
             {
-                return new SolidColorBrush(Color.FromRgb(0xC0, 0x30, 0x30));
+                case AssetAction.Dropped: return new SolidColorBrush(Color.FromRgb(0xC0, 0x30, 0x30));
+                case AssetAction.Replaced: return new SolidColorBrush(Color.FromRgb(0xB0, 0x60, 0x00));
+                case AssetAction.Added: return new SolidColorBrush(Color.FromRgb(0x20, 0x70, 0x20));
+                default: return new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60)); // Unchanged
             }
-
-            if (status.StartsWith("replaced", StringComparison.Ordinal))
-            {
-                return new SolidColorBrush(Color.FromRgb(0xB0, 0x60, 0x00));
-            }
-
-            if (status.StartsWith("added", StringComparison.Ordinal))
-            {
-                return new SolidColorBrush(Color.FromRgb(0x20, 0x70, 0x20));
-            }
-
-            return new SolidColorBrush(Color.FromRgb(0x60, 0x60, 0x60));
         }
 
         // ── W5.4: source-HTML preview (R2-5: the rendered view is the MAIN display) ─────
@@ -4051,6 +4583,22 @@ namespace SlideCreater
             }
 
             return chunk != null && !string.IsNullOrEmpty(chunk.Id) ? chunk.Id : "(no code)";
+        }
+
+        /// <summary>
+        /// The row's display name: whole-file aux rows are identified by their FILE NAME — the file
+        /// IS the diff unit (reimport-multifile.plan.md D2/Q1), so the first line of its content is
+        /// a worse identity than the name itself. Element rows keep the first-line caption.
+        /// </summary>
+        static string RowTitle(ElementDiff entry)
+        {
+            ImportChunk chunk = entry != null ? entry.Chunk : null;
+            if (chunk != null && chunk.Type == "auxfile" && !string.IsNullOrEmpty(entry.FileName))
+            {
+                return entry.FileName;
+            }
+
+            return DeriveCaption(chunk);
         }
 
         static Brush BadgeBrush(ChunkClassification classification)

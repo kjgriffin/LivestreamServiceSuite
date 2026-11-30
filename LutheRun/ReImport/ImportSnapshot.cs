@@ -24,6 +24,14 @@ namespace LutheRun.ReImport
         /// <summary>Reserved <c>Project.ExtraMetadata</c> / zip key for the BASE text (exact generated text, verbatim).</summary>
         public const string ExtraMetadataKeyBase = "xtra/lsbimport-base.xenon";
 
+        /// <summary>
+        /// Reserved <c>Project.ExtraMetadata</c> / zip key PREFIX for aux-file BASE texts
+        /// (reimport-multifile.plan.md D4): one companion entry per aux file,
+        /// <c>xtra/lsbimport-aux/&lt;name&gt;</c>, the exact generated text of that file stored
+        /// verbatim — the same mechanism as <see cref="ExtraMetadataKeyBase"/> for the main target.
+        /// </summary>
+        public const string ExtraMetadataKeyAuxPrefix = "xtra/lsbimport-aux/";
+
         /// <summary>Current snapshot schema version.</summary>
         public const int CurrentFormatVersion = 1;
 
@@ -62,11 +70,30 @@ namespace LutheRun.ReImport
         public List<SnapshotRegion> Regions { get; set; } = new List<SnapshotRegion>();
 
         /// <summary>
-        /// The BASE-side text (contents of <see cref="ExtraMetadataKeyBase"/>). Not part of the JSON
-        /// schema — set by the reader when it pairs the two zip entries.
+        /// One entry per aux file — an <c>ExtraSourceFiles</c> entry the import generated (today:
+        /// panel definitions, e.g. <c>LSBImport-Panels.xenon</c>; reimport-multifile.plan.md D4).
+        /// Additive schema v2 field: old snapshots decode to an empty list and readers degrade per
+        /// D3 (no recorded BASE → USER_EDITED keep-default + note), so no version bump.
+        /// </summary>
+        public List<SnapshotAuxFile> AuxFiles { get; set; } = new List<SnapshotAuxFile>();
+
+        /// <summary>
+        /// The BASE-side text of the main target (contents of <see cref="ExtraMetadataKeyBase"/>).
+        /// Not part of the JSON schema — set by the reader when it pairs the two zip entries.
         /// </summary>
         [JsonIgnore]
         public string BaseText { get; set; } = "";
+
+        /// <summary>
+        /// The BASE-side texts of the aux files (contents of the
+        /// <see cref="ExtraMetadataKeyAuxPrefix"/>&lt;name&gt; companion entries), keyed by file name.
+        /// Not part of the JSON schema — populated by the reader when it pairs the companion
+        /// entries, mirroring <see cref="BaseText"/>. Empty for old snapshots (pre-aux-files) and
+        /// for files whose entry is missing or unreadable — the differ degrades per D3 in that case
+        /// (no recorded BASE → USER_EDITED keep-default + note). Never null.
+        /// </summary>
+        [JsonIgnore]
+        public Dictionary<string, string> AuxFileContents { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
     }
 
     /// <summary>JSON "sourceHtml" object.</summary>
@@ -146,5 +173,22 @@ namespace LutheRun.ReImport
         public int StartLine { get; set; }
         public int EndLine { get; set; }
         public string Sha256 { get; set; } = "";
+    }
+
+    /// <summary>
+    /// JSON "auxFiles[]" entry — the BASE-side index for one aux file (reimport-multifile.plan.md D4),
+    /// mirroring <see cref="SnapshotElementBaseChunk"/>: content identity of the whole-file BASE text.
+    /// The text itself lives in the companion <c>xtra/lsbimport-aux/&lt;name&gt;</c> entry, verbatim.
+    /// </summary>
+    public class SnapshotAuxFile
+    {
+        /// <summary>The aux file name (an <c>ExtraSourceFiles</c> key, e.g. "LSBImport-Panels.xenon").</summary>
+        public string Name { get; set; } = "";
+
+        /// <summary>Content identity of the BASE-side whole-file text (plan §6.2 hash rule).</summary>
+        public string Sha256 { get; set; } = "";
+
+        /// <summary>The line count of the BASE-side whole-file text.</summary>
+        public int LineCount { get; set; }
     }
 }

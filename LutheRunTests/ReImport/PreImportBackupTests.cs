@@ -410,6 +410,34 @@ namespace LutheRun.ReImport.Tests
             AssertAssetMatches(backup.Assets[0], proj.Assets[0]);
         }
 
+        [TestMethod]
+        public void Restore_AfterAuxKeyDeleted_ReturnsItByteIdentical()
+        {
+            // Phase C undo contract (reimport-multifile.plan.md D6): a multi-file apply may DELETE an
+            // aux file from ExtraSourceFiles; the captured backup's FULL extra-files snapshot must
+            // bring it back. The restore's Clear+refill semantics re-apply every captured key —
+            // including ones deleted after capture — so undo restores every affected file.
+            var proj = BuildProject();
+            const string AuxName = "LSBImport-Panels.xenon";
+            const string AuxText = "panel one\r\npanel two";
+            proj.ExtraSourceFiles[AuxName] = AuxText;
+
+            PreImportBackup backup = PreImportBackupCodec.Capture(proj, targetFile: null);
+
+            // The apply rewrites the main file and deletes the aux key.
+            proj.SourceCode = "NEW MAIN TEXT";
+            proj.ExtraSourceFiles.Remove(AuxName);
+
+            PreImportBackupRestoreResult result = PreImportBackupCodec.Restore(proj, backup);
+
+            Assert.IsTrue(result.Succeeded, "Errors: " + string.Join(" ; ", result.Errors));
+            Assert.AreEqual("OLD MAIN TEXT", proj.SourceCode, "the main file is restored to its pre-apply text");
+            Assert.IsTrue(proj.ExtraSourceFiles.ContainsKey(AuxName),
+                "the deleted aux key is back (Clear+refill restores every captured key)");
+            Assert.AreEqual(AuxText, proj.ExtraSourceFiles[AuxName],
+                "the restored aux text is byte-identical to the pre-apply state");
+        }
+
         #endregion
 
         #region json

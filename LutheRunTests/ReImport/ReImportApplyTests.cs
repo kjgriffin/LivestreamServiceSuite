@@ -743,5 +743,375 @@ namespace LutheRun.ReImport.Tests
         }
 
         #endregion
+
+        #region whole file set (reimport-multifile.plan.md D6) — multi-file apply, undo, cross-file gate, idempotence
+
+        const string SrcA = "a1b2c3d4e5f60718";
+
+        /// <summary>An element chunk span with realistic markers (<c>type</c>/<c>src</c>) — exactly as the generator emits it.</summary>
+        static string El(string id, string src, string type, string body)
+        {
+            return XenonMarkerWriter.WrapChunk(id, body, type, null, 0, false, src, null);
+        }
+
+        /// <summary>
+        /// The main file's text — the proven LordsPrayer element wrapped in provenance markers (the W0.1/W4.4
+        /// recipe: it compiles when the project carries the HCLogo-white asset). The apply gate COMPILES the
+        /// candidate, so every apply-level fixture must be real Xenon, not a bare word.
+        /// </summary>
+        static string MainText() => El("el-1", SrcA, "LSBElementLordsPrayer", JoinLines(LordsPrayerLines));
+
+        /// <summary>A minimal compilable panel file (the proven customdraw shape), versioned by its text line.</summary>
+        static string PanelFile(string label, string line) => JoinLines(new[]
+        {
+            "#scope(" + label + ")",
+            "{",
+            "    #customdraw",
+            "    {",
+            "        text(pretrim,trimat:`)=",
+            "        {",
+            "            `" + line,
+            "        }",
+            "    }",
+            "}",
+        });
+
+        /// <summary>
+        /// A minimal cross-file reference fixture: the main file calls a named script that is defined in an
+        /// aux file. Deleting the aux file leaves a dangling call — the compiler's Error-level "Failed to
+        /// resolved called script" diagnostic (SlideVariableSubstituter.cs:112), logged at Generate time,
+        /// AFTER the compile stage's success flag is computed (the same shape as the R9 Missing-Asset case).
+        /// </summary>
+        static string MainWithScriptCall() => JoinLines(new[]
+        {
+            "#scripted",
+            "{",
+            "    first=#callscript{scriptname(test-script)}",
+            "    #customdraw",
+            "    {",
+            "        text(pretrim,trimat:`)=",
+            "        {",
+            "            `Hello main",
+            "        }",
+            "    }",
+            "}",
+        });
+
+        /// <summary>The aux file that defines the named script the main file calls.</summary>
+        static string NamedScriptAux() => JoinLines(new[]
+        {
+            "#namedscript",
+            "{",
+            "    name=(test-script)",
+            "    script=#script",
+            "    {",
+            "        !forcerunonload;",
+            "    }",
+            "}",
+        });
+
+        /// <summary>Reads the project's snapshot through the real codec (asserting readability).</summary>
+        static ImportSnapshot ReadSnapshot(Project proj)
+        {
+            ImportSnapshot snapshot;
+            string error;
+            Assert.IsTrue(ImportSnapshotCodec.TryReadFromProject(proj, out snapshot, out error),
+                "the project must carry a readable snapshot. Error: " + error);
+            return snapshot;
+        }
+
+        /// <summary>Finds the report's element entry by chunk id (fails when absent).</summary>
+        static ElementDiff ById(ReImportDiffReport report, string id)
+        {
+            ElementDiff? e = report.Elements.FirstOrDefault(x => x != null && x.Chunk != null && x.Chunk.Id == id);
+            Assert.IsNotNull(e, "expected an entry for " + id);
+            return e!;
+        }
+
+        /// <summary>Finds the report's aux-file entry by file name (fails when absent).</summary>
+        static ElementDiff AuxEntry(ReImportDiffReport report, string name)
+        {
+            ElementDiff? e = report.Elements.FirstOrDefault(x => x != null && x.Chunk != null && x.Chunk.Id == "aux:" + name);
+            Assert.IsNotNull(e, "expected an aux entry for " + name);
+            return e!;
+        }
+
+        [TestMethod]
+        public async Task MultiFileApply_WritesChangedAux_DeletesDecided_SkipsUnchanged()
+        {
+            // D6 whole-file-set apply: main is UNCHANGED (skipped — its string reference is preserved),
+            // auxA is GENERATED_UPDATED (adopted by default → written), auxB is REMOVED (deleted). Only
+            // files whose outcome differs from CURRENT are written.
+            const string AuxA = "LSBImport-Panels-A.xenon";
+            const string AuxB = "LSBImport-Panels-B.xenon";
+
+            string mainText = MainText();
+            string auxAOld = PanelFile("Panel A", "panel a v1");
+            string auxANew = PanelFile("Panel A", "panel a v2");
+            string auxBOld = PanelFile("Panel B", "panel b v1");
+
+            var proj = new Project(false, false)
+            {
+                SourceCode = mainText,
+            };
+            proj.Assets.Add(StubLogo()); // the LordsPrayer element's HCLogo-white asset (the W0.1/W4.4 recipe)
+            proj.ExtraSourceFiles[AuxA] = auxAOld;
+            proj.ExtraSourceFiles[AuxB] = auxBOld;
+
+            // Seed the prior snapshot (the state an earlier import/merge left behind): BASE text + aux BASEs.
+            var prior = new ImportSnapshot { TargetFile = "main.xenon" };
+            prior.AuxFiles.Add(new SnapshotAuxFile { Name = AuxA, Sha256 = OptionsHasher.Sha256Hex(auxAOld), LineCount = 10 });
+            prior.AuxFiles.Add(new SnapshotAuxFile { Name = AuxB, Sha256 = OptionsHasher.Sha256Hex(auxBOld), LineCount = 10 });
+            ImportSnapshotCodec.WriteToProject(proj, prior, mainText,
+                new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld });
+
+            // The run: the new import regenerates the same main; auxA's panel definitions changed (adopt);
+            // auxB is no longer generated (delete).
+            var run = new ReImportResult
+            {
+                BaseText = mainText,
+                CurrentText = proj.SourceCode,
+                NewText = mainText,
+                BaseElements = XenonMarkerParser.Parse(mainText).Chunks,
+                NewElements = XenonMarkerParser.Parse(mainText).Chunks,
+                CurrentAuxFiles = new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld },
+                NewAuxFiles = new Dictionary<string, string> { [AuxA] = auxANew },
+            };
+
+            ReImportDiffReport report = ThreeWayChunkDiffer.Diff(run, ReadSnapshot(proj));
+
+            // Test setup: the differ classified main UNCHANGED, auxA GENERATED_UPDATED, auxB REMOVED.
+            Assert.AreEqual(ChunkClassification.UNCHANGED, ById(report, "el-1").Classification, "test setup");
+            Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, AuxEntry(report, AuxA).Classification, "test setup");
+            Assert.AreEqual(ChunkClassification.REMOVED, AuxEntry(report, AuxB).Classification, "test setup");
+
+            string mainBefore = proj.SourceCode;
+
+            ReImportApplyResult result = await ReImportApply.ApplyAsync(proj, report, "main.xenon", "2.1.0.6-Debug");
+
+            Assert.AreEqual(ReImportApplyStatus.Applied, result.Status, "the multi-file apply must succeed. Errors: " + Describe(result.Errors));
+            Assert.IsTrue(result.Succeeded);
+            Assert.HasCount(0, result.Errors, "Got: " + Describe(result.Errors));
+
+            // WriteBatch: one entry per written file (main + auxA), in Ordinal key order; auxB deleted.
+            CollectionAssert.AreEqual(new[] { AuxA, "main.xenon" },
+                result.WriteBatch.Files.Select(f => f.Target).ToArray(),
+                "one per-file result for each written file, Ordinal-sorted");
+
+            // Main: UNCHANGED → skipped (its existing string reference is preserved — the byte-exactness rail).
+            ProjectWriteResult mainEntry = result.Write;
+            Assert.IsNotNull(mainEntry, "result.Write carries the MAIN file's per-file entry (the single-file contract)");
+            Assert.AreEqual("main.xenon", mainEntry.Target);
+            Assert.IsTrue(mainEntry.SkippedUnchanged, "an unchanged main file is skipped, not written");
+            Assert.AreSame(mainBefore, proj.SourceCode, "the unchanged main file keeps its existing string reference");
+
+            // auxA: adopted → replaced in place with the new panel text.
+            ProjectWriteResult auxAEntry = result.WriteBatch.Files.Single(f => f.Target == AuxA);
+            Assert.IsFalse(auxAEntry.SkippedUnchanged, "a changed aux file is written");
+            Assert.AreEqual(auxAOld, auxAEntry.PreviousText, "the pre-write text is captured per file");
+            Assert.AreEqual(auxANew, proj.ExtraSourceFiles[AuxA], "the adopted panel file replaced the old one");
+
+            // auxB: REMOVED → deleted from ExtraSourceFiles.
+            CollectionAssert.Contains(result.WriteBatch.Deleted, AuxB, "the decided deletion is listed in Deleted");
+            Assert.IsFalse(proj.ExtraSourceFiles.ContainsKey(AuxB), "the REMOVED panel file is gone from ExtraSourceFiles");
+
+            // The post-merge snapshot rebaselines: auxA's applied text is the new BASE; auxB is out.
+            ImportSnapshot s = ReadSnapshot(proj);
+            Assert.AreEqual(auxANew, s.AuxFileContents[AuxA], "the applied aux text is recorded as its new BASE");
+            Assert.IsFalse(s.AuxFileContents.ContainsKey(AuxB), "a deleted file leaves no recorded BASE");
+        }
+
+        [TestMethod]
+        public async Task MultiFileApply_Undo_RestoresEveryAffectedFile_IncludingDeletedAux()
+        {
+            // D6 undo: the captured backup (the full ExtraSourceFiles snapshot) restores every affected
+            // file — including aux files that were deleted by the apply.
+            const string AuxA = "LSBImport-Panels-A.xenon";
+            const string AuxB = "LSBImport-Panels-B.xenon";
+
+            string mainText = MainText();
+            string auxAOld = PanelFile("Panel A", "panel a v1");
+            string auxANew = PanelFile("Panel A", "panel a v2");
+            string auxBOld = PanelFile("Panel B", "panel b v1");
+
+            var proj = new Project(false, false) { SourceCode = mainText };
+            proj.Assets.Add(StubLogo()); // the LordsPrayer element's HCLogo-white asset (the W0.1/W4.4 recipe)
+            proj.ExtraSourceFiles[AuxA] = auxAOld;
+            proj.ExtraSourceFiles[AuxB] = auxBOld;
+
+            // Seed the prior snapshot so the differ has a BASE side for both panel files.
+            var prior = new ImportSnapshot { TargetFile = "main.xenon" };
+            prior.AuxFiles.Add(new SnapshotAuxFile { Name = AuxA, Sha256 = OptionsHasher.Sha256Hex(auxAOld), LineCount = 10 });
+            prior.AuxFiles.Add(new SnapshotAuxFile { Name = AuxB, Sha256 = OptionsHasher.Sha256Hex(auxBOld), LineCount = 10 });
+            ImportSnapshotCodec.WriteToProject(proj, prior, mainText,
+                new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld });
+
+            var run = new ReImportResult
+            {
+                BaseText = mainText,
+                CurrentText = proj.SourceCode,
+                NewText = mainText,
+                BaseElements = XenonMarkerParser.Parse(mainText).Chunks,
+                NewElements = XenonMarkerParser.Parse(mainText).Chunks,
+                CurrentAuxFiles = new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld },
+                NewAuxFiles = new Dictionary<string, string> { [AuxA] = auxANew },
+            };
+
+            ReImportDiffReport report = ThreeWayChunkDiffer.Diff(run, ReadSnapshot(proj));
+
+            string mainBefore = proj.SourceCode;
+
+            ReImportApplyResult result = await ReImportApply.ApplyAsync(proj, report, "main.xenon", "2.1.0.6-Debug");
+            Assert.AreEqual(ReImportApplyStatus.Applied, result.Status, "Errors: " + Describe(result.Errors));
+            Assert.IsFalse(proj.ExtraSourceFiles.ContainsKey(AuxB), "test setup: the apply deleted auxB");
+
+            // Undo via the captured backup (the glue's RestorePreImportState path).
+            PreImportBackupRestoreResult restore = PreImportBackupCodec.Restore(proj, result.Backup);
+
+            Assert.IsTrue(restore.Succeeded, "Errors: " + string.Join(" ; ", restore.Errors));
+            Assert.AreSame(mainBefore, proj.SourceCode, "the main file is back to its pre-apply text (same reference)");
+            Assert.AreEqual(auxAOld, proj.ExtraSourceFiles[AuxA], "the rewritten aux file is restored byte-identical");
+            Assert.AreEqual(auxBOld, proj.ExtraSourceFiles[AuxB], "the DELETED aux key is restored (Clear+refill restores every captured key)");
+        }
+
+        [TestMethod]
+        public async Task GateBlocks_PanelDeletion_StillReferencedByMain_NoWrite()
+        {
+            // D6 cross-file consistency at the apply level: main calls a named script defined in an aux
+            // file, and the report decides to delete that aux file (REMOVED → default delete). The gate
+            // compiles the exact post-write state (aux removed) and blocks — no partial write, backup
+            // retained (R9).
+            const string AuxName = "LSBImport-Panels.xenon";
+
+            var proj = new Project(false, false)
+            {
+                SourceCode = MainWithScriptCall(),
+            };
+            proj.ExtraSourceFiles[AuxName] = NamedScriptAux();
+
+            // Seed the prior snapshot: the panel file was generated by the last import.
+            ImportSnapshotCodec.WriteToProject(proj, new ImportSnapshot { TargetFile = "main.xenon" },
+                proj.SourceCode, new Dictionary<string, string> { [AuxName] = NamedScriptAux() });
+
+            // The run: same main; this run no longer generates the panel file → REMOVED (delete by default).
+            var run = new ReImportResult
+            {
+                BaseText = proj.SourceCode,
+                CurrentText = proj.SourceCode,
+                NewText = proj.SourceCode,
+                BaseElements = XenonMarkerParser.Parse(proj.SourceCode).Chunks,
+                NewElements = XenonMarkerParser.Parse(proj.SourceCode).Chunks,
+                CurrentAuxFiles = new Dictionary<string, string> { [AuxName] = NamedScriptAux() },
+            };
+
+            ReImportDiffReport report = ThreeWayChunkDiffer.Diff(run, ReadSnapshot(proj));
+            Assert.AreEqual(ChunkClassification.REMOVED, AuxEntry(report, AuxName).Classification,
+                "test setup: no NEW side → REMOVED (delete by default)");
+
+            ReImportApplyResult result = await ReImportApply.ApplyAsync(proj, report, "main.xenon", "2.1.0.6-Debug");
+
+            Assert.AreEqual(ReImportApplyStatus.AbortedCompileGate, result.Status,
+                "deleting a panel file that main still references must block the apply. Errors: " + Describe(result.Errors));
+            Assert.IsFalse(result.Succeeded);
+
+            CompileGateMessage unresolved = FindGateMessage(result.Gate.Blocking, "Failed to resolved called script");
+            Assert.AreEqual("Error", unresolved.Level, "the dangling call is an Error-level diagnostic");
+            string line = FindErrorLine(result.Errors, "Failed to resolved called script");
+            Assert.Contains("test-script", line, "the error line carries the verbatim diagnostic. Got: " + line);
+
+            // R9: no partial write — nothing was written and the backup is the rollback path.
+            Assert.IsNull(result.Write, "the write step never ran (gate before write)");
+            Assert.IsTrue(proj.ExtraSourceFiles.ContainsKey(AuxName), "no partial write — the aux file is still in the project");
+            Assert.IsNotNull(result.Backup, "the captured backup is the rollback path (R9)");
+        }
+
+        [TestMethod]
+        public async Task Idempotence_ApplyThenReRun_ZeroDeltas()
+        {
+            // D6 idempotence: apply a multi-file merge (aux GENERATED_UPDATED adopted), then re-run the
+            // pipeline against the post-merge state with an identical new import — zero changed elements,
+            // zero changed aux files; nothing is written (every file skipped as unchanged).
+            const string AuxName = "LSBImport-Panels.xenon";
+
+            string mainText = MainText();
+            string auxOld = PanelFile("Panel A", "panel v1");
+            string auxNew = PanelFile("Panel A", "panel v2");
+
+            var proj = new Project(false, false) { SourceCode = mainText };
+            proj.Assets.Add(StubLogo()); // the LordsPrayer element's HCLogo-white asset (the W0.1/W4.4 recipe)
+            proj.ExtraSourceFiles[AuxName] = auxOld;
+
+            // Seed the prior snapshot (the state an earlier import left behind).
+            ImportSnapshotCodec.WriteToProject(proj, new ImportSnapshot { TargetFile = "main.xenon" },
+                mainText, new Dictionary<string, string> { [AuxName] = auxOld });
+
+            // Run 1: the new import regenerates the same main; the panel definitions changed →
+            // GENERATED_UPDATED (adopt by default).
+            var run1 = new ReImportResult
+            {
+                BaseText = mainText,
+                CurrentText = proj.SourceCode,
+                NewText = mainText,
+                BaseElements = XenonMarkerParser.Parse(mainText).Chunks,
+                NewElements = XenonMarkerParser.Parse(mainText).Chunks,
+                CurrentAuxFiles = new Dictionary<string, string> { [AuxName] = auxOld },
+                NewAuxFiles = new Dictionary<string, string> { [AuxName] = auxNew },
+            };
+
+            ReImportDiffReport report1 = ThreeWayChunkDiffer.Diff(run1, ReadSnapshot(proj));
+            Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, AuxEntry(report1, AuxName).Classification, "test setup");
+
+            ReImportApplyResult r1 = await ReImportApply.ApplyAsync(proj, report1, "main.xenon", "2.1.0.6-Debug");
+            Assert.AreEqual(ReImportApplyStatus.Applied, r1.Status, "run 1 must apply. Errors: " + Describe(r1.Errors));
+
+            string mainAfterRun1 = proj.SourceCode;
+            Assert.AreSame(mainText, proj.SourceCode, "the unchanged main file was skipped (reference preserved)");
+            Assert.AreEqual(auxNew, proj.ExtraSourceFiles[AuxName], "run 1 adopted the new panel text");
+
+            // The post-merge snapshot rebaselines: the applied aux text is now the recorded BASE.
+            ImportSnapshot snapAfter = ReadSnapshot(proj);
+            Assert.AreEqual(auxNew, snapAfter.AuxFileContents[AuxName],
+                "the post-merge snapshot records the applied aux text as the new BASE");
+
+            // Run 2: an identical new import against the post-merge state → everything UNCHANGED.
+            var run2 = new ReImportResult
+            {
+                BaseText = mainText,
+                CurrentText = proj.SourceCode,
+                NewText = mainText,
+                BaseElements = XenonMarkerParser.Parse(mainText).Chunks,
+                NewElements = XenonMarkerParser.Parse(mainText).Chunks,
+                CurrentAuxFiles = new Dictionary<string, string> { [AuxName] = auxNew },
+                NewAuxFiles = new Dictionary<string, string> { [AuxName] = auxNew },
+            };
+
+            ReImportDiffReport report2 = ThreeWayChunkDiffer.Diff(run2, snapAfter);
+            Assert.IsTrue(report2.Elements.All(e => e != null && e.Classification == ChunkClassification.UNCHANGED),
+                "run 2 sees zero changed elements and zero changed aux files. Got: " +
+                string.Join(" ; ", report2.Elements.Where(e => e != null).Select(e => (e.Chunk?.Id ?? "?") + "=" + e.Classification)));
+
+            string mainBeforeRun2 = proj.SourceCode;
+            string auxBeforeRun2 = proj.ExtraSourceFiles[AuxName];
+
+            ReImportApplyResult r2 = await ReImportApply.ApplyAsync(proj, report2, "main.xenon", "2.1.0.6-Debug");
+            Assert.AreEqual(ReImportApplyStatus.Applied, r2.Status, "run 2 must apply (a no-op). Errors: " + Describe(r2.Errors));
+
+            // Zero writes: every file skipped as unchanged (references preserved), nothing deleted.
+            CollectionAssert.AreEqual(new[] { AuxName, "main.xenon" },
+                r2.WriteBatch.Files.Select(f => f.Target).ToArray(),
+                "run 2 carries one per-file result for each file");
+            Assert.IsTrue(r2.WriteBatch.Files.All(f => f.SkippedUnchanged),
+                "run 2 wrote nothing — every file is already in its post-write state");
+            Assert.HasCount(0, r2.WriteBatch.Deleted, "nothing was deleted in run 2");
+            Assert.AreSame(mainBeforeRun2, proj.SourceCode, "the main file's reference is untouched by run 2");
+            Assert.AreSame(auxBeforeRun2, proj.ExtraSourceFiles[AuxName], "the aux file's reference is untouched by run 2");
+
+            // The rebaseline is stable: the snapshot still records the same BASE.
+            ImportSnapshot snapFinal = ReadSnapshot(proj);
+            Assert.AreEqual(mainAfterRun1, snapFinal.BaseText, "the main BASE text is unchanged by run 2");
+            Assert.AreEqual(auxNew, snapFinal.AuxFileContents[AuxName], "the aux BASE text is unchanged by run 2");
+        }
+
+        #endregion
     }
 }

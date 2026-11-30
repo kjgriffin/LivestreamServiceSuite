@@ -6,6 +6,8 @@ using System.Text;
 using System.Threading.Tasks;
 
 using CommonVersionInfo;
+using LutheRun.Parsers;
+using LutheRun.Parsers.DataModel;
 using LutheRun.ReImport;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -575,6 +577,226 @@ namespace LutheRun.ReImport.Tests
                     Directory.Delete(dir, true);
                 }
             }
+        }
+
+        #endregion
+
+        #region aux files (reimport-multifile.plan.md D4)
+
+        /// <summary>
+        /// BASE-side texts for two aux files — CRLF line endings, quotes and non-ASCII: all must
+        /// survive the base64 round-trip exactly.
+        /// </summary>
+        static Dictionary<string, string> MakeSampleAuxContents()
+        {
+            return new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["LSBImport-Panels.xenon"] = "#define PANEL_A\r\n#var(\"panel.Title\", \"Panels\")\r\n/// user edit: Café ☕",
+                ["LSBImport-Extras.xenon"] = "/// extra panel definitions",
+            };
+        }
+
+        /// <summary>One aux index entry for the given text (plan §6.2 hash rule + the builder's line-count convention).</summary>
+        static SnapshotAuxFile MakeSampleAuxIndex(string name, string text)
+        {
+            int lines = 0;
+            if (!string.IsNullOrEmpty(text))
+            {
+                lines = 1;
+                foreach (char c in text)
+                {
+                    if (c == '\n')
+                    {
+                        lines++;
+                    }
+                }
+            }
+
+            return new SnapshotAuxFile
+            {
+                Name = name,
+                Sha256 = OptionsHasher.Sha256Hex(text ?? ""),
+                LineCount = lines,
+            };
+        }
+
+        [TestMethod]
+        public void Encode_WithAuxFiles_WritesOneCompanionEntryPerFile()
+        {
+            // reimport-multifile.plan.md D4: one xtra/lsbimport-aux/<name> companion entry per aux file,
+            // the BASE text verbatim (base64-encoded like everything else). A null value encodes as "".
+            Dictionary<string, string> aux = MakeSampleAuxContents();
+            aux["LSBImport-Empty.xenon"] = null;
+
+            Dictionary<string, string> entries = ImportSnapshotCodec.Encode(MakeSampleSnapshot(), MakeSampleBaseText(), aux);
+
+            Assert.IsTrue(entries.ContainsKey(ImportSnapshot.ExtraMetadataKeyJson));
+            Assert.IsTrue(entries.ContainsKey(ImportSnapshot.ExtraMetadataKeyBase));
+            foreach (var kv in aux)
+            {
+                string key = ImportSnapshot.ExtraMetadataKeyAuxPrefix + kv.Key;
+                Assert.IsTrue(entries.ContainsKey(key), $"missing companion entry for {kv.Key}");
+                string decoded = Encoding.UTF8.GetString(Convert.FromBase64String(entries[key]));
+                Assert.AreEqual(kv.Value ?? "", decoded, $"{kv.Key}: the aux BASE text must round-trip verbatim");
+            }
+        }
+
+        [TestMethod]
+        public void WriteToProject_ThenReadFromProject_RoundTrips_AuxFilesByteStable()
+        {
+            // Phase A acceptance: a snapshot with N aux files round-trips byte-stably — the companion
+            // entries land alongside the two reserved keys, the reader pairs them into AuxFileContents,
+            // and the serialized JSON is identical across the round trip.
+            ImportSnapshot sample = MakeSampleSnapshot();
+            Dictionary<string, string> aux = MakeSampleAuxContents();
+            foreach (var kv in aux)
+            {
+                sample.AuxFiles.Add(MakeSampleAuxIndex(kv.Key, kv.Value));
+            }
+
+            Project proj = new Project(false, false);
+            ImportSnapshotCodec.WriteToProject(proj, sample, MakeSampleBaseText(), aux);
+
+            Assert.HasCount(2 + aux.Count, proj.ExtraMetadata, "two reserved keys + one companion entry per aux file");
+
+            ImportSnapshot back = ImportSnapshotCodec.ReadFromProject(proj);
+
+            // The reader pairs every companion entry into AuxFileContents (mirroring BaseText).
+            CollectionAssert.AreEqual(aux.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList(), back.AuxFileContents.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList());
+            foreach (var kv in aux)
+            {
+                Assert.AreEqual(kv.Value, back.AuxFileContents[kv.Key], $"{kv.Key}: verbatim round-trip");
+            }
+
+            // The index round-trips…
+            CollectionAssert.AreEqual(sample.AuxFiles.Select(a => a.Name).ToList(), back.AuxFiles.Select(a => a.Name).ToList());
+            for (int i = 0; i < sample.AuxFiles.Count; i++)
+            {
+                Assert.AreEqual(sample.AuxFiles[i].Sha256, back.AuxFiles[i].Sha256);
+                Assert.AreEqual(sample.AuxFiles[i].LineCount, back.AuxFiles[i].LineCount);
+            }
+
+            // …and the serialized JSON is byte-stable across the round trip.
+            Assert.AreEqual(ImportSnapshotCodec.Serialize(sample), ImportSnapshotCodec.Serialize(back));
+        }
+
+        [TestMethod]
+        public void Decode_OldV1Snapshot_NoAuxEntries_DecodesEmptySet()
+        {
+            // Phase A acceptance: a v1-era snapshot (no "auxFiles" property, no companion entries)
+            // decodes to an empty aux set without error — additive schema, no version bump.
+            string json = "{\"$schema\":\"lsbimport/1\",\"formatVersion\":1,\"targetFile\":\"LSBImport.xenon\"}";
+            var entries = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [ImportSnapshot.ExtraMetadataKeyJson] = Convert.ToBase64String(Encoding.UTF8.GetBytes(json)),
+                [ImportSnapshot.ExtraMetadataKeyBase] = Convert.ToBase64String(Encoding.UTF8.GetBytes("/// base text")),
+            };
+
+            ImportSnapshot back = ImportSnapshotCodec.Decode(entries);
+
+            Assert.IsNotNull(back.AuxFiles, "the aux index must decode to an empty list, not null");
+            Assert.HasCount(0, back.AuxFiles);
+            Assert.HasCount(0, back.AuxFileContents);
+        }
+
+        [TestMethod]
+        public void Decode_CorruptAuxEntry_SkippedNotRefused()
+        {
+            // A corrupt companion entry degrades that file (D3: no recorded BASE → USER_EDITED
+            // keep-current + note) instead of refusing the whole snapshot — re-import stays available.
+            var entries = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [ImportSnapshot.ExtraMetadataKeyJson] = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"$schema\":\"lsbimport/1\",\"formatVersion\":1}")),
+                [ImportSnapshot.ExtraMetadataKeyBase] = Convert.ToBase64String(Encoding.UTF8.GetBytes("/// base text")),
+                [ImportSnapshot.ExtraMetadataKeyAuxPrefix + "good.xenon"] = Convert.ToBase64String(Encoding.UTF8.GetBytes("panel text")),
+                [ImportSnapshot.ExtraMetadataKeyAuxPrefix + "corrupt.xenon"] = "!!!not-base64!!!",
+            };
+
+            ImportSnapshot back = ImportSnapshotCodec.Decode(entries);
+
+            Assert.HasCount(1, back.AuxFileContents, "the corrupt entry is skipped, the good one survives");
+            Assert.AreEqual("panel text", back.AuxFileContents["good.xenon"]);
+        }
+
+        [TestMethod]
+        public void WriteToProject_RemovesStaleAuxKeys_PreservesForeignXtra()
+        {
+            // The caller's aux set is authoritative: a companion entry from a prior import that is not in
+            // the new set must not leave a stale BASE behind (the next re-import would diff against a
+            // file this import did not generate). Other namespaced xtra/* keys stay untouched.
+            Project proj = new Project(false, false);
+            proj.ExtraMetadata[ImportSnapshot.ExtraMetadataKeyAuxPrefix + "stale-panels.xenon"] = Convert.ToBase64String(Encoding.UTF8.GetBytes("old"));
+            proj.ExtraMetadata["xtra/other-consumer.json"] = Convert.ToBase64String(Encoding.UTF8.GetBytes("hello"));
+
+            ImportSnapshotCodec.WriteToProject(proj, MakeSampleSnapshot(), MakeSampleBaseText(), MakeSampleAuxContents());
+
+            Assert.IsFalse(proj.ExtraMetadata.ContainsKey(ImportSnapshot.ExtraMetadataKeyAuxPrefix + "stale-panels.xenon"), "the stale aux entry must be removed");
+            Assert.IsTrue(proj.ExtraMetadata.ContainsKey(ImportSnapshot.ExtraMetadataKeyAuxPrefix + "LSBImport-Panels.xenon"));
+            Assert.AreEqual("hello", Encoding.UTF8.GetString(Convert.FromBase64String(proj.ExtraMetadata["xtra/other-consumer.json"])));
+        }
+
+        [TestMethod]
+        public void WriteToProject_NullAuxSet_RemovesStaleEntries()
+        {
+            // A single-file re-import (no aux files) clears the prior import's companion entries —
+            // the 3-arg write path is the no-aux case, not a "keep what was there" case.
+            Project proj = new Project(false, false);
+            proj.ExtraMetadata[ImportSnapshot.ExtraMetadataKeyAuxPrefix + "stale-panels.xenon"] = Convert.ToBase64String(Encoding.UTF8.GetBytes("old"));
+
+            ImportSnapshotCodec.WriteToProject(proj, MakeSampleSnapshot(), MakeSampleBaseText());
+
+            Assert.IsFalse(proj.ExtraMetadata.ContainsKey(ImportSnapshot.ExtraMetadataKeyAuxPrefix + "stale-panels.xenon"));
+        }
+
+        [TestMethod]
+        public void Build_WithAuxFileContents_PopulatesSortedIndex()
+        {
+            // reimport-multifile.plan.md D4: one index entry per aux file — whole-file identity
+            // (sha256 + line count), sorted by name for deterministic JSON regardless of the caller's
+            // dictionary order. A null text is indexed as the empty string.
+            Dictionary<string, string> aux = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["b-panels.xenon"] = "line1\r\nline2",
+                ["a-extras.xenon"] = "only line",
+                ["c-empty.xenon"] = null,
+            };
+
+            ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
+                new List<ParsedLSBElement>(),
+                MakeSampleBaseText(),
+                OptionsSnapshot.Capture(new LSBImportOptions()),
+                "service.html",
+                new string('a', 64),
+                123,
+                "LSBImport.xenon",
+                "2.1.0.6-Debug",
+                null,
+                aux);
+
+            CollectionAssert.AreEqual(new List<string> { "a-extras.xenon", "b-panels.xenon", "c-empty.xenon" }, snapshot.AuxFiles.Select(a => a.Name).ToList());
+            Assert.AreEqual(OptionsHasher.Sha256Hex("only line"), snapshot.AuxFiles[0].Sha256);
+            Assert.AreEqual(1, snapshot.AuxFiles[0].LineCount);
+            Assert.AreEqual(OptionsHasher.Sha256Hex("line1\r\nline2"), snapshot.AuxFiles[1].Sha256);
+            Assert.AreEqual(2, snapshot.AuxFiles[1].LineCount);
+            Assert.AreEqual(OptionsHasher.Sha256Hex(""), snapshot.AuxFiles[2].Sha256, "a null text is indexed as the empty string");
+            Assert.AreEqual(0, snapshot.AuxFiles[2].LineCount);
+        }
+
+        [TestMethod]
+        public void Build_WithoutAuxFileContents_EmptyIndex()
+        {
+            // Existing callers (no aux parameter) are unchanged: no index entries.
+            ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
+                new List<ParsedLSBElement>(),
+                MakeSampleBaseText(),
+                OptionsSnapshot.Capture(new LSBImportOptions()),
+                "service.html",
+                new string('a', 64),
+                123,
+                "LSBImport.xenon",
+                "2.1.0.6-Debug");
+
+            Assert.HasCount(0, snapshot.AuxFiles);
         }
 
         #endregion

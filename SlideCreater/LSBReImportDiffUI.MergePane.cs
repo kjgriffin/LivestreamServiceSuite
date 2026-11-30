@@ -218,6 +218,33 @@ namespace SlideCreater
         }
 
         /// <summary>
+        /// The line's display text with only its final terminator removed — the stored/provenance
+        /// text keeps terminators (D10 byte-exactness), but a TextBox/TextBlock renders a trailing
+        /// newline as an extra empty line, which doubled every row's height. Internal newlines
+        /// (multi-line edits) are kept. <see cref="CommitMergeLineEdit"/> re-terminates every visual
+        /// line on commit, so the round-trip stays byte-exact.
+        /// </summary>
+        private static string DisplayLineText(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return "";
+            }
+
+            if (text.EndsWith("\r\n", StringComparison.Ordinal))
+            {
+                return text.Substring(0, text.Length - 2);
+            }
+
+            if (text.EndsWith("\n", StringComparison.Ordinal))
+            {
+                return text.Substring(0, text.Length - 1);
+            }
+
+            return text;
+        }
+
+        /// <summary>
         /// One merge-pane line: [product number | origin tag | text]. Decidable classes get a live
         /// multi-line TextBox (D12) on every row; the other classes render read-only. Dropped lines
         /// are struck-through ghosts with no product number ("·").
@@ -253,10 +280,15 @@ namespace SlideCreater
                     bg = MergeCtxBg; tagText = ""; tagColor = Colors.Black; break;
             }
 
+            // The stored/provenance text keeps its terminator (D10 byte-exactness); display it
+            // WITHOUT one — a trailing newline renders as an extra empty line and doubled every
+            // row's height. Internal newlines (multi-line edits) are kept.
+            string display = DisplayLineText(ml.Text);
+
             var cell = new Border
             {
                 Background = new SolidColorBrush(bg),
-                Margin = new Thickness(0, 1, 0, 1),
+                Margin = new Thickness(0, 0.5, 0, 0.5), // the diff pane's cell rhythm (ThreeWay.cs Margin(0.5))
             };
             if (!struck && ml.Kind != MergeLineKind.Ctx)
             {
@@ -305,13 +337,13 @@ namespace SlideCreater
                 box = new TextBox
                 {
                     AcceptsReturn = true,
-                    Text = ml.Text,
+                    Text = display, // no final terminator — it would render as a phantom empty line
                     FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                    FontSize = 12,
+                    FontSize = 11, // the diff pane's Consolas 11 (ThreeWay.cs MakeCell)
                     Foreground = new SolidColorBrush(struck ? MergeDroppedFg : MergeTextFg),
                     Background = Brushes.Transparent,
                     BorderThickness = new Thickness(0),
-                    Padding = new Thickness(2, 1, 8, 1),
+                    Padding = new Thickness(2, 0, 8, 0),
                     TextWrapping = TextWrapping.Wrap,
                     VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
                 };
@@ -339,12 +371,12 @@ namespace SlideCreater
             {
                 var txt = new TextBlock
                 {
-                    Text = ml.Text,
+                    Text = display, // no final terminator — it would render as a phantom empty line
                     FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                    FontSize = 12,
+                    FontSize = 11, // the diff pane's Consolas 11 (ThreeWay.cs MakeCell)
                     Foreground = new SolidColorBrush(struck ? MergeDroppedFg : MergeTextFg),
                     TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(2, 1, 8, 1),
+                    Margin = new Thickness(2, 0, 8, 0),
                 };
                 if (struck)
                 {
@@ -485,11 +517,13 @@ namespace SlideCreater
 
         /// <summary>
         /// D12: commits the live edit of aligned row <paramref name="row"/> into
-        /// <see cref="ElementUiState.HunkLineEdits"/> — the stored text preserves the original line's
-        /// trailing terminator (user newlines are normalized to it and appended at end when present;
-        /// empty input keeps a blank line) — then restyles THIS line in place to gold ✎ (style props +
-        /// sibling tag only, so the caret stays where it is) and patches the badge + element status
-        /// live. No rebuild: every other line keeps its styling and text.
+        /// <see cref="ElementUiState.HunkLineEdits"/> — the stored text preserves terminators per D10:
+        /// user newlines are normalized to the original line's terminator, which is appended after
+        /// EVERY visual line (the display box carries no final terminator — see
+        /// <see cref="DisplayLineText"/> — so the last line the user sees is its own line and gets one
+        /// too; empty input keeps a blank line) — then restyles THIS line in place to gold ✎ (style
+        /// props + sibling tag only, so the caret stays where it is) and patches the badge + element
+        /// status live. No rebuild: every other line keeps its styling and text.
         /// </summary>
         private void CommitMergeLineEdit(ElementDiff entry, ElementUiState s, int row)
         {
@@ -507,21 +541,20 @@ namespace SlideCreater
                 return;
             }
 
-            // The original line's trailing terminator — the stored edit keeps it, so a composed
-            // product stays byte-exact against the side it came from.
+            // The original line's trailing terminator — the stored edit keeps terminators, so a
+            // composed product stays byte-exact against the side it came from.
             string firstPresent = MergeProductComposer.FirstPresent(rows[row]);
             string term = firstPresent.EndsWith("\r\n", StringComparison.Ordinal) ? "\r\n"
                 : firstPresent.EndsWith("\n", StringComparison.Ordinal) ? "\n" : "";
 
-            // Normalize every user newline to that terminator; append it at end when present.
+            // Normalize every user newline to that terminator, then terminate EVERY visual line —
+            // the display box carries no final terminator (AppendMergeLine strips it), so a plain
+            // single-line edit still ends up terminated in storage. Empty input keeps a blank line.
             string norm = text.Replace("\r\n", "\n").Replace("\r", "\n");
             if (term.Length > 0)
             {
                 norm = norm.Replace("\n", term);
-                if (!norm.EndsWith(term, StringComparison.Ordinal))
-                {
-                    norm += term; // the line keeps its terminator even when the text ends mid-line
-                }
+                norm += term; // every visual line — including the last one — keeps its terminator
             }
 
             s.HunkLineEdits[row] = norm;

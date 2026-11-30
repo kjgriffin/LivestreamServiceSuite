@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 
@@ -19,6 +20,28 @@ namespace LutheRun.ReImport
 
         /// <summary>THEIRS: the new pipeline run's text (with provenance markers).</summary>
         public string NewText { get; set; } = "";
+
+        /// <summary>
+        /// THEIRS-side aux files — the new pipeline run's generated texts, keyed by file name
+        /// (an <c>ExtraSourceFiles</c> key, e.g. "LSBImport-Panels.xenon"; reimport-multifile.plan.md D5).
+        /// Empty when the run produces none (single-file project, or panels disabled/fetch failed).
+        /// </summary>
+        public Dictionary<string, string> NewAuxFiles { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// OURS-side aux files — the current project texts of the aux files, keyed by file name
+        /// (reimport-multifile.plan.md D5). Caller-supplied: the engine is project-blind and never
+        /// reads the project itself; the SlideCreater glue passes them exactly like it passes
+        /// <see cref="CurrentText"/>. Empty when the caller supplies none.
+        /// </summary>
+        public Dictionary<string, string> CurrentAuxFiles { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Non-fatal notes from the pipeline run (reimport-multifile.plan.md D5) — e.g. "online panel
+        /// fetch failed" when online mode was requested but no aux files landed. Never an error: the
+        /// run still succeeds and the diff proceeds; these explain REMOVED aux rows in the UI.
+        /// </summary>
+        public List<string> Warnings { get; set; } = new List<string>();
 
         /// <summary>BASE-side chunks, in document order (from the snapshot index + markers in the base text).</summary>
         public List<ImportChunk> BaseElements { get; set; } = new List<ImportChunk>();

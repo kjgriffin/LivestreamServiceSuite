@@ -648,6 +648,276 @@ namespace LutheRun.ReImport.Tests
 
         #endregion
 
+        #region aux-file entries (reimport-multifile.plan.md D6)
+
+        const string AuxName = "LSBImport-Panels.xenon";
+
+        /// <summary>
+        /// Runs the real differ over three main texts PLUS whole-file aux texts
+        /// (reimport-multifile.plan.md D2/D3): the BASE-side aux texts ride in the snapshot's
+        /// <c>AuxFileContents</c>, exactly as production pairs them from the project. The report's
+        /// aux entries are then materialized by the merge per D6.1.
+        /// </summary>
+        static ReImportDiffReport DiffWithAux(
+            string baseText,
+            string currentText,
+            string newText,
+            Dictionary<string, string>? baseAux,
+            Dictionary<string, string>? curAux,
+            Dictionary<string, string>? newAux)
+        {
+            var r = Sides(baseText, currentText, newText);
+            if (curAux != null)
+            {
+                foreach (KeyValuePair<string, string> kv in curAux)
+                {
+                    r.CurrentAuxFiles[kv.Key] = kv.Value;
+                }
+            }
+
+            if (newAux != null)
+            {
+                foreach (KeyValuePair<string, string> kv in newAux)
+                {
+                    r.NewAuxFiles[kv.Key] = kv.Value;
+                }
+            }
+
+            var snap = new ImportSnapshot { TargetFile = "main.xenon" };
+            if (baseAux != null)
+            {
+                foreach (KeyValuePair<string, string> kv in baseAux)
+                {
+                    snap.AuxFileContents[kv.Key] = kv.Value;
+                }
+            }
+
+            return ThreeWayChunkDiffer.Diff(r, snap);
+        }
+
+        static ElementDiff AuxEntry(ReImportDiffReport report, string name)
+        {
+            ElementDiff? e = report.Elements.FirstOrDefault(x => x != null && x.Chunk != null && x.Chunk.Id == "aux:" + name);
+            Assert.IsNotNull(e, "expected an aux entry for " + name);
+            return e!;
+        }
+
+        [TestMethod]
+        public void Aux_Unchanged_Default_Materializes_CurrentText_IntoMergedFiles()
+        {
+            // All three sides identical: the file is in its post-write state already — the merge
+            // records it (the apply flow's skip-if-unchanged then leaves it untouched).
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(
+                main, main, main,
+                new Dictionary<string, string> { [AuxName] = "p1\np2" },
+                new Dictionary<string, string> { [AuxName] = "p1\np2" },
+                new Dictionary<string, string> { [AuxName] = "p1\np2" });
+
+            Assert.AreEqual(ChunkClassification.UNCHANGED, AuxEntry(report, AuxName).Classification, "test setup");
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.AreEqual(main, m.MergedText, "the main text is the identity (unchanged project)");
+            Assert.AreEqual("p1\np2", m.MergedFiles[AuxName], "an UNCHANGED aux file materializes its current text");
+            Assert.HasCount(0, m.DeletedFiles, "nothing was deleted");
+        }
+
+        [TestMethod]
+        public void Aux_GeneratedUpdated_DefaultAdopt_MaterializesNewText()
+        {
+            // O == B != T: online panel drift / option change → adopt NEW by default (D3).
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(
+                main, main, main,
+                new Dictionary<string, string> { [AuxName] = "p1" },
+                new Dictionary<string, string> { [AuxName] = "p1" },
+                new Dictionary<string, string> { [AuxName] = "p1 (new)" });
+
+            Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, AuxEntry(report, AuxName).Classification, "test setup");
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.AreEqual("p1 (new)", m.MergedFiles[AuxName], "the default adopt materializes the NEW file text verbatim");
+            Assert.HasCount(0, m.DeletedFiles);
+        }
+
+        [TestMethod]
+        public void Aux_UserEdited_DefaultKeep_MaterializesCurrentText()
+        {
+            // O != B, T == B: THE REPORTED CASE — the user edited the panel file, generation
+            // unchanged → keep CURRENT (D3). The merge must not touch the user's text.
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(
+                main, main, main,
+                new Dictionary<string, string> { [AuxName] = "p1" },
+                new Dictionary<string, string> { [AuxName] = "p1 (user edit)" },
+                new Dictionary<string, string> { [AuxName] = "p1" });
+
+            Assert.AreEqual(ChunkClassification.USER_EDITED, AuxEntry(report, AuxName).Classification, "test setup");
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.AreEqual("p1 (user edit)", m.MergedFiles[AuxName], "the default keep materializes the CURRENT file text verbatim");
+            Assert.HasCount(0, m.DeletedFiles);
+        }
+
+        [TestMethod]
+        public void Aux_Conflict_HandMerged_UsesTheUsersText()
+        {
+            // O != B, T != B: 3-way resolve — the user's hand-merged whole-file text wins (D6.1).
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(
+                main, main, main,
+                new Dictionary<string, string> { [AuxName] = "p1" },
+                new Dictionary<string, string> { [AuxName] = "p1 (user)" },
+                new Dictionary<string, string> { [AuxName] = "p1 (new)" });
+
+            ElementDiff aux = AuxEntry(report, AuxName);
+            Assert.AreEqual(ChunkClassification.CONFLICT, aux.Classification, "test setup");
+            aux.Decision = ChunkDecision.HandMerged;
+            aux.HandMergedText = "merged panel text";
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.AreEqual("merged panel text", m.MergedFiles[AuxName], "a hand-merged aux entry materializes the user's file text");
+            Assert.HasCount(0, m.DeletedFiles);
+        }
+
+        [TestMethod]
+        public void Aux_Conflict_EmptyHandMerge_FallsBackToTheKeptBody_WithAWarning()
+        {
+            // An empty hand-merged whole-file text must not silently emit an empty file — the merge
+            // falls back to the kept (CURRENT) body with a warning (D6.1, cf. the element path).
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(
+                main, main, main,
+                new Dictionary<string, string> { [AuxName] = "p1" },
+                new Dictionary<string, string> { [AuxName] = "p1 (user)" },
+                new Dictionary<string, string> { [AuxName] = "p1 (new)" });
+
+            ElementDiff aux = AuxEntry(report, AuxName);
+            aux.Decision = ChunkDecision.HandMerged; // HandMergedText stays ""
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.AreEqual("p1 (user)", m.MergedFiles[AuxName], "the empty hand-merge falls back to the kept body");
+            Assert.IsTrue(m.Warnings.Any(w => w.Contains(AuxName) && w.Contains("hand-merged text is empty")),
+                "the fallback is recorded as a warning: " + string.Join("; ", m.Warnings));
+        }
+
+        [TestMethod]
+        public void Aux_Removed_DefaultDelete_LandsInDeletedFiles_NotWritten()
+        {
+            // B + O present, no NEW: no longer generated by this run → delete by default (Q6). The
+            // file name goes to DeletedFiles for the apply flow; it is NOT a MergedFiles entry.
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(
+                main, main, main,
+                new Dictionary<string, string> { [AuxName] = "p1\np2" },
+                new Dictionary<string, string> { [AuxName] = "p1\np2" },
+                null);
+
+            Assert.AreEqual(ChunkClassification.REMOVED, AuxEntry(report, AuxName).Classification, "test setup");
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            CollectionAssert.Contains(m.DeletedFiles, AuxName, "the REMOVED default delete names the file for removal");
+            Assert.IsFalse(m.MergedFiles.ContainsKey(AuxName), "a deleted file is not a merged-file entry");
+        }
+
+        [TestMethod]
+        public void Aux_Added_DefaultAdopt_MaterializesNewText_AsANewFileEntry()
+        {
+            // Only the NEW side: a new panel file this run generates → adopt by default (Q4). The
+            // apply flow's write creates the ExtraSourceFiles entry (CreatedNewFile).
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(
+                main, main, main,
+                null,
+                null,
+                new Dictionary<string, string> { [AuxName] = "np1\nnp2" });
+
+            Assert.AreEqual(ChunkClassification.ADDED, AuxEntry(report, AuxName).Classification, "test setup");
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.AreEqual("np1\nnp2", m.MergedFiles[AuxName], "the default adopt materializes the NEW file text verbatim");
+            Assert.HasCount(0, m.DeletedFiles);
+        }
+
+        [TestMethod]
+        public void Aux_UserOwned_NeverMaterialized()
+        {
+            // Only the CURRENT side: a hand-added aux file the import never generated → never
+            // touched (D3). It lands in neither MergedFiles nor DeletedFiles — the merge leaves it
+            // to the project as-is.
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(
+                main, main, main,
+                null,
+                new Dictionary<string, string> { [AuxName] = "hand added" },
+                null);
+
+            Assert.AreEqual(ChunkClassification.USER_OWNED, AuxEntry(report, AuxName).Classification, "test setup");
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.IsFalse(m.MergedFiles.ContainsKey(AuxName), "a USER_OWNED file is never written by the merge");
+            Assert.HasCount(0, m.DeletedFiles, "a USER_OWNED file is never deleted by the merge");
+            Assert.AreEqual(main, m.MergedText, "the main text is unaffected");
+        }
+
+        [TestMethod]
+        public void Aux_KeepCurrent_NoCurrentCopy_FallsBackToTheBaseText()
+        {
+            // B present, no CURRENT (the user deleted a generated file), T == B: the differ keeps
+            // the deletion (USER_EDITED keep-default); the merge's keep body falls back to the BASE
+            // text — re-creating the file exactly as it was generated.
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(
+                main, main, main,
+                new Dictionary<string, string> { [AuxName] = "p1" },
+                null,
+                new Dictionary<string, string> { [AuxName] = "p1" });
+
+            Assert.AreEqual(ChunkClassification.USER_EDITED, AuxEntry(report, AuxName).Classification, "test setup");
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.AreEqual("p1", m.MergedFiles[AuxName], "with no CURRENT copy the keep body is the BASE text");
+        }
+
+        [TestMethod]
+        public void SingleFile_Merge_MainEntryIsTheOnlyMergedFile_DeletedFilesEmpty()
+        {
+            // Regression gate (D6.1): with no aux entries anywhere, MergedFiles carries exactly one
+            // entry — the main file under its name — equal to MergedText, and DeletedFiles is empty.
+            string main = El("el-1", SrcA, "Hymn", "body");
+
+            ReImportDiffReport report = DiffWithAux(main, main, main, null, null, null);
+            Assert.HasCount(0, report.Elements.Where(e => e != null && (e.Chunk?.Id ?? "").StartsWith("aux:", StringComparison.Ordinal)),
+                "test setup: no aux entries");
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.HasCount(1, m.MergedFiles, "no aux entries → exactly one merged file (the main)");
+            Assert.AreEqual("main.xenon", m.MergedFiles.Keys.Single(), "the single entry is the main file under its name");
+            Assert.AreEqual(m.MergedText, m.MergedFiles["main.xenon"], "the main entry IS MergedText");
+            Assert.HasCount(0, m.DeletedFiles);
+        }
+
+        #endregion
+
         #region never-throw contract
 
         [TestMethod]

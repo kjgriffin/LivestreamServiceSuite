@@ -20,6 +20,25 @@ namespace LutheRun.ReImport
         /// <summary>True when <see cref="MergedText"/> was produced and is the text to apply.</summary>
         public bool Succeeded { get; set; }
 
+        /// <summary>
+        /// The merged text of every file the merge touched (reimport-multifile.plan.md D6) — the
+        /// main file under its file name (the first non-aux entry's <see cref="ElementDiff.FileName"/>,
+        /// else <see cref="ReImportTargets.MainFile"/>), each aux file under its own name. The main
+        /// entry is exactly <see cref="MergedText"/>; the apply flow treats its own target-file
+        /// parameter as the authoritative main write key and maps the main entry onto it. Insertion
+        /// order follows the report's element order (consumers that need a deterministic order sort
+        /// the keys Ordinal).
+        /// </summary>
+        public Dictionary<string, string> MergedFiles { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Aux file names the merge removed — the entry's effective decision was
+        /// <see cref="ChunkDecision.Delete"/> (the user's explicit choice or the REMOVED
+        /// classification's default) — for the apply flow to remove from
+        /// <c>Project.ExtraSourceFiles</c> (reimport-multifile.plan.md D6).
+        /// </summary>
+        public List<string> DeletedFiles { get; set; } = new List<string>();
+
         /// <summary>Errors that prevented a merge (plan §D4.5 style: surface, never throw).</summary>
         public List<string> Errors { get; set; } = new List<string>();
 
@@ -70,6 +89,14 @@ namespace LutheRun.ReImport
     /// <c>KeepCurrent</c> with a warning (plan §6.1 / §7 R2). The differ already applies this to
     /// its defaults — the merge re-guards when the user leaves the decision at
     /// <see cref="ChunkDecision.Default"/> or explicitly overrides to <c>AdoptNew</c>.</item>
+    /// <item><b>Aux files</b> — whole-file aux entries from the differ's file pass
+    /// (reimport-multifile.plan.md D2/D3/D6; <see cref="ImportChunk.Type"/> = <c>"auxfile"</c>)
+    /// are diverted out of the marked sequence before emission: they are not spans of the main
+    /// text, so the user-owned re-insertion and anchor lookups never see them. Their resolved
+    /// decision materializes as the whole file text in <see cref="MergeResult.MergedFiles"/>
+    /// (adopt → NEW text, keep → CURRENT text falling back to BASE, hand-merged → the user's
+    /// text) or a name in <see cref="MergeResult.DeletedFiles"/> (delete). No marker re-wrapping —
+    /// the file text is the content, byte-verbatim from the side the decision chose.</item>
     /// </list>
     /// </para>
     /// <para>
@@ -128,7 +155,12 @@ namespace LutheRun.ReImport
             }
 
             // --- 1) the final marked sequence: report order, USER_OWNED display-only, Delete omitted. ---
+            //     Aux-file entries (reimport-multifile.plan.md D6) are diverted out of the loop
+            //     before emission — they are whole files, not spans of the main text, so they must
+            //     not enter the marked sequence (the user-owned re-insertion and anchor lookups
+            //     below operate on main-text items); their text lands in MergedFiles / DeletedFiles.
             var items = new List<string>();
+            string mainFileKey = null;
             foreach (ElementDiff d in elements)
             {
                 if (d == null || d.Classification == ChunkClassification.USER_OWNED)
@@ -137,6 +169,18 @@ namespace LutheRun.ReImport
                 }
 
                 ChunkDecision effective = ResolveDecision(d, result.Warnings);
+
+                if (IsAuxEntry(d))
+                {
+                    MaterializeAux(d, effective, result);
+                    continue;
+                }
+
+                if (mainFileKey == null && !string.IsNullOrEmpty(d.FileName))
+                {
+                    mainFileKey = d.FileName;
+                }
+
                 if (effective == ChunkDecision.Delete)
                 {
                     continue; // the user removed this element (plan §5.2)
@@ -201,6 +245,7 @@ namespace LutheRun.ReImport
             }
 
             result.MergedText = sb.ToString();
+            result.MergedFiles[mainFileKey ?? ReImportTargets.MainFile] = result.MergedText;
             result.Succeeded = true;
             return result;
         }
@@ -259,6 +304,96 @@ namespace LutheRun.ReImport
                 default: // UNCHANGED, USER_OWNED
                     return ChunkDecision.Default;
             }
+        }
+
+        // ------------------------------------------------------------------
+        // aux-file entries (reimport-multifile.plan.md D6)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// True when the entry is a whole aux-file entry from the differ's file pass
+        /// (reimport-multifile.plan.md D2/D3) — its <see cref="ImportChunk.Type"/> is
+        /// <c>"auxfile"</c> (the differ's <c>MakeAuxFileEntry</c> is the sole producer). The
+        /// main-text entries — which also carry a non-empty <see cref="ElementDiff.FileName"/> —
+        /// never use that type, so the chunk type is the discriminator.
+        /// </summary>
+        static bool IsAuxEntry(ElementDiff d)
+        {
+            return d != null && d.Chunk != null && string.Equals(d.Chunk.Type, "auxfile", StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// The aux file name an entry materializes as: the entry's <see cref="ElementDiff.FileName"/>
+        /// (the differ sets it to the file name), else the chunk id minus its <c>"aux:"</c> prefix.
+        /// </summary>
+        static string AuxName(ElementDiff d)
+        {
+            if (!string.IsNullOrEmpty(d.FileName))
+            {
+                return d.FileName;
+            }
+
+            string id = d.Chunk != null ? d.Chunk.Id ?? "" : "";
+            return id.StartsWith("aux:", StringComparison.Ordinal) ? id.Substring(4) : id;
+        }
+
+        /// <summary>
+        /// Materializes one aux-file entry (reimport-multifile.plan.md D6) — the whole file text,
+        /// byte-verbatim from the side the decision chose, no marker re-wrapping (aux entries carry
+        /// no markers — the file text is the content):
+        /// <list type="bullet">
+        /// <item><c>AdoptNew</c> — the new (THEIRS) file text (exactly as this run's generator
+        /// emitted it);</item>
+        /// <item><c>KeepCurrent</c> / <c>Default</c> (UNCHANGED) — the current (OURS) file text,
+        /// falling back to the BASE text when the user has no copy;</item>
+        /// <item><c>HandMerged</c> — the user's file text (empty falls back to the keep body +
+        /// warning — the merge must not silently emit an empty file);</item>
+        /// <item><c>Delete</c> — the file name goes to <see cref="MergeResult.DeletedFiles"/>
+        /// (the apply flow removes it from <c>Project.ExtraSourceFiles</c>).</item>
+        /// </list>
+        /// </summary>
+        static void MaterializeAux(ElementDiff d, ChunkDecision effective, MergeResult result)
+        {
+            string name = AuxName(d);
+
+            if (effective == ChunkDecision.Delete)
+            {
+                result.DeletedFiles.Add(name);
+                return;
+            }
+
+            string text;
+            if (effective == ChunkDecision.AdoptNew)
+            {
+                text = d.NewText ?? "";
+            }
+            else if (effective == ChunkDecision.HandMerged)
+            {
+                text = d.HandMergedText ?? "";
+                if (text.Length == 0)
+                {
+                    result.Warnings.Add(name + ": hand-merged text is empty — used the kept body instead (plan §D6.1)");
+                    text = KeepAuxBody(d);
+                }
+            }
+            else // KeepCurrent and Default (UNCHANGED): the current file text, else the BASE text.
+            {
+                text = KeepAuxBody(d);
+            }
+
+            if (text.Length == 0)
+            {
+                result.Warnings.Add(name + ": merged file text is empty on every side — wrote an empty file (plan §D6.1)");
+            }
+
+            result.MergedFiles[name] = text;
+        }
+
+        /// <summary>The aux keep body: the OURS file text, or the BASE text when the user has no copy.</summary>
+        static string KeepAuxBody(ElementDiff d)
+        {
+            string current = d.CurrentText ?? "";
+            return current.Length > 0 ? current : d.BaseText ?? "";
         }
 
         // ------------------------------------------------------------------

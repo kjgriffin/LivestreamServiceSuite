@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 using AngleSharp.Dom;
@@ -11,6 +14,7 @@ using AngleSharp.Html.Parser;
 using CommonVersionInfo;
 using LutheRun.Elements.Interface;
 using LutheRun.Elements.LSB;
+using LutheRun.Generators;
 using LutheRun.Parsers;
 using LutheRun.Parsers.DataModel;
 using LutheRun.Pilot;
@@ -247,6 +251,233 @@ namespace LutheRun.ReImport.Tests
             Assert.IsTrue(result.Errors.Count > 0, "a failure reason must be recorded");
             Assert.AreEqual("", result.NewText, "no text is accepted from a failed run");
             Assert.IsTrue(result.BaseElements.Count > 0, "BASE chunks still come from the snapshot");
+        }
+
+        #endregion
+
+        #region aux files (reimport-multifile.plan.md D5)
+
+        /// <summary>
+        /// A local panel-lookup server for hermetic online-mode runs (the same pattern as
+        /// <c>WebAssetLoadTests.LocalPngServer</c>): serves the resource map at
+        /// <c>/ResourceMap.json</c> and each aux file's text under its own path. Binds a random
+        /// localhost port (no admin rights needed for loopback prefixes).
+        /// </summary>
+        sealed class LocalPanelServer : IDisposable
+        {
+            readonly HttpListener _listener;
+            readonly Thread _thread;
+            readonly Dictionary<string, string> _resources;
+
+            public string BaseUrl { get; } = "";
+
+            /// <summary>The resource-map JSON served at <c>/ResourceMap.json</c> (set after construction — it embeds <see cref="BaseUrl"/>).</summary>
+            public string LookupJson { get; set; } = "[]";
+
+            public LocalPanelServer(Dictionary<string, string> resources)
+            {
+                _resources = resources;
+                Exception? last = null;
+                for (int i = 0; i < 10 && _listener == null; i++)
+                {
+                    int port = Random.Shared.Next(20000, 60000);
+                    var l = new HttpListener();
+                    l.Prefixes.Add($"http://127.0.0.1:{port}/");
+                    try
+                    {
+                        l.Start();
+                        _listener = l;
+                        BaseUrl = $"http://127.0.0.1:{port}";
+                    }
+                    catch (Exception ex)
+                    {
+                        last = ex;
+                        l.Close();
+                    }
+                }
+                if (_listener == null)
+                {
+                    throw new InvalidOperationException("could not bind a local test server", last);
+                }
+                _thread = new Thread(ServerLoop) { IsBackground = true, Name = "LocalPanelServer" };
+                _thread.Start();
+            }
+
+            void ServerLoop()
+            {
+                while (_listener.IsListening)
+                {
+                    HttpListenerContext ctx;
+                    try
+                    {
+                        ctx = _listener.GetContext();
+                    }
+                    catch
+                    {
+                        return; // listener stopped
+                    }
+                    try
+                    {
+                        string path = ctx.Request.Url?.AbsolutePath ?? "";
+                        if (path == "/ResourceMap.json")
+                        {
+                            Respond(ctx, Encoding.UTF8.GetBytes(LookupJson));
+                        }
+                        else if (_resources.TryGetValue(path, out string text))
+                        {
+                            Respond(ctx, Encoding.UTF8.GetBytes(text));
+                        }
+                        else
+                        {
+                            ctx.Response.StatusCode = 404;
+                        }
+                    }
+                    catch
+                    {
+                        // client went away; nothing to do
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            ctx.Response.Close();
+                        }
+                        catch
+                        {
+                            // best effort
+                        }
+                    }
+                }
+            }
+
+            static void Respond(HttpListenerContext ctx, byte[] body)
+            {
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "application/octet-stream";
+                ctx.Response.ContentLength64 = body.Length;
+                ctx.Response.OutputStream.Write(body, 0, body.Length);
+            }
+
+            public void Dispose()
+            {
+                try
+                {
+                    _listener.Stop();
+                }
+                catch
+                {
+                    // best effort
+                }
+                try
+                {
+                    _listener.Close();
+                }
+                catch
+                {
+                    // best effort
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task Run_OnlineMode_PanelFetchLands_AuxFilesCarriedInResult()
+        {
+            // Phase A acceptance: the pipeline result carries the run's generated aux files — a fixture
+            // HTML exercising online sub-panels, hermetic via the lookup-URL override (a local server
+            /// serves the map + the panel text; no external host is involved).
+            string panelText = string.Join(Environment.NewLine, new[] { "#define PANEL_A", "#var(\"panel.Title\", \"Panels\")" });
+            using (LocalPanelServer server = new LocalPanelServer(new Dictionary<string, string> { ["/panels.xenon"] = panelText }))
+            {
+                server.LookupJson = "[{\"url\":\"" + server.BaseUrl + "/panels.xenon\",\"filename\":\"LSBImport-Panels.xenon\"}]";
+
+                LSBImportOptions options = BuildPinnedOptions();
+                options.OverrideRunWithSubPanelsToUseOnlineVersions = true; // the online sub-panel fetch path
+                OptionsSnapshot captured = OptionsSnapshot.Capture(options);
+                ImportSnapshot snapshot = await BuildSnapshot("fixture1-full-service.html");
+
+                XenonGenerator.PanelLookupUrlOverride = server.BaseUrl + "/ResourceMap.json";
+                ReImportResult result;
+                try
+                {
+                    result = await new PipelineRunner().RunAsync(FixturePath("fixture1-full-service.html"), captured, snapshot);
+                }
+                finally
+                {
+                    XenonGenerator.PanelLookupUrlOverride = null; // never leak into other tests
+                }
+
+                Assert.IsTrue(result.Succeeded, string.Join("; ", result.Errors));
+                Assert.HasCount(1, result.NewAuxFiles, "the run's aux files land in the result");
+                Assert.AreEqual(panelText, result.NewAuxFiles["LSBImport-Panels.xenon"], "aux text verbatim (line endings normalized)");
+                Assert.IsEmpty(result.Warnings, "a successful fetch records no warning");
+            }
+        }
+
+        [TestMethod]
+        public async Task Run_OnlineMode_FetchFails_WarningRecorded_RunStillSucceeds()
+        {
+            // Q7: online mode was requested but zero files landed (the generator swallows the network
+            // failure) — the run still succeeds; a warning explains why existing panel files will show
+            // as REMOVED in the diff ("kept by default, delete if intentional"). A dead local port is
+            // used so no external host is involved (the client's retry policy adds a few seconds).
+            LSBImportOptions options = BuildPinnedOptions();
+            options.OverrideRunWithSubPanelsToUseOnlineVersions = true;
+            OptionsSnapshot captured = OptionsSnapshot.Capture(options);
+            ImportSnapshot snapshot = await BuildSnapshot("fixture1-full-service.html");
+
+            XenonGenerator.PanelLookupUrlOverride = "http://127.0.0.1:9/ResourceMap.json"; // port 9 (discard): connection refused
+            ReImportResult result;
+            try
+            {
+                result = await new PipelineRunner().RunAsync(FixturePath("fixture1-full-service.html"), captured, snapshot);
+            }
+            finally
+            {
+                XenonGenerator.PanelLookupUrlOverride = null; // never leak into other tests
+            }
+
+            Assert.IsTrue(result.Succeeded, string.Join("; ", result.Errors));
+            Assert.HasCount(0, result.NewAuxFiles);
+            Assert.HasCount(1, result.Warnings);
+            StringAssert.Contains(result.Warnings[0], "online panel fetch failed");
+        }
+
+        [TestMethod]
+        public async Task Run_LocalPanelMode_BundledPrefabLands_AuxFileCarried()
+        {
+            // reimport-multifile.plan.md D5: offline sub-panel mode (the default) still lands an aux file —
+            // Serviceifier's std-panel-defs prefab writes the bundled panel definitions during compile
+            // (hermetic: no network). The result carries it, and no Q7 warning is recorded (no online
+            // fetch was requested).
+            OptionsSnapshot captured = OptionsSnapshot.Capture(BuildPinnedOptions());
+            ImportSnapshot snapshot = await BuildSnapshot("fixture1-full-service.html");
+
+            ReImportResult result = await new PipelineRunner().RunAsync(FixturePath("fixture1-full-service.html"), captured, snapshot);
+
+            Assert.IsTrue(result.Succeeded, string.Join("; ", result.Errors));
+            Assert.HasCount(1, result.NewAuxFiles, "the bundled panel definitions land as one aux file");
+            Assert.IsNotEmpty(result.NewAuxFiles["LSBImport-Panels.xenon"]);
+            Assert.IsEmpty(result.Warnings, "no online fetch was requested → no Q7 warning");
+        }
+
+        [TestMethod]
+        public async Task Run_NoSubPanels_NoAuxFiles_EmptyDictNoWarnings()
+        {
+            // Single-file regression gate (reimport-multifile.plan.md D5): sub-panels off in both modes —
+            // the run generates no aux files at all: the result's aux set is empty and no warning is
+            // recorded (exactly today's behavior). Note RunWithSubPanels=true without the online override
+            // still lands the bundled panel file (see Run_LocalPanelMode_… above) — this is the true
+            // zero-aux case.
+            LSBImportOptions options = BuildPinnedOptions();
+            options.RunWithSubPanels = false;
+            OptionsSnapshot captured = OptionsSnapshot.Capture(options);
+            ImportSnapshot snapshot = await BuildSnapshot("fixture1-full-service.html");
+
+            ReImportResult result = await new PipelineRunner().RunAsync(FixturePath("fixture1-full-service.html"), captured, snapshot);
+
+            Assert.IsTrue(result.Succeeded, string.Join("; ", result.Errors));
+            Assert.HasCount(0, result.NewAuxFiles);
+            Assert.IsEmpty(result.Warnings);
         }
 
         #endregion

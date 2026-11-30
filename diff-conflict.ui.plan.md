@@ -279,3 +279,20 @@ references to the retired controls remain (grep clean).
 Manual-test cases (in implementation order): **R45 = Phase A composition (via apply results)**, **R46 = Phase B right-click
 split**, **R47 = Phase C picks + bulk actions**, **R48 = Phase D live merge display + editing**, **R49 = Phase E
 materialization/apply** — exact numbering follows the final phase order.
+
+## Round 6 spec changes (noted at round-6 commit, 2026-11-27)
+
+Two W5.3-era behaviors were changed by round 6 (`diff-conflict.ui.fix-plan.md`); both are UI-only and leave the engine
+untouched:
+
+- **F3 — default reference side is CURRENT (was BASE).** The window now opens with `_referenceSide =
+  ReferenceSide.Current`: the project's own text starts as the REF badge, and pane coloring / merge-pane provenance
+  derive from it. Everything else derives from this one initializer (combo restore, coloring); `LocateFileContext`
+  priority and hunk grouping are untouched. Manual case **R51**.
+- **F4 — per-element selections persist across element switches (was discard-on-leave).** W5.3's "leaving an element
+  discards its user-driven split state and per-hunk picks" is superseded: selections are persistent per window session,
+  keyed by element (`_uiState[entry]`), so a user can work through many elements and then [Apply selection…] once —
+  which `MaterializeDecisions` already supports (it iterates all entries). Re-entry restores everything from state;
+  reference/context changes still invalidate the *current* entry's splits as before. A ghost "↺ Reset" button on the
+  decision bar (visible only while the element is dirty) clears one element back to fresh defaults. Round-5 decisions
+  D4/D6/D7 are unaffected — only the persistence scope changed. Manual case **R54**.

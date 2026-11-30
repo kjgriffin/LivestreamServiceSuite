@@ -97,6 +97,15 @@ namespace LutheRun.ReImport
     /// referenced by a kept region, a missing asset, R9's example) blocks the write.
     /// </para>
     /// <para>
+    /// Whole-file-set (reimport-multifile.plan.md D6): the multi-file
+    /// <see cref="RunAsync(Project, IReadOnlyDictionary{string,string}, IEnumerable{string}, IProgress{int})"/>
+    /// overload gates a multi-file apply — every merged file applied, every decided deletion
+    /// removed — so CROSS-FILE consistency is enforced: deleting a panel file that the main
+    /// file still references is a compile error in the candidate and blocks the whole apply
+    /// (R9), and unchanged files are never re-checked against a stale state because the
+    /// candidate is built from the live project.
+    /// </para>
+    /// <para>
     /// Isolation: <c>XenonCompiler.MultiCompile</c> mutates its project (slides, variables,
     /// config), so the live project is NEVER compiled — the candidate absorbs every
     /// mutation. Assets are cloned (the compile path reads them today; cloning keeps the
@@ -148,6 +157,12 @@ namespace LutheRun.ReImport
         /// against the live <paramref name="project"/> context.
         /// <paramref name="progress"/> (optional) receives the compiler's 0–100 progress
         /// (the live app binds it to its status bar, MainWindow.xaml.cs:335).
+        /// <para>
+        /// Single-file entry point — delegates to the multi-file
+        /// <see cref="RunAsync(Project, IReadOnlyDictionary{string,string}, IEnumerable{string}, IProgress{int})"/>
+        /// overload with the target as the only override (reimport-multifile.plan.md D6); the
+        /// input guards (null project, empty merged text) run first, unchanged.
+        /// </para>
         /// </summary>
         public static async Task<CompileGateResult> RunAsync(
             Project project,
@@ -172,8 +187,80 @@ namespace LutheRun.ReImport
                 return result;
             }
 
+            // --- Delegate to the multi-file gate (reimport-multifile.plan.md D6) — the target
+            //     as the only override. The guards above run first, so the single-file contract
+            //     (including the empty-text guard for a non-main target) is unchanged. ---
+            var overrides = new Dictionary<string, string>(StringComparer.Ordinal);
+            overrides[ReImportTargets.IsMain(targetFile) ? ReImportTargets.MainFile : targetFile] = mergedText;
+            return await RunAsync(project, overrides, null, progress);
+        }
+
+        /// <summary>
+        /// Runs the compile gate (G7) over a WHOLE-FILE-SET apply (reimport-multifile.plan.md D6) —
+        /// <paramref name="mergedFiles"/> maps every file the apply writes to its merged text (the
+        /// main file under a key that is null/blank or exactly "main.xenon" — the shared
+        /// <see cref="ReImportTargets"/> rule — each aux file under its own name) and
+        /// <paramref name="deletedFiles"/> lists the <c>ExtraSourceFiles</c> keys the apply removes
+        /// (the main file is never deletable — a main key is ignored, mirroring
+        /// <see cref="ProjectWriter"/>).
+        /// <para>
+        /// Faithfulness (plan §D6.3): the gate compiles a FRESH candidate project that is the
+        /// EXACT post-write state — every override applied, every decided deletion removed — so a
+        /// compile error in any file of the post-write project (a panel the main file still
+        /// references being deleted, a missing asset) blocks the whole apply (R9).
+        /// </para>
+        /// <para>
+        /// <paramref name="progress"/> (optional) receives the compiler's 0–100 progress.
+        /// </para>
+        /// </summary>
+        public static async Task<CompileGateResult> RunAsync(
+            Project project,
+            IReadOnlyDictionary<string, string> mergedFiles,
+            IEnumerable<string> deletedFiles,
+            IProgress<int> progress = null)
+        {
+            var result = new CompileGateResult();
+
+            // --- Input guards (never throw — the write path reads Passed, not exceptions). ---
+            if (project == null)
+            {
+                result.Blocking.Add(GateMessage("no project context",
+                    "the gate compiles the merged files against the project's other source files and assets (plan §D6.3) — a null project cannot be checked"));
+                return result;
+            }
+
+            if (mergedFiles != null)
+            {
+                foreach (KeyValuePair<string, string> entry in mergedFiles)
+                {
+                    // The single-file G7 guard, generalized: when the apply writes the MAIN file,
+                    // an empty text means there is nothing to compile. An empty AUX file is
+                    // legal (the user emptied it) — the compile itself decides on it.
+                    if (ReImportTargets.IsMain(entry.Key) && string.IsNullOrWhiteSpace(entry.Value))
+                    {
+                        result.Blocking.Add(GateMessage("empty merged text",
+                            "the merge produced no text — there is nothing to compile (plan §D6.3)"));
+                        return result;
+                    }
+                }
+            }
+
             // --- Compile the candidate (never the live project — MultiCompile mutates it). ---
-            Project candidate = BuildCandidate(project, targetFile, mergedText);
+            Project candidate = BuildCandidate(project, mergedFiles, deletedFiles);
+            return await CompileAndTriage(candidate, progress);
+        }
+
+        /// <summary>
+        /// Compiles <paramref name="candidate"/> and triages its diagnostics into a
+        /// <see cref="CompileGateResult"/> — the shared compile/triage/pass core of both
+        /// <see cref="RunAsync"/> entry points (one contract: Error-level diagnostics block
+        /// EXCEPT the exempted pilot camera-preset errors, which are demoted to Warnings;
+        /// Manual/Warning/Message are surfaced, not blocking; Debug is dropped as noise; a
+        /// failed compile without a named error still blocks on the success flag).
+        /// </summary>
+        static async Task<CompileGateResult> CompileAndTriage(Project candidate, IProgress<int> progress)
+        {
+            var result = new CompileGateResult();
 
             bool success;
             Project compiled = null;
@@ -286,29 +373,51 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// Builds the FRESH candidate <see cref="Project"/> the gate compiles — the exact
-        /// post-write project state (plan §D6.5 write semantics) without touching the live
-        /// project (MultiCompile mutates its input). The target rule is the shared
-        /// <see cref="ReImportTargets"/> one — the same rule <see cref="ProjectWriter"/> uses —
-        /// so the gate always compiles the project the write would produce: the merged text in
-        /// the target file (main <c>SourceCode</c> or <c>ExtraSourceFiles[targetFile]</c>) and
-        /// the live project's OTHER source files, whichever side the target is on.
+        /// Builds the FRESH candidate <see cref="Project"/> the gate compiles for a SINGLE-file
+        /// target — the exact post-write project state (plan §D6.5 write semantics) without
+        /// touching the live project (MultiCompile mutates its input). The target rule is the
+        /// shared <see cref="ReImportTargets"/> one — the same rule <see cref="ProjectWriter"/>
+        /// uses — so the gate always compiles the project the write would produce: the merged
+        /// text in the target file (main <c>SourceCode</c> or <c>ExtraSourceFiles[targetFile]</c>)
+        /// and the live project's OTHER source files, whichever side the target is on.
+        /// Delegates to the multi-file overload (reimport-multifile.plan.md D6) with the target
+        /// as the only override.
         /// </summary>
         internal static Project BuildCandidate(Project project, string targetFile, string mergedText)
+        {
+            var overrides = new Dictionary<string, string>(StringComparer.Ordinal);
+            overrides[ReImportTargets.IsMain(targetFile) ? ReImportTargets.MainFile : targetFile] = mergedText;
+            return BuildCandidate(project, overrides, null);
+        }
+
+        /// <summary>
+        /// Builds the FRESH candidate <see cref="Project"/> the gate compiles for a
+        /// WHOLE-FILE-SET apply — the exact post-write project state (plan §D6.5 write semantics
+        /// + reimport-multifile.plan.md D6) without touching the live project (MultiCompile
+        /// mutates its input). <paramref name="overrides"/> maps every file the apply writes to
+        /// its merged text — the main file under a key that is null/blank or exactly
+        /// "main.xenon" (the shared <see cref="ReImportTargets"/> rule, the same rule
+        /// <see cref="ProjectWriter"/> uses → <c>SourceCode</c>) and each aux file under its
+        /// <c>ExtraSourceFiles</c> key (REPLACE semantics) — and <paramref name="deletedFiles"/>
+        /// names the <c>ExtraSourceFiles</c> keys the apply removes (the main file is never
+        /// deletable — a main key is ignored, mirroring <see cref="ProjectWriter"/>).
+        /// </summary>
+        internal static Project BuildCandidate(
+            Project project,
+            IReadOnlyDictionary<string, string> overrides,
+            IEnumerable<string> deletedFiles)
         {
             // new Project(false, false): sets SourceConfig (MultiCompile deserializes it,
             // XenonCompiler.cs:165) and skips InitializeDefaultAssets (file I/O).
             var candidate = new Project(false, false)
             {
                 Layouts = project.Layouts, // shared: complex object graph the compiler reads
-                SourceCode = ReImportTargets.IsMain(targetFile)
-                    ? mergedText
-                    : project.SourceCode ?? "",
+                SourceCode = project.SourceCode ?? "",
             };
 
-            // The live project's extra files compile alongside the target (MultiCompile compiles
+            // The live project's extra files compile alongside the overrides (MultiCompile compiles
             // every ExtraSourceFiles entry, XenonCompiler.cs:194-197) — exactly as the post-write
-            // project would, whichever file the merge targeted.
+            // project would, whichever files the apply targeted.
             var extras = new Dictionary<string, string>(StringComparer.Ordinal);
             if (project.ExtraSourceFiles != null)
             {
@@ -318,11 +427,36 @@ namespace LutheRun.ReImport
                 }
             }
 
-            if (!ReImportTargets.IsMain(targetFile))
+            // Deletions first, then overrides — the apply flow materializes each aux entry exactly
+            // once, so a name can never arrive in both lists.
+            if (deletedFiles != null)
             {
-                // Replace semantics (plan §D6.5: the new write path REPLACES the target entry —
-                // do not reuse the skip-if-exists AddXenonFileToProj).
-                extras[targetFile] = mergedText;
+                foreach (string name in deletedFiles)
+                {
+                    if (string.IsNullOrEmpty(name) || ReImportTargets.IsMain(name))
+                    {
+                        continue; // the main file is never deletable (plan §D6.5)
+                    }
+
+                    extras.Remove(name);
+                }
+            }
+
+            if (overrides != null)
+            {
+                foreach (KeyValuePair<string, string> entry in overrides)
+                {
+                    if (ReImportTargets.IsMain(entry.Key))
+                    {
+                        candidate.SourceCode = entry.Value ?? "";
+                    }
+                    else
+                    {
+                        // Replace semantics (plan §D6.5: the new write path REPLACES the target entry —
+                        // do not reuse the skip-if-exists AddXenonFileToProj).
+                        extras[entry.Key] = entry.Value ?? "";
+                    }
+                }
             }
 
             candidate.ExtraSourceFiles = extras;

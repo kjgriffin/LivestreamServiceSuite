@@ -147,10 +147,21 @@ namespace LutheRun.Generators
             public string filename { get; set; }
         }
 
+        /// <summary>The default panel resource-map lookup URL (the online sub-panel definitions).</summary>
+        const string DefaultPanelLookupURL = "https://raw.githubusercontent.com/kjgriffin/LivestreamServiceSuite/panel-defs/BlobData/ResourceMap.json";
+
+        /// <summary>
+        /// Test seam (reimport-multifile.plan.md Phase A acceptance): when set, the online panel fetch
+        /// uses this lookup URL instead of <see cref="DefaultPanelLookupURL"/> — tests serve the map and
+        /// its resources from a local <c>HttpListener</c>, keeping the path hermetic. Production code
+        /// never sets it; null → the default GitHub raw URL.
+        /// </summary>
+        internal static string PanelLookupUrlOverride { get; set; }
+
         private static List<(string fname, string fcontent)> GetExtraSourceFilesAsync()
         {
             // try and find info for this date
-            const string panelLookupURL = "https://raw.githubusercontent.com/kjgriffin/LivestreamServiceSuite/panel-defs/BlobData/ResourceMap.json";
+            string panelLookupURL = PanelLookupUrlOverride ?? DefaultPanelLookupURL;
 
             List<PanelResourceMap> res = new List<PanelResourceMap>();
 

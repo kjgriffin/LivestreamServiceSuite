@@ -38,6 +38,14 @@ namespace LutheRun.ReImport
         /// the count + sha256 of the macros, so the live map is injected). <paramref name="progress"/>
         /// (optional) receives the phase labels <c>Parsing / Serviceifying / Compiling / LoadingAssets</c>.
         /// </para>
+        /// <para>
+        /// Multi-file runs (reimport-multifile.plan.md D5): <paramref name="currentAuxFiles"/> is the
+        /// OURS-side aux texts — the current project text of each aux file, keyed by file name —
+        /// supplied exactly like <paramref name="currentText"/>: the engine is project-blind and never
+        /// reads the project itself. Null (the default) means no CURRENT-side aux files; existing
+        /// callers are unchanged. The run's NEW-side aux texts come from the pipeline
+        /// (<see cref="ReImportResult.NewAuxFiles"/>).
+        /// </para>
         /// </summary>
         public async Task<ReImportDiffReport> RunAsync(
             string sourceHtmlPath,
@@ -46,7 +54,8 @@ namespace LutheRun.ReImport
             OptionsSnapshot options,
             ImportSnapshot snapshot,
             Dictionary<string, string> macros = null,
-            IProgress<string> progress = null)
+            IProgress<string> progress = null,
+            Dictionary<string, string> currentAuxFiles = null)
         {
             // --- W3.4: the pipeline run (guard §D4.1/§10.5, options materialization R10, fresh
             //     parser under the R7 lock, in-memory staging R8, state verification, compile
@@ -57,6 +66,17 @@ namespace LutheRun.ReImport
             // OURS side: the current project text (user edits preserved) — the caller knows it;
             // the engine (WPF-free) never reads the project.
             result.CurrentText = currentText ?? "";
+
+            // OURS-side aux files (reimport-multifile.plan.md D5): same contract as CurrentText —
+            // caller-supplied, null → empty set. Copied so a later mutation of the caller's
+            // dictionary cannot change what was captured for this run.
+            if (currentAuxFiles != null)
+            {
+                foreach (var kv in currentAuxFiles)
+                {
+                    result.CurrentAuxFiles[kv.Key] = kv.Value ?? "";
+                }
+            }
 
             // The run's options delta vs. the persisted snapshot (plan §D4.2) — the same delta
             // the differ reports, so the report and the result agree.

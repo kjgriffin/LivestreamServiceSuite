@@ -45,11 +45,21 @@ namespace LutheRun.ReImport
         public ReImportResult Result { get; set; }
     }
 
-    /// <summary>The diff state and user decisions for one aligned element (or region).</summary>
+    /// <summary>The diff state and user decisions for one aligned element (or region) — or, from the
+    /// aux-file file pass on (reimport-multifile.plan.md D2/D3), one whole aux file.</summary>
     public class ElementDiff
     {
         /// <summary>The aligned chunk (identity, provenance, marker info).</summary>
         public ImportChunk Chunk { get; set; }
+
+        /// <summary>
+        /// The file this entry belongs to — the snapshot's target-file name for main-file entries and
+        /// the aux file name for whole-file aux entries (reimport-multifile.plan.md D5). Empty when
+        /// unknown (no snapshot, or an empty <c>TargetFile</c>). The UI groups entries by this value
+        /// into section headers (Phase D); the engine stays project-blind — the main-file name travels
+        /// via the snapshot's <see cref="ImportSnapshot.TargetFile"/>, never a project read.
+        /// </summary>
+        public string FileName { get; set; } = "";
 
         /// <summary>The classification outcome (plan §D5).</summary>
         public ChunkClassification Classification { get; set; }

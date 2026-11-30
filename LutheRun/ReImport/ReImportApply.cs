@@ -141,9 +141,21 @@ namespace LutheRun.ReImport
         public CompileGateResult Gate { get; set; }
 
         /// <summary>
-        /// In-memory write-back outcome. <c>null</c> when the write never ran.
+        /// In-memory write-back outcome. <c>null</c> when the write never ran. When the write
+        /// ran, this is the MAIN file's per-file entry (the single-file contract, unchanged —
+        /// <see cref="ProjectWriteResult.Target"/> normalized exactly as the old single-target
+        /// write); the whole batch lives in <see cref="WriteBatch"/>.
         /// </summary>
         public ProjectWriteResult Write { get; set; }
+
+        /// <summary>
+        /// The whole-file-set write outcome (reimport-multifile.plan.md D6): one entry per
+        /// file written (main + aux, in Ordinal key order), the aux files actually removed
+        /// from <c>ExtraSourceFiles</c> (<see cref="ProjectBatchWriteResult.Deleted"/>), and
+        /// the aggregate <see cref="ProjectBatchWriteResult.Succeeded"/> /
+        /// <see cref="ProjectBatchWriteResult.Errors"/>. <c>null</c> when the write never ran.
+        /// </summary>
+        public ProjectBatchWriteResult WriteBatch { get; set; }
 
         /// <summary>
         /// Per-asset apply outcome. <c>null</c> when no assets were applied.
@@ -180,15 +192,18 @@ namespace LutheRun.ReImport
     /// because the gate candidate clones the live project's assets; assets applied
     /// after the gate would be missing from the gated build.</item>
     /// <item>Gate — <see cref="CompileGate.RunAsync"/> compiles a fresh candidate carrying
-    /// the merged text + the applied assets; blocks on Error diagnostics (the live project
-    /// is not mutated by the gate; the captured backup is the rollback path, R9). A block is
+    /// the whole file set (the main file + applied aux files, decided deletions applied) + the
+    /// applied assets; blocks on Error diagnostics (the live project is not mutated by the gate;
+    /// the captured backup is the rollback path, R9). A block is
     /// fatal UNLESS the caller's <c>confirmOverride</c> callback (see
     /// <see cref="ApplyAsync"/>) returns <c>true</c> — then the SAME run continues to the
     /// write step and the result is <see cref="ReImportApplyStatus.AppliedGateOverridden"/>
     /// (never a re-run: a re-run would re-capture the backup AFTER the asset mutation and
     /// re-hit the duplicate-asset guard).</item>
-    /// <item>Write — <see cref="ProjectWriter.Write"/> writes merged text into the
-    /// in-memory project (Save/Load contract: in-memory first, disk later).</item>
+    /// <item>Write — <see cref="ProjectWriter.WriteBatch"/> writes the whole file set into
+    /// the in-memory project — main + applied aux files (REPLACE semantics), decided deletions
+    /// removed, unchanged files skipped (reimport-multifile.plan.md D6; a single-file apply is
+    /// byte-identical to the old single-target write).</item>
     /// <item>Snapshot — <see cref="PostMergeSnapshot.Write"/> records the post-merge
     /// state (degrades to a warning on failure).</item>
     /// </list>
@@ -208,9 +223,11 @@ namespace LutheRun.ReImport
         /// in that case the result is <see cref="ReImportApplyStatus.AbortedMerge"/>.
         /// </param>
         /// <param name="targetFile">
-        /// Which source file to merge into and gate:
-        /// <see cref="ReImportTargets.MainFile"/> for the main .xenon body, or an
-        /// extra-source key (e.g. a hymn .xenon) from <c>Project.ExtraSourceFiles</c>.
+        /// The AUTHORITATIVE MAIN WRITE KEY: the merge's main text is gated and written under
+        /// this file — <see cref="ReImportTargets.MainFile"/> for the main .xenon body, or an
+        /// extra-source key (e.g. a hymn .xenon) from <c>Project.ExtraSourceFiles</c>. In a
+        /// multi-file apply (reimport-multifile.plan.md D6) the merge's aux files are
+        /// additionally gated and written under their own names, with its deletions applied.
         /// Null/blank is treated as a blocking guard failure
         /// (<see cref="ReImportApplyStatus.AbortedWrite"/>).
         /// </param>
@@ -373,10 +390,34 @@ namespace LutheRun.ReImport
             }
 
             // ── Step 4: Gate ──────────────────────────────────────────────────
+            // Whole-file-set gate (reimport-multifile.plan.md D6): the candidate is the EXACT
+            // post-write state — the main file under this apply's authoritative write key
+            // (targetFile — the old single-target contract), every aux file the merge
+            // materialized under its own name, and the merge's deletions applied. A single-file
+            // apply (no aux entries, no deletions) is EXACTLY the old single-target candidate,
+            // so the single-file gate behavior is unchanged.
+            var mergedFiles = new Dictionary<string, string>(StringComparer.Ordinal);
+            mergedFiles[targetFile] = merge.MergedText;
+            if (merge.MergedFiles != null)
+            {
+                foreach (KeyValuePair<string, string> file in merge.MergedFiles)
+                {
+                    // The main entry is already mapped onto the authoritative write key above;
+                    // everything else is an aux file the apply writes (plan §D6.1).
+                    if (ReImportTargets.IsMain(file.Key)
+                        || string.Equals(file.Key, targetFile, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    mergedFiles[file.Key] = file.Value ?? "";
+                }
+            }
+
             CompileGateResult gate;
             try
             {
-                gate = await CompileGate.RunAsync(project, targetFile, merge.MergedText, progress).ConfigureAwait(false);
+                gate = await CompileGate.RunAsync(project, mergedFiles, merge.DeletedFiles, progress).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -441,10 +482,16 @@ namespace LutheRun.ReImport
             }
 
             // ── Step 5: Write ─────────────────────────────────────────────────
-            ProjectWriteResult write;
+            // Whole-file-set write (reimport-multifile.plan.md D6): the main file under the
+            // authoritative write key, every applied aux file under its own name (REPLACE
+            // semantics, the same string reference), decided deletions removed, and files
+            // whose merged text equals the project's current text SKIPPED (never written —
+            // the byte-exactness rail). A single-file apply is byte-identical to the old
+            // single-target ProjectWriter.Write (main write: same guard, same replacement).
+            ProjectBatchWriteResult batch;
             try
             {
-                write = ProjectWriter.Write(project, targetFile, merge.MergedText);
+                batch = ProjectWriter.WriteBatch(project, mergedFiles, merge.DeletedFiles);
             }
             catch (Exception ex)
             {
@@ -453,13 +500,28 @@ namespace LutheRun.ReImport
                 return result;
             }
 
-            result.Write = write;
+            result.WriteBatch = batch;
 
-            if (write == null || !write.Succeeded)
+            // The single-file contract surface: the MAIN file's per-file entry (its Target is
+            // normalized to ReImportTargets.MainFile exactly as the old single-target write).
+            string mainTarget = ReImportTargets.IsMain(targetFile) ? ReImportTargets.MainFile : targetFile;
+            if (batch != null && batch.Files != null)
+            {
+                foreach (ProjectWriteResult file in batch.Files)
+                {
+                    if (file != null && string.Equals(file.Target, mainTarget, StringComparison.Ordinal))
+                    {
+                        result.Write = file;
+                        break;
+                    }
+                }
+            }
+
+            if (batch == null || !batch.Succeeded)
             {
                 result.Status = ReImportApplyStatus.AbortedWrite;
-                if (write != null && write.Errors != null)
-                    result.Errors.AddRange(write.Errors);
+                if (batch != null && batch.Errors != null)
+                    result.Errors.AddRange(batch.Errors);
                 else
                     result.Errors.Add("write returned null or failed");
                 return result;
