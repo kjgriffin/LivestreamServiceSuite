@@ -139,7 +139,7 @@ namespace SlideCreater
                     sbStatus.Background = System.Windows.Media.Brushes.CornflowerBlue;
                     break;
                 case ActionState.Building:
-                    tbActionStatus.Text = "Buildling...";
+                    tbActionStatus.Text = "Building...";
                     sbStatus.Background = System.Windows.Media.Brushes.Orange;
                     break;
                 case ActionState.SuccessBuilding:
@@ -1316,7 +1316,17 @@ namespace SlideCreater
             ofd.Filter = "LSB Service (*.html,*.htm)|*.html;*.htm";
             if (ofd.ShowDialog() == true)
             {
+                // Responsive import (responsive-statusbar.plan.md A+D): parse/serviceify/compile run on a
+                // worker task with phase labels into the status bar — the W5.1 pattern re-import already
+                // uses — so the window stays live and the bar is accurate at every phase boundary instead
+                // of freezing until "Downloading resources…". One import at a time: miimport is disabled
+                // for the run (LSBParser's static elementID counter makes concurrent runs unsafe). The
+                // project mutation below stays on the UI thread, exactly as before.
                 ActionState = ActionState.Building;
+                tbSubActionStatus.Text = "";
+                pbActionStatus.IsIndeterminate = true; // D: the bar visibly works while a phase runs
+                miimport.IsEnabled = false;
+
                 LSBParser parser = new LSBParser();
                 parser.LSBImportOptions = options;
                 if (options.UseThemedCreeds || options.UseThemedHymns)
@@ -1326,19 +1336,72 @@ namespace SlideCreater
                     options.Macros = IProjectLayoutLibraryManager.GetDefaultBundledLibraries()
                                                                  .FirstOrDefault(x => x.LibName == options.ServiceThemeLib)?.Macros ?? new Dictionary<string, string>();
                 }
-                await parser.ParseHTML(ofd.FileName);
-                parser.Serviceify(options);
+                // Compile does blocking web fetches (XenonGenerator: seasons.json when themed — the
+                // default — and the online panel definitions when enabled), so give that wait an
+                // explainable sub-label.
+                string compileSubLabel = options.OverrideRunWithSubPanelsToUseOnlineVersions
+                    ? "Fetching panel definitions from web…"
+                    : (options.UseThemedHymns || options.UseThemedCreeds)
+                        ? "Fetching season data from web…"
+                        : "";
+
+                // Progress<T> captures this window's WPF sync context, so the callback already lands on
+                // the UI thread (no Dispatcher needed) — same mechanism as W5.1 re-import.
+                IProgress<string> phases = new Progress<string>(label =>
+                {
+                    tbActionStatus.Text = "Import: " + label + "…";
+                    tbSubActionStatus.Text = label == "Compiling" ? compileSubLabel : "";
+                });
+
+                try
+                {
+                    await Task.Run(async () =>
+                    {
+                        phases.Report("Parsing");
+                        await parser.ParseHTML(ofd.FileName);
+
+                        phases.Report("Serviceifying");
+                        parser.Serviceify(options);
+
 #if DEBUG_CCUPRESETDESIGNER
-                // at this point we should allow user to import/assign/add CCU stuff
-                CCUPresetDesignerWindow ccuDesigner = new CCUPresetDesignerWindow();
-                ccuDesigner.ShowDialog();
+                        // at this point we should allow user to import/assign/add CCU stuff — a modal WPF
+                        // dialog, so it must run on the UI thread even though the pipeline is on a worker.
+                        Dispatcher.Invoke(() =>
+                        {
+                            var ccuDesigner = new CCUPresetDesignerWindow();
+                            ccuDesigner.ShowDialog();
+                        });
 #endif
-                parser.CompileToXenon();
-                ActionState = ActionState.Downloading;
-                await parser.LoadWebAssets(_proj.CreateImageAsset);
+
+                        phases.Report("Compiling");
+                        parser.CompileToXenon();
+                    });
+
+                    ActionState = ActionState.Downloading;
+                    tbSubActionStatus.Text = ""; // clear the compile sub-label (the state setter doesn't)
+                    await parser.LoadWebAssets(_proj.CreateImageAsset);
+                }
+                catch (Exception ex)
+                {
+                    // ParseHTML swallows its own failures, so a throw here is a real pipeline fault.
+                    ActionState = ActionState.ErrorBuilding;
+                    pbActionStatus.IsIndeterminate = false;
+                    pbActionStatus.Value = 0;
+                    miimport.IsEnabled = true;
+                    MessageBox.Show(
+                        "The import failed during parse/compile or asset download.\r\n\r\n" + ex,
+                        "Import LSB Service — Failed",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Error);
+                    return;
+                }
+
                 MarkDirty();
                 ShowProjectAssets();
+                pbActionStatus.IsIndeterminate = false;
+                pbActionStatus.Value = 0;
                 ActionState = ActionState.Ready;
+                miimport.IsEnabled = true;
                 // check the option to import into new file?
                 // otherwise we'll overwrite the main file
                 // update views
