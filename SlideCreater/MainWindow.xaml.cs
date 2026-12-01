@@ -1637,6 +1637,20 @@ namespace SlideCreater
                 return;
             }
 
+            // Unsaved source edits live only in the open editor buffers until render/save syncs them
+            // into _proj (RenderSlides:321, TrustySave:2114) — and this flow reads _proj as the
+            // CURRENT side. Converge them first (reimport-unsaved-edits.plan.md), or the diff is
+            // computed against pre-edit text and an apply silently drops unsaved edits. Same
+            // sequence as RenderSlides:321-331.
+            _editorTabManager.UpdateProjectSourceFromEditors();
+            tbSubActionStatus.Text = "Saving current state…";
+            TryAutoSave();
+            if (!m_agressive_autosave_enabled)
+            {
+                await TryFullAutoSave();
+            }
+            tbSubActionStatus.Text = "";
+
             // Macros (mirrors ClickImportService): set BEFORE OptionsSnapshot.Capture so the
             // run's options delta is computed against the live map (R10).
             if (options.UseThemedCreeds || options.UseThemedHymns)

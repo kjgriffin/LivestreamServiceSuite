@@ -1501,6 +1501,24 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ---
 
+### R62 — Re-import sees unsaved source edits (sync + save prologue; bug fix)
+
+**Setup:** a project imported from an LSB service (snapshot stored). Open `main.xenon` in the source tabs, and one aux file in a tab for the multi-file shape. Plus one run with no open tabs / nothing edited as the regression gate.
+
+1. **Unsaved edits are now visible to re-import.** Make an identifiable edit in an open source tab (do NOT render or save) → start Re-Import LSB Service… and pick the same HTML: the CURRENT pane shows the edit — before the fix it showed pre-edit text and the edit was absent from the diff entirely.
+2. **Apply preserves them.** Apply defaults/selection → the merged file contains the edit where applicable, and the refreshed editor tab still shows it (nothing clobbered by `RefreshAllTextViews`).
+3. **Undo round-trips them.** Undo the re-import → restores the pre-merge state INCLUDING the edit (the pre-merge backup is now captured from the synced project).
+4. **Cancel is clean.** Cancel at the diff window → project byte-identical; the edit remains in both buffer and `_proj`; status bar returns to Ready.
+5. **Pre-run save feedback.** In non-aggressive autosave mode, a "Saving current state…" sub-label shows while the full autosave runs before the engine starts; in default aggressive mode it flashes briefly (background autosave) — either way the engine's phase labels ("Re-import: Parsing…") take over immediately after.
+6. **No unsaved edits → unchanged.** With no open tabs / nothing edited, the prologue is a no-op and the run proceeds exactly as before.
+
+**Expect:** re-import always diffs against what the operator actually has in their editor — no render-first workaround needed; apply/undo/cancel all preserve unsaved edits.
+- Gates: build **0 errors / 339 warnings** (baseline); engine tests **528/528** (no engine change this round — render-side only).
+
+**Note:** WPF-only (`MainWindow.xaml.cs`). Mechanism: `ClickReImportLSBService` now runs the RenderSlides:321–331 prologue after the file picker and before any CURRENT-side read — `_editorTabManager.UpdateProjectSourceFromEditors()` (buffers → `_proj`; SourceEditorTabManager.cs:178) + `TryAutoSave()` (+ awaited `TryFullAutoSave()` in non-aggressive mode), with a "Saving current state…" sub-label around the save. Re-import reads `_proj.SourceCode` / `ExtraSourceFiles` as CURRENT (`ResolveTargetText`, the `currentAuxFiles` loop), so without this the diff was computed against pre-edit text and an apply silently dropped unsaved edits (ProjectWriter writes in-memory + `RefreshAllTextViews` clobbered the buffers; the pre-merge backup captured the same stale state). Known limitation (documented): edits typed DURING review — the diff window is non-modal — are still not in the report; follow-up candidates in reimport-unsaved-edits.plan.md.
+
+---
+
 ## 4. Deferred items visible in this matrix (for the log, not failures)
 
 - **W5.1 options-delta review panel (plan §10.3, row :482):** still deferred — see R7's v1-rule note. The W5.1 *progress* fragment (status-bar phase labels) **is** in this build (R17).
@@ -1580,5 +1598,6 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R59 Multi-file UI polish (aux-row file identification · source-order file separators · per-stretch ±10 context controls; supersedes R53's global stepper) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
 | R60 three-way viewer: wheeling over data rows scrolls vertically (bug fix — per-pane horizontal viewers swallowed the wheel event) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
 | R61 merge pane: single-line row height matching the diff pane + multi-line editing restored (D12; display strips only the final terminator, commit re-terminates every visual line) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
+| R62 re-import sees unsaved source edits (sync + save prologue before the CURRENT-side read; bug fix — no render-first workaround needed) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.
