@@ -220,8 +220,9 @@ namespace LutheRun.ReImport.Tests
 
         /// <summary>
         /// A hand-built accepted report whose single ADDED element adopts <paramref name="source"/>
-        /// verbatim (the W4.1 <c>ReWrap</c> path: no span in the run text + no marker id → the body
-        /// is emitted as-is, with the merge's own two non-blocking warnings).
+        /// verbatim. It carries no chunk and no per-side geometry, so v2's merge takes the stored-body
+        /// fallback (element-tracking-v2.plan.md §D5 — nothing is ever re-wrapped) with one
+        /// non-blocking warning.
         /// </summary>
         static ReImportDiffReport LordsPrayerReport(string source)
         {
@@ -354,11 +355,13 @@ namespace LutheRun.ReImport.Tests
             Assert.IsTrue(result.Succeeded);
             Assert.HasCount(0, result.Errors, "success implies no blocking errors. Got: " + Describe(result.Errors));
 
-            // Merge: the adopted body is emitted verbatim (the ReWrap path — no span, no marker id).
+            // Merge: the adopted body is emitted verbatim. The hand-built report carries no NEW-side
+            // geometry, so v2's merge emits the entry's stored body with one non-blocking warning —
+            // nothing is ever re-wrapped (element-tracking-v2.plan.md §D5).
             Assert.IsNotNull(result.Merge, "the merge step ran");
             Assert.IsTrue(result.Merge.Succeeded, "Errors: " + Describe(result.Merge.Errors));
             Assert.AreEqual(source, result.Merge.MergedText, "the hand-built ADDED/AdoptNew body is emitted verbatim");
-            Assert.HasCount(2, result.Merge.Warnings, "the ReWrap path records its two merge warnings (not blocking). Got: " + Describe(result.Merge.Warnings));
+            Assert.HasCount(1, result.Merge.Warnings, "the no-geometry fallback records one merge warning (not blocking). Got: " + Describe(result.Merge.Warnings));
 
             // Backup: captured in-memory; unsaved project → synthesized successful no-zip result.
             Assert.IsNotNull(result.Backup, "the backup is always captured (the undo path)");
@@ -748,18 +751,36 @@ namespace LutheRun.ReImport.Tests
 
         const string SrcA = "a1b2c3d4e5f60718";
 
-        /// <summary>An element chunk span with realistic markers (<c>type</c>/<c>src</c>) — exactly as the generator emits it.</summary>
-        static string El(string id, string src, string type, string body)
-        {
-            return XenonMarkerWriter.WrapChunk(id, body, type, null, 0, false, src, null);
-        }
+        /// <summary>
+        /// The main file's text — the proven LordsPrayer element in its unmarked v2 emission form (the W0.1/W4.4
+        /// recipe: it compiles when the project carries the HCLogo-white asset). The body carries its own
+        /// trailing newline, exactly as <c>XenonGenerator</c> emits every element body. The apply gate
+        /// COMPILES the candidate, so every apply-level fixture must be real Xenon, not a bare word.
+        /// </summary>
+        static string MainText() => JoinLines(LordsPrayerLines) + Environment.NewLine;
 
         /// <summary>
-        /// The main file's text — the proven LordsPrayer element wrapped in provenance markers (the W0.1/W4.4
-        /// recipe: it compiles when the project carries the HCLogo-white asset). The apply gate COMPILES the
-        /// candidate, so every apply-level fixture must be real Xenon, not a bare word.
+        /// The main file's NEW/BASE-side chunk list (element-tracking-v2.plan.md §D4): the single el-1 element
+        /// whose body IS the whole generated text, stamped with its line range in that text — exactly what
+        /// <c>PipelineRunner.NewChunksFromEmission</c> produces for a one-element file.
         /// </summary>
-        static string MainText() => El("el-1", SrcA, "LSBElementLordsPrayer", JoinLines(LordsPrayerLines));
+        static List<ImportChunk> MainChunks(string text)
+        {
+            string t = text ?? "";
+            return new List<ImportChunk>
+            {
+                new ImportChunk
+                {
+                    Id = "el-1",
+                    Type = "LSBElementLordsPrayer",
+                    SourceFingerprint = SrcA,
+                    XenonCode = t,
+                    LineStart = 1,
+                    LineEnd = LineGeometry.CountLines(t),
+                    Marked = true,
+                },
+            };
+        }
 
         /// <summary>A minimal compilable panel file (the proven customdraw shape), versioned by its text line.</summary>
         static string PanelFile(string label, string line) => JoinLines(new[]
@@ -836,6 +857,53 @@ namespace LutheRun.ReImport.Tests
             return e!;
         }
 
+        /// <summary>
+        /// A consistent v2 snapshot over an unmarked BASE main text with whole-file aux BASEs
+        /// (element-tracking-v2.plan.md §D4 test convention): the single el-1 element unit covers the whole
+        /// generated file (the LordsPrayer body IS the entire emission — one chunk, no uncovered lines), and
+        /// each aux file becomes an auxfile unit. Mirrors <c>ImportSnapshotBuilder</c>'s geometry derivation;
+        /// the differ's re-anchor then resolves the units against the live current text exactly as in production.
+        /// </summary>
+        static ImportSnapshot MainSnapshot(string targetFile, string baseText, Dictionary<string, string> auxContents)
+        {
+            var snap = new ImportSnapshot { TargetFile = targetFile, BaseText = baseText ?? "" };
+
+            int mainLines = LineGeometry.CountLines(baseText ?? "");
+            var unit = new TrackedUnit
+            {
+                Kind = TrackedUnit.KindElement,
+                Id = "el-1",
+                File = targetFile,
+                StartLine = 1,
+                EndLine = mainLines,
+            };
+            unit.LineCount = mainLines;
+            unit.Sha256 = OptionsHasher.Sha256Hex(mainLines > 0 ? LineGeometry.Slice(baseText ?? "", 1, mainLines) : "");
+            snap.TrackedUnits.Add(unit);
+
+            if (auxContents != null)
+            {
+                foreach (KeyValuePair<string, string> kv in auxContents)
+                {
+                    string text = kv.Value ?? "";
+                    int lines = LineGeometry.CountLines(text);
+                    snap.AuxFileContents[kv.Key] = text;
+                    snap.TrackedUnits.Add(new TrackedUnit
+                    {
+                        Kind = TrackedUnit.KindAuxFile,
+                        Id = "aux:" + kv.Key,
+                        File = kv.Key,
+                        StartLine = 1,
+                        EndLine = lines,
+                        LineCount = lines,
+                        Sha256 = OptionsHasher.Sha256Hex(text),
+                    });
+                }
+            }
+
+            return snap;
+        }
+
         [TestMethod]
         public async Task MultiFileApply_WritesChangedAux_DeletesDecided_SkipsUnchanged()
         {
@@ -859,9 +927,8 @@ namespace LutheRun.ReImport.Tests
             proj.ExtraSourceFiles[AuxB] = auxBOld;
 
             // Seed the prior snapshot (the state an earlier import/merge left behind): BASE text + aux BASEs.
-            var prior = new ImportSnapshot { TargetFile = "main.xenon" };
-            prior.AuxFiles.Add(new SnapshotAuxFile { Name = AuxA, Sha256 = OptionsHasher.Sha256Hex(auxAOld), LineCount = 10 });
-            prior.AuxFiles.Add(new SnapshotAuxFile { Name = AuxB, Sha256 = OptionsHasher.Sha256Hex(auxBOld), LineCount = 10 });
+            var prior = MainSnapshot("main.xenon", mainText,
+                new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld });
             ImportSnapshotCodec.WriteToProject(proj, prior, mainText,
                 new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld });
 
@@ -872,8 +939,8 @@ namespace LutheRun.ReImport.Tests
                 BaseText = mainText,
                 CurrentText = proj.SourceCode,
                 NewText = mainText,
-                BaseElements = XenonMarkerParser.Parse(mainText).Chunks,
-                NewElements = XenonMarkerParser.Parse(mainText).Chunks,
+                BaseElements = MainChunks(mainText),
+                NewElements = MainChunks(mainText),
                 CurrentAuxFiles = new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld },
                 NewAuxFiles = new Dictionary<string, string> { [AuxA] = auxANew },
             };
@@ -940,9 +1007,8 @@ namespace LutheRun.ReImport.Tests
             proj.ExtraSourceFiles[AuxB] = auxBOld;
 
             // Seed the prior snapshot so the differ has a BASE side for both panel files.
-            var prior = new ImportSnapshot { TargetFile = "main.xenon" };
-            prior.AuxFiles.Add(new SnapshotAuxFile { Name = AuxA, Sha256 = OptionsHasher.Sha256Hex(auxAOld), LineCount = 10 });
-            prior.AuxFiles.Add(new SnapshotAuxFile { Name = AuxB, Sha256 = OptionsHasher.Sha256Hex(auxBOld), LineCount = 10 });
+            var prior = MainSnapshot("main.xenon", mainText,
+                new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld });
             ImportSnapshotCodec.WriteToProject(proj, prior, mainText,
                 new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld });
 
@@ -951,8 +1017,8 @@ namespace LutheRun.ReImport.Tests
                 BaseText = mainText,
                 CurrentText = proj.SourceCode,
                 NewText = mainText,
-                BaseElements = XenonMarkerParser.Parse(mainText).Chunks,
-                NewElements = XenonMarkerParser.Parse(mainText).Chunks,
+                BaseElements = MainChunks(mainText),
+                NewElements = MainChunks(mainText),
                 CurrentAuxFiles = new Dictionary<string, string> { [AuxA] = auxAOld, [AuxB] = auxBOld },
                 NewAuxFiles = new Dictionary<string, string> { [AuxA] = auxANew },
             };
@@ -993,14 +1059,15 @@ namespace LutheRun.ReImport.Tests
             ImportSnapshotCodec.WriteToProject(proj, new ImportSnapshot { TargetFile = "main.xenon" },
                 proj.SourceCode, new Dictionary<string, string> { [AuxName] = NamedScriptAux() });
 
-            // The run: same main; this run no longer generates the panel file → REMOVED (delete by default).
+            // The run: same main (no tracked elements — the seeded snapshot carries no units); this run
+            // no longer generates the panel file → REMOVED (delete by default).
             var run = new ReImportResult
             {
                 BaseText = proj.SourceCode,
                 CurrentText = proj.SourceCode,
                 NewText = proj.SourceCode,
-                BaseElements = XenonMarkerParser.Parse(proj.SourceCode).Chunks,
-                NewElements = XenonMarkerParser.Parse(proj.SourceCode).Chunks,
+                BaseElements = new List<ImportChunk>(),
+                NewElements = new List<ImportChunk>(),
                 CurrentAuxFiles = new Dictionary<string, string> { [AuxName] = NamedScriptAux() },
             };
 
@@ -1041,9 +1108,11 @@ namespace LutheRun.ReImport.Tests
             proj.Assets.Add(StubLogo()); // the LordsPrayer element's HCLogo-white asset (the W0.1/W4.4 recipe)
             proj.ExtraSourceFiles[AuxName] = auxOld;
 
-            // Seed the prior snapshot (the state an earlier import left behind).
-            ImportSnapshotCodec.WriteToProject(proj, new ImportSnapshot { TargetFile = "main.xenon" },
-                mainText, new Dictionary<string, string> { [AuxName] = auxOld });
+            // Seed the prior snapshot (the state an earlier import left behind): BASE text + aux BASE.
+            var prior = MainSnapshot("main.xenon", mainText,
+                new Dictionary<string, string> { [AuxName] = auxOld });
+            ImportSnapshotCodec.WriteToProject(proj, prior, mainText,
+                new Dictionary<string, string> { [AuxName] = auxOld });
 
             // Run 1: the new import regenerates the same main; the panel definitions changed →
             // GENERATED_UPDATED (adopt by default).
@@ -1052,8 +1121,8 @@ namespace LutheRun.ReImport.Tests
                 BaseText = mainText,
                 CurrentText = proj.SourceCode,
                 NewText = mainText,
-                BaseElements = XenonMarkerParser.Parse(mainText).Chunks,
-                NewElements = XenonMarkerParser.Parse(mainText).Chunks,
+                BaseElements = MainChunks(mainText),
+                NewElements = MainChunks(mainText),
                 CurrentAuxFiles = new Dictionary<string, string> { [AuxName] = auxOld },
                 NewAuxFiles = new Dictionary<string, string> { [AuxName] = auxNew },
             };
@@ -1079,13 +1148,15 @@ namespace LutheRun.ReImport.Tests
                 BaseText = mainText,
                 CurrentText = proj.SourceCode,
                 NewText = mainText,
-                BaseElements = XenonMarkerParser.Parse(mainText).Chunks,
-                NewElements = XenonMarkerParser.Parse(mainText).Chunks,
+                BaseElements = MainChunks(mainText),
+                NewElements = MainChunks(mainText),
                 CurrentAuxFiles = new Dictionary<string, string> { [AuxName] = auxNew },
                 NewAuxFiles = new Dictionary<string, string> { [AuxName] = auxNew },
             };
 
             ReImportDiffReport report2 = ThreeWayChunkDiffer.Diff(run2, snapAfter);
+            // Zero CHANGES: every tracked entry is UNCHANGED — and no USER_OWNED entries at all, because
+            // the post-merge snapshot's el-1 unit covers the whole unmarked file (no uncovered lines).
             Assert.IsTrue(report2.Elements.All(e => e != null && e.Classification == ChunkClassification.UNCHANGED),
                 "run 2 sees zero changed elements and zero changed aux files. Got: " +
                 string.Join(" ; ", report2.Elements.Where(e => e != null).Select(e => (e.Chunk?.Id ?? "?") + "=" + e.Classification)));

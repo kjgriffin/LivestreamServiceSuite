@@ -1519,6 +1519,102 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ---
 
+### R63 — Clean import: no marker lines anywhere; output identical to legacy unmarked (v2 emission)
+
+**Setup:** a fresh project directory and an LSB service HTML previously imported under v1 with provenance markers off (so the known-good unmarked output exists for comparison), or any bundled fixture.
+
+1. **No markers in the target.** Import the service → open the generated `main.xenon` and every aux file, search for `@lsb-import`: zero hits — v2 emission is always clean; there is no provenance option to turn it on (the old `EmitProvenance` setting is gone).
+2. **Compiles identically.** Build/render the project: identical result to the legacy unmarked output of the same service + options (G1: pipeline output is byte-identical to the `-legacy.xenon` goldens).
+3. **Snapshot stored as v2.** Open the project's `.trusty.zip` in an archive tool: `xtra/lsbimport.json` carries `"formatVersion": 2`, a `$schema` of `lsbimport/2`, and a `trackedUnits[]` index (one unit per element, region, and aux file); no marker text anywhere in the zip either.
+
+**Expect:** import output is indistinguishable from today's clean output — markers exist only as an internal index inside the snapshot, never in generated code; single-file projects show identical diff chrome to before.
+- Gates: build **0 errors / 339 warnings**; engine tests **576/576** (+48 vs R62's 528 — element-tracking-v2 Phases A–D).
+
+**Note:** WPF + engine (emission side, Phase A): the generator always emits clean chunks; `PipelineRunner` builds NewElements/BaseElements from the chunk list + index and a concatenation consistency check replaces the marker gate. Engine half unit-tested: G1 golden byte-exactness (`IdempotenceG6Tests`) + schema v2 codec round-trip / integrity tests.
+
+### R64 — Edit tracking: USER_EDITED with span tinted at its shifted position (v2 re-anchor)
+
+**Setup:** a project imported from an LSB service (snapshot stored); `main.xenon` open in the source tab.
+
+1. **Shift positions first.** Insert a few free lines near the top of the file (above the element you'll edit), so every element's line numbers move away from their snapshot positions; save.
+2. **Edit one element by hand.** Change one line inside one hymn element's body; save.
+3. **Re-import shows it USER_EDITED at its new position.** Start Re-Import LSB Service… with the same HTML: the entry is classified USER_EDITED and in the three-way viewer the tinted span sits at the element's CURRENT position — the line numbers match your editor, not the old snapshot positions (the span now comes from the report's per-side ranges; no marker text scanning).
+4. **Keep-current preserves the edit byte-exact.** Apply keep-current for that entry → the merged file contains your edited line exactly and nothing else in the element changed (diff against pre-merge: only your intended lines); undo restores the pre-merge state.
+
+**Expect:** edits are tracked across position shifts; the tinted span is exact on every side; keep-current never rewrites user bytes.
+- Gates: build **0 errors / 339 warnings**; engine tests **576/576**.
+
+**Note:** WPF + engine (`LSBReImportDiffUI.ThreeWay.cs` `LocateFileContext` now reads the report's per-side ranges — `entry.BaseStartLine/BaseEndLine`, `CurrentStartLine/CurrentEndLine`, `NewStartLine/NewEndLine`; 0/0 = absent side; the old `XenonMarkerParser.TryFindSpan` + stored-hint fallback is retired). Engine half unit-tested: `ElementTrackerTests` edit scenarios (regions at shifted positions) + `ThreeWayChunkDifferTests` USER_EDITED rows.
+
+### R65 — Move tracking: no false REMOVED+ADDED pair, "moved" badge, structure follows NEW order (v2 relocation fallback)
+
+**Setup:** a project imported from an LSB service with at least three elements in `main.xenon`.
+
+1. **Move an element.** Cut one element's whole block and paste it later in the file (e.g., last); while you're there, change one line inside it; save.
+2. **Re-import pairs it — no false pair.** Start Re-Import with the same HTML: exactly ONE entry for that element (no REMOVED + ADDED pair), classified by its text (USER_EDITED here), carrying the "moved in your project" badge — on the sidebar row's meta line and as a Details-tab chip explaining the relocation guess.
+3. **Keep-current keeps the edit; structure follows NEW.** Apply keep-current → the merged file contains your edited line byte-exact, and the element's POSITION follows the new service order (its generated slot), not where you pasted it — bodies follow decisions, placement follows report order. Leaving it in Auto state gives the same result: §D8 never auto-adopts on a relocation guess alone (the default is forced to KeepCurrent).
+4. **Unmoved neighbors are clean.** The other elements show no badge and classify as usual.
+
+**Expect:** cut-and-paste moves are recognized by the relocation fallback; worst case degrades to today's REMOVED+ADDED pair the user re-associates — never data loss.
+- Gates: build **0 errors / 339 warnings**; engine tests **576/576**.
+
+**Note:** WPF + engine (`ElementTracker.Reanchor` relocation fallback — strict 0.9 Dice threshold + proximity tie-break; the badge is the additive `ElementDiff.Relocated` flag set in `ThreeWayChunkDiffer.MakePairEntry`/`MakeRemovedEntry`; §D8 rail forces KeepCurrent for a relocated unit whose default would adopt-new or delete). Engine half unit-tested: `ElementTrackerTests.PureMove_Relocated_OthersExact` + the new `ThreeWayChunkDifferTests.Relocated_*` rows.
+
+### R66 — User-owned text survives an adopt-new merge verbatim (v2 user-owned runs)
+
+**Setup:** a project imported from an LSB service; two adjacent elements in `main.xenon`.
+
+1. **Insert free lines between two elements.** Type a few lines of your own text directly between element A's last line and element B's first line (not inside either body); save.
+2. **Re-import shows a USER_OWNED entry.** Start Re-Import with the same HTML: your lines appear as their OWN row (USER_OWNED), attributed to neither neighbor; the neighbors classify normally.
+3. **Adopt NEW for both neighbors, apply.** Set A and B to adopt-new (the service changed them — or force the pick) and apply → the merged file contains BOTH adopted bodies AND your free lines verbatim at their position between them (spliced by the slot algorithm anchored on current-side ranges).
+
+**Expect:** user text typed between elements is never swallowed, reordered away, or re-wrapped — it survives an all-adopt merge byte-exact.
+- Gates: build **0 errors / 339 warnings**; engine tests **576/576**.
+
+**Note:** WPF + engine (`ElementTracker.Reanchor` emits unmapped current lines as user-owned runs; `MergeRunner` splices them via the slot algorithm — after the nearest preceding surviving unit, else before the nearest following one, else append with a "could not be placed" warning). Engine half unit-tested: `MergeRunnerTests` user-owned-splicing rows + `ElementTrackerTests` insertion scenarios.
+
+### R67 — Aux-file edits far apart → one whole-file entry, separate hunks (unified tracking)
+
+**Setup:** a project imported from an LSB service that generates at least one aux file (`LSBImport-Panels.xenon`); open it in the source tab.
+
+1. **Edit two distant sections.** Change one line near the top of the panel file and insert a block near the bottom (far apart, so they are separate hunks under any diff); save.
+2. **One whole-file entry with separate hunks.** Start Re-Import: exactly ONE aux row for that file (the whole file is the diff unit), whose changes render as two separate hunk regions in the three-way viewer / merge pane — not one fused change and not per-section rows.
+3. **Per-hunk picks work over the panel file.** In the merge pane, adopt NEW for one hunk and keep CURRENT for the other → apply: the merged panel file contains exactly that mix (R55 behavior, now produced by unified tracking instead of marker parsing).
+
+**Expect:** aux files behave as whole-file diff units with git-style hunks; per-hunk decisions compose correctly.
+- Gates: build **0 errors / 339 warnings**; engine tests **576/576**.
+
+**Note:** WPF + engine (auxfile units in `TrackedUnits[]` — Phase A; the differ's file pass classifies whole-file texts and computes hunks over them). Engine half unit-tested: `ThreeWayChunkDifferTests` aux-file rows (whole-file classification matrix, separate hunks) + `MergeRunnerTests` aux apply.
+
+### R68 — Idempotence: second run shows zero changed units, zero user-owned deltas (G6 via v2)
+
+**Setup:** a project imported from an LSB service with no local edits since the last apply (or straight after a fresh import).
+
+1. **Apply all defaults.** Re-import + Apply defaults → merged output equals the current file byte-for-byte (nothing to change).
+2. **Second run is empty.** Start Re-Import again: every entry UNCHANGED, zero USER_OWNED rows — summary bar reads "N elements: N unchanged"; no changed units, no user-owned deltas.
+3. **Output stable.** Apply defaults on the second run → project byte-identical (G6 idempotence through the v2 path).
+
+**Expect:** re-import is a fixed point on an unedited project — running it twice changes nothing.
+- Gates: build **0 errors / 339 warnings**; engine tests **576/576**.
+
+**Note:** WPF + engine (v2 merge of all-defaults over an unchanged project = identity). Engine half unit-tested: `IdempotenceG6Tests` v2-path identity over all three fixtures + `ReImportApplyTests` run-2 idempotence pin (all UNCHANGED / zero USER_OWNED).
+
+### R69 — Degradation rails: sabotaged element keeps user content; corrupt snapshot blocks re-import (§D8)
+
+**Setup:** a project imported from an LSB service (snapshot stored); keep a copy of the project file for the zip-corruption half.
+
+1. **Sabotage an element.** Replace one whole element's body with unrelated text (paste a paragraph of prose in its place); save. The unit no longer maps and relocation fails → absent.
+2. **Same HTML → USER_EDITED row, user content preserved.** Re-import from the same service: the entry is classified USER_EDITED (the deleted-chunk rule for T==B); apply defaults → your replacement text survives verbatim as its own USER_OWNED entry, and the element itself is restored from the snapshot's BASE — nothing auto-adopted over unrecognizable content.
+3. **Changed HTML → CONFLICT row.** Save a copy of the service HTML with one line changed inside that same element; re-import from it → the entry is CONFLICT (both sides differ from base); keep-defaults still preserves your replacement text verbatim — never auto-adopted, never auto-deleted over unrecognizable content.
+4. **Corrupt the snapshot zip.** In a copy of the project, open `<project>.trusty.zip` with an archive tool and flip one hex character inside any `sha256` field of the `xtra/lsbimport.json` entry (or truncate it); save. Start Re-Import on that project → blocked before the diff window with a clear "Import snapshot integrity check failed … the snapshot is corrupt; re-import is unavailable until the service is imported again" message; the project is untouched and re-import stays disabled (§10.5) until a fresh import stores a new snapshot.
+
+**Expect:** every §D8 failure mode degrades to a safe, user-visible outcome — never guessed, never data loss: unrecognizable content is never auto-adopted or auto-deleted over, and a corrupt index blocks the run with a clear message instead of guessing.
+- Gates: build **0 errors / 339 warnings**; engine tests **576/576**.
+
+**Note:** WPF + engine (read-time integrity check in `ImportSnapshotCodec` — sha256/range/order/companion checks; the guard form surfaces the message via `TryReadFromProject` → §10.5 block in `MainWindow.ClickReImportLSBService`). Engine half unit-tested: schema v2 integrity tests + `ElementTrackerTests.DegradedMapping_AllUnitsTrackingDegraded_NoOwnedRuns` (cap degradation) — the absent-unit rows are pinned by the differ's deleted-chunk matrix tests (`UserEdited_WhenUserDeletedChunkAndTheirsEqualsBase`, `Conflict_WhenUserDeletedChunkAndTheirsDiffers`).
+
+---
+
 ## 4. Deferred items visible in this matrix (for the log, not failures)
 
 - **W5.1 options-delta review panel (plan §10.3, row :482):** still deferred — see R7's v1-rule note. The W5.1 *progress* fragment (status-bar phase labels) **is** in this build (R17).
@@ -1599,5 +1695,12 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R60 three-way viewer: wheeling over data rows scrolls vertically (bug fix — per-pane horizontal viewers swallowed the wheel event) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
 | R61 merge pane: single-line row height matching the diff pane + multi-line editing restored (D12; display strips only the final terminator, commit re-terminates every visual line) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
 | R62 re-import sees unsaved source edits (sync + save prologue before the CURRENT-side read; bug fix — no render-first workaround needed) | | | WPF-only (render-side); gates: build 0/339, engine tests 528/528 (no engine change this round) |
+| R63 clean import: no `@lsb-import` lines anywhere; output identical to legacy unmarked (v2 emission) | | | WPF + engine (Phase A); gates: build 0/339, engine tests 576/576 (+48 vs R62's 528 — element-tracking-v2 Phases A–D) |
+| R64 edit tracking: USER_EDITED with span tinted at its shifted position (v2 re-anchor; report per-side ranges replace TryFindSpan) | | | WPF + engine (Phase B/D); gates: build 0/339, engine tests 576/576 |
+| R65 move tracking: no false REMOVED+ADDED pair, "moved in your project" badge, structure follows NEW order (relocation fallback + §D8 rail) | | | WPF + engine (Phase B/D); gates: build 0/339, engine tests 576/576 |
+| R66 user-owned text survives an adopt-new merge verbatim (user-owned runs spliced by the slot algorithm) | | | WPF + engine (Phase C); gates: build 0/339, engine tests 576/576 |
+| R67 aux-file edits far apart → one whole-file entry, separate hunks (R55 behavior via unified tracking) | | | WPF + engine (Phases A/C); gates: build 0/339, engine tests 576/576 |
+| R68 idempotence: second run shows zero changed units, zero user-owned deltas (G6 via v2) | | | WPF + engine (Phase C); gates: build 0/339, engine tests 576/576 |
+| R69 degradation rails: sabotaged element keeps user content; corrupt snapshot zip blocks re-import with a clear message (§D8) | | | WPF + engine (Phases A/D); gates: build 0/339, engine tests 576/576 |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

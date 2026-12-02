@@ -18,7 +18,7 @@ namespace LutheRun.ReImport
         /// <summary>OURS: the current project text of the target file (possibly user-edited).</summary>
         public string CurrentText { get; set; } = "";
 
-        /// <summary>THEIRS: the new pipeline run's text (with provenance markers).</summary>
+        /// <summary>THEIRS: the new pipeline run's text (unmarked, v2 G1).</summary>
         public string NewText { get; set; } = "";
 
         /// <summary>
@@ -43,10 +43,10 @@ namespace LutheRun.ReImport
         /// </summary>
         public List<string> Warnings { get; set; } = new List<string>();
 
-        /// <summary>BASE-side chunks, in document order (from the snapshot index + markers in the base text).</summary>
+        /// <summary>BASE-side chunks, in document order (from the snapshot's tracked units over the base text).</summary>
         public List<ImportChunk> BaseElements { get; set; } = new List<ImportChunk>();
 
-        /// <summary>THEIRS-side chunks, in document order (from the markers in the new text).</summary>
+        /// <summary>THEIRS-side chunks, in document order (from the run's emission chunks).</summary>
         public List<ImportChunk> NewElements { get; set; } = new List<ImportChunk>();
 
         /// <summary>

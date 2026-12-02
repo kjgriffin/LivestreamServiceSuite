@@ -54,8 +54,8 @@ namespace LutheRun.ReImport
     /// Aligns the BASE (last-import) and THEIRS (new-run) chunk sequences into identity pairs
     /// (plan §D2, W3.1):
     /// <list type="number">
-    /// <item><b>Exact fingerprint match</b> — the sha1 fingerprint is equal (the marker carries its
-    /// first 16 hex as the <c>src</c> key, 64 bits — collision-safe; the snapshot carries all 40)
+    /// <item><b>Exact fingerprint match</b> — the sha1 fingerprint is equal (the unit record carries its
+    /// first 16 hex as the <c>src</c> key, 64 bits — collision-safe; the snapshot index carries all 40)
     /// → same element, <see cref="AlignedChunkPair.ExactMatch"/> = true.</item>
     /// <item><b>Mismatch fallback</b> — same non-empty <see cref="ImportChunk.Type"/> and chunk-text
     /// similarity ≥ <see cref="FuzzySimilarityThreshold"/> (0.7) → same element, flagged as a guess
@@ -71,9 +71,9 @@ namespace LutheRun.ReImport
     /// regions (<c>sys:*</c> ids) pair by id — their identity is the id, not a fingerprint.
     /// <para>
     /// Pure: no I/O, no DOM access, never throws on empty chunk lists (only on a threshold outside
-    /// 0..1). Pass the marked chunks — <c>XenonMarkerParseResult.Chunks</c> — in document order;
-    /// unmarked (user-owned) chunks are filtered out and stay the merge runner's to preserve
-    /// verbatim (plan §7 R2).
+    /// 0..1). Pass the tracked chunk lists — BASE from the snapshot index, NEW from the run's
+    /// emission chunks — in document order; user-owned text never reaches the aligner and stays the
+    /// merge runner's to preserve verbatim (plan §7 R2).
     /// </para>
     /// </summary>
     public static class ChunkAligner
@@ -252,8 +252,8 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// Plan §D2 step 1: exact fingerprint identity. The marker carries the first 16 hex of the
-        /// sha1 (the <c>src</c> key — 64 bits, collision-safe); the snapshot index carries all 40.
+        /// Plan §D2 step 1: exact fingerprint identity. The unit record carries the first 16 hex of
+        /// the sha1 (the <c>src</c> key — 64 bits, collision-safe); the snapshot index carries all 40.
         /// Any combination matches when the shorter value is a prefix of the longer.
         /// </summary>
         static bool IsExactMatch(ImportChunk baseChunk, ImportChunk theirsChunk)

@@ -9,16 +9,17 @@ namespace LutheRun.ReImport
     /// non-element system region (header, seasonal macros, pilot block, boilerplate).
     ///
     /// Extends the shape of <see cref="LutheRun.Wizard.XenonChunkMappedToSource"/> (the chunk model
-    /// precedent at <c>LutheRun\Wizard\LSBReCompiler.cs:90</c>) with provenance-marker identity
+    /// precedent at <c>LutheRun\Wizard\LSBReCompiler.cs:90</c>) with tracked-unit identity
     /// (plan §D1) and diff state (plan §D5).
     ///
-    /// The <c>/// @lsb-import v1</c> markers in the text are the source of truth for chunk
-    /// boundaries (plan §D1); this object is what the marker parser, the three-way differ and the
-    /// merge runner operate on.
+    /// In v2 the generated text carries no in-source markers (G1): chunk boundaries come from the
+    /// snapshot's tracking index on the BASE side, the run's emission chunks on the NEW side, and
+    /// the re-anchor engine against the live project files on the CURRENT side. This object is what
+    /// <see cref="ChunkAligner"/>, the three-way differ and the merge runner operate on.
     /// </summary>
     public class ImportChunk
     {
-        /// <summary>Marker id, e.g. "el-0007" for an element or "sys:header" for a system region. Unique within one file's text.</summary>
+        /// <summary>Unit id, e.g. "el-0007" for an element or "sys:header" for a system region. Unique within one file's index.</summary>
         public string Id { get; set; } = "";
 
         /// <summary>Element type name (e.g. "LSBElementHymn"); for system regions this carries the region kind.</summary>
@@ -33,25 +34,25 @@ namespace LutheRun.ReImport
         /// </summary>
         public int ElementOrder { get; set; }
 
-        /// <summary>Whether the element was added by inference (marker key "inf").</summary>
+        /// <summary>Whether the element was added by inference (the unit record's AddedByInference flag).</summary>
         public bool Inferred { get; set; }
 
-        /// <summary>Marker key "src": the first 16 hex chars of the source-HTML element fingerprint.</summary>
+        /// <summary>The unit's src identity: the first 16 hex chars of the source-HTML element fingerprint (the aligner's exact-match key).</summary>
         public string SourceFingerprint { get; set; } = "";
 
         /// <summary>
-        /// Generator string (marker key "gen", sanitized to a marker-safe subset per plan §D1).
-        /// The full string lives in the snapshot; the marker copy only needs to be parseable and stable.
+        /// Generator string — the unit record's Generator, verbatim from the emission chunk or the
+        /// snapshot index (the full string lives in the snapshot).
         /// </summary>
         public string Generator { get; set; } = "";
 
         /// <summary>
         /// Deterministic cross-run identity (plan §D2): the sha1 hex fingerprint. Stable across
-        /// re-import generations even as marker ids and element order change.
+        /// re-import generations even as unit ids and element order change.
         /// </summary>
         public string Fingerprint { get; set; } = "";
 
-        /// <summary>The chunk's Xenon code — the text between the start/end markers, excluding the markers themselves.</summary>
+        /// <summary>The chunk's Xenon code — its verbatim body lines within the tracked range (v2 §D5).</summary>
         public string XenonCode { get; set; } = "";
 
         /// <summary>
@@ -65,20 +66,20 @@ namespace LutheRun.ReImport
         /// </summary>
         public IElement Source { get; set; }
 
-        /// <summary>1-based line of the chunk's start marker in the text it was parsed from. A convenience hint for UI jump-to-position.</summary>
+        /// <summary>1-based first body line of the chunk in the file it was built from. A convenience hint for UI jump-to-position.</summary>
         public int LineStart { get; set; }
 
-        /// <summary>1-based line of the chunk's end marker (or the last line of an unmarked region) in the text it was parsed from.</summary>
+        /// <summary>1-based last body line of the chunk (or the insertion point for an empty body) in the file it was built from.</summary>
         public int LineEnd { get; set; }
 
-        /// <summary>True when the chunk is wrapped in <c>/// @lsb-import v1</c> markers; false for user-owned (unmarked) regions (plan §7 R2).</summary>
+        /// <summary>True when the chunk corresponds to a tracked unit (element or system region); false for user-owned text with no tracking (plan §7 R2).</summary>
         public bool Marked { get; set; }
 
         /// <summary>
-        /// True when the chunk's markers are incomplete or non-normative (missing end marker,
-        /// end-marker id mismatch, id outside the ABNF <c>id-value</c> shape, unparseable attribute
-        /// value). Flagged chunks are surfaced in the report and never auto-merged (plan §6.1:
-        /// "flagged <c>malformed</c> … never auto-merged"; §7 R2).
+        /// True when the chunk's identity record is incomplete or non-normative (missing/short src,
+        /// id outside the <c>el-</c>/<c>sys:</c>/<c>aux:</c> shape). Flagged chunks are surfaced in
+        /// the report and never auto-merged (plan §7 R2: "flagged <c>malformed</c> … never
+        /// auto-merged").
         /// </summary>
         public bool Malformed { get; set; }
 

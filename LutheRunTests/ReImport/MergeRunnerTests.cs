@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -10,45 +9,46 @@ using LutheRun.ReImport;
 namespace LutheRun.ReImport.Tests
 {
     /// <summary>
-    /// W4.1 — <see cref="MergeRunner"/>: the pure, never-throwing merge (plan §D6.1 item 1):
-    /// <see cref="ReImportDiffReport"/> + the user's per-element <see cref="ChunkDecision"/>s →
-    /// the final Xenon text.
+    /// W4.1 — <see cref="MergeRunner"/> (element-tracking-v2.plan.md §D5): the pure, never-throwing
+    /// merge with NO MARKERS IN OR OUT: <see cref="ReImportDiffReport"/> + the user's per-element
+    /// <see cref="ChunkDecision"/>s → the final clean Xenon text.
     /// <para>
     /// Coverage:
     /// <list type="bullet">
     /// <item><b>Idempotence</b> — an all-default merge of an unchanged project is the identity
-    /// (verbatim spans), on a synthetic text and on the real fixture goldens.</item>
-    /// <item><b>AdoptNew</b> — emits the verbatim span of the new text (the "fresh markers" of
-    /// §D6.1, exactly as this run's generator wrote them), including a user override of a
-    /// <c>USER_EDITED</c> chunk.</item>
-    /// <item><b>KeepCurrent</b> — the verbatim OURS span (a <c>CONFLICT</c> kept by default, a
-    /// user deletion kept over a changed generator text); a <c>REMOVED</c> entry the user keeps
-    /// emits the verbatim BASE span.</item>
-    /// <item><b>HandMerged</b> — the user's text re-wrapped in the chunk's markers; an empty
-    /// hand-merged text falls back to the keep body with a warning.</item>
+    /// (verbatim current-region slices, zero user-owned runs), on a synthetic unmarked text. The
+    /// fixture-level G6 through the v2 path lives in <c>IdempotenceG6Tests</c>.</item>
+    /// <item><b>AdoptNew</b> — emits the verbatim NEW-side slice (the new text's chunk geometry, no
+    /// span lookup), including a user override of a <c>USER_EDITED</c> chunk.</item>
+    /// <item><b>KeepCurrent</b> — the verbatim CURRENT-region slice (a <c>CONFLICT</c> kept by
+    /// default); a kept entry with no current copy emits the verbatim BASE-side slice (a user
+    /// deletion kept over an unchanged generator text, a <c>REMOVED</c> element the user keeps).</item>
+    /// <item><b>HandMerged</b> — the user's text verbatim (nothing is ever re-wrapped in v2); an
+    /// empty hand-merged text falls back to the keep body with a warning.</item>
     /// <item><b>Delete</b> — the entry is omitted from the output (plan §5.2).</item>
-    /// <item><b>User-owned text</b> — the unmarked OURS spans survive verbatim: before the first
-    /// chunk, between chunks (multiple, relative order kept), after the last chunk, and re-placed
-    /// next to the nearest surviving chunk when their anchor is removed.</item>
+    /// <item><b>User-owned text</b> — the re-anchor's user-owned runs survive verbatim: before the
+    /// first chunk, between chunks, after the last chunk, and re-placed next to the nearest
+    /// surviving unit when their anchor is removed; an unanchored run is appended with a warning.</item>
     /// <item><b>Safety</b> — a malformed chunk is never auto-adopted, neither by default nor by
     /// explicit user override (plan §6.1 / §7 R2); a null report degrades to a failure, never
     /// throws.</item>
-    /// <item><b>Re-wrap fallbacks</b> — hand-built reports whose source texts carry no matching
-    /// span (ours body, BASE body, <c>sys:</c> id-only, no-id).</item>
+    /// <item><b>Stored-body fallbacks</b> — hand-built reports whose entries carry no per-side
+    /// geometry emit the entry's stored body with a warning (never reconstructed).</item>
     /// </list>
     /// </para>
     /// <para>
-    /// The reports come from the real <see cref="ThreeWayChunkDiffer"/> over hand-built three-way
-    /// texts (the same shape <c>PipelineRunner</c> hands it), so the per-entry bodies
-    /// (<c>BaseText</c>/<c>CurrentText</c>/<c>NewText</c>) are filled by the differ exactly as in
-    /// production. Element chunks carry realistic markers (<c>type</c>/<c>src</c> — the aligner's
-    /// exact-identity key, plan §D2); <c>sys:</c> regions are id-only, as the generator emits them.
+    /// The reports come from the real <see cref="ThreeWayChunkDiffer"/> over hand-built three-way v2
+    /// inputs: BASE/NEW are the verbatim concatenations of their chunk lists (the emission invariant,
+    /// §D1), CURRENT is a live unmarked project text, and the snapshot indexes the BASE side exactly
+    /// as <c>ImportSnapshotBuilder</c> does — so the re-anchor resolves every unit against the live
+    /// current text just as in production. Chunk bodies carry their own trailing newline, exactly as
+    /// the generator emits them (<c>XenonGenerator</c> appends one per element body).
     /// </para>
     /// </summary>
     [TestClass]
     public class MergeRunnerTests
     {
-        // 16-hex source fingerprints (the marker's src identity — first 16 of the element sha1).
+        // 16-hex source fingerprints (the src identity — first 16 of the element sha1).
         const string SrcA = "a1b2c3d4e5f60718";
         const string SrcB = "b2c3d4e5f607189a";
         const string SrcC = "c3d4e5f607189ab2";
@@ -57,49 +57,115 @@ namespace LutheRun.ReImport.Tests
 
         #region helpers
 
-        /// <summary>Resolves a fixture file under the test output's <c>ReImport\Fixtures</c> directory.</summary>
-        static string FixturePath(string name)
-        {
-            string p = Path.Combine(AppContext.BaseDirectory, "ReImport", "Fixtures", name);
-            Assert.IsTrue(File.Exists(p), $"fixture missing: {p}");
-            return p;
-        }
-
-        /// <summary>A <c>sys:</c> region span, id-only — exactly as the generator emits it.</summary>
-        static string Wrap(string id, string body)
-        {
-            return XenonMarkerWriter.WrapChunk(id, body);
-        }
-
         /// <summary>
-        /// An element chunk span with realistic markers (<c>type</c>/<c>src</c> — the aligner's
-        /// exact-identity key, plan §D2) — exactly as the generator emits it.
+        /// A v2 element chunk — a bare body (no markers) plus the 16-hex src identity (the aligner's
+        /// exact-identity key, plan §D2). The body carries its own trailing newline, exactly as an
+        /// emission chunk does in production.
         /// </summary>
-        static string El(string id, string src, string type, string body)
+        static ImportChunk El(string id, string src, string type, string body)
         {
-            return XenonMarkerWriter.WrapChunk(id, body, type, null, 0, false, src, null);
-        }
-
-        /// <summary>
-        /// A three-way <see cref="ReImportResult"/> over hand-built texts — the shape
-        /// <c>PipelineRunner</c> produces (each text plus the marker chunks parsed out of it).
-        /// </summary>
-        static ReImportResult Sides(string baseText, string currentText, string newText)
-        {
-            return new ReImportResult
+            return new ImportChunk
             {
-                BaseText = baseText ?? "",
-                CurrentText = currentText ?? "",
-                NewText = newText ?? "",
-                BaseElements = XenonMarkerParser.Parse(baseText ?? "").Chunks,
-                NewElements = XenonMarkerParser.Parse(newText ?? "").Chunks,
+                Id = id,
+                SourceFingerprint = src,
+                Type = type,
+                XenonCode = body ?? "",
+                Marked = true,
             };
         }
 
-        /// <summary>Runs the real differ over the three texts (no snapshot — the merge does not need one).</summary>
-        static ReImportDiffReport Diff(string baseText, string currentText, string newText)
+        /// <summary>A v2 <c>sys:</c> region chunk — id-only (no element identity), as the generator emits it.</summary>
+        static ImportChunk Sys(string id, string body)
         {
-            return ThreeWayChunkDiffer.Diff(Sides(baseText, currentText, newText), null);
+            return new ImportChunk { Id = id, XenonCode = body ?? "", Marked = true };
+        }
+
+        /// <summary>
+        /// The unmarked v2 text of one side — the verbatim concatenation of its chunk bodies (the
+        /// emission invariant, element-tracking-v2.plan.md §D1) — and stamps each chunk with its line
+        /// range in that text (the chunk-list geometry the differ's BASE/NEW-side ranges come from).
+        /// An empty body contributes no characters: an inverted (zero-line) range at its boundary.
+        /// </summary>
+        static string TextOf(List<ImportChunk> chunks)
+        {
+            string text = "";
+            foreach (ImportChunk c in chunks ?? new List<ImportChunk>())
+            {
+                string body = c?.XenonCode ?? "";
+                int startOffset = text.Length;
+                text += body;
+                int endOffset = text.Length;
+
+                List<LineSpan> lines = LineGeometry.SplitLines(text);
+                c.LineStart = LineGeometry.LineOf(lines, startOffset);
+                c.LineEnd = body.Length == 0 ? c.LineStart - 1 : LineGeometry.LineOf(lines, endOffset - 1);
+            }
+
+            return text;
+        }
+
+        /// <summary>
+        /// A consistent v2 snapshot for the given BASE chunks (element-tracking-v2.plan.md §D4 test
+        /// convention): BaseText is the verbatim concatenation of the chunk bodies — exactly what the
+        /// v2 pipeline emits — and each chunk becomes a unit with its exact line geometry and slice
+        /// hash, mirroring <c>ImportSnapshotBuilder</c>'s derivation. The re-anchor then resolves every
+        /// unit against the live current text exactly as in production.
+        /// </summary>
+        static ImportSnapshot SnapshotOf(List<ImportChunk> baseChunks, string targetFile = "")
+        {
+            var snap = new ImportSnapshot { TargetFile = targetFile ?? "" };
+
+            string text = "";
+            foreach (ImportChunk c in baseChunks ?? new List<ImportChunk>())
+            {
+                text += c?.XenonCode ?? "";
+            }
+            snap.BaseText = text;
+
+            List<LineSpan> lines = LineGeometry.SplitLines(text);
+            int cursor = 0;
+            foreach (ImportChunk c in baseChunks ?? new List<ImportChunk>())
+            {
+                string body = c?.XenonCode ?? "";
+                int startOffset = cursor;
+                cursor += body.Length;
+
+                var unit = new TrackedUnit
+                {
+                    Kind = (c?.Id ?? "").StartsWith("sys:", StringComparison.Ordinal) ? TrackedUnit.KindRegion : TrackedUnit.KindElement,
+                    Id = c?.Id ?? "",
+                    File = snap.TargetFile,
+                    StartLine = LineGeometry.LineOf(lines, startOffset),
+                };
+                unit.EndLine = body.Length == 0 ? unit.StartLine - 1 : LineGeometry.LineOf(lines, cursor - 1);
+                unit.LineCount = unit.EndLine >= unit.StartLine ? unit.EndLine - unit.StartLine + 1 : 0;
+                unit.Sha256 = OptionsHasher.Sha256Hex(unit.LineCount == 0 ? "" : LineGeometry.Slice(text, unit.StartLine, unit.EndLine));
+                snap.TrackedUnits.Add(unit);
+            }
+
+            return snap;
+        }
+
+        /// <summary>
+        /// Runs the real differ over a three-way v2 input: BASE/NEW are the verbatim concatenations of
+        /// their chunk lists (the emission invariant), CURRENT is the live project text, and the
+        /// snapshot indexes the BASE side.
+        /// </summary>
+        static ReImportDiffReport Diff(string currentText, List<ImportChunk> baseChunks, List<ImportChunk> newChunks)
+        {
+            string baseText = TextOf(baseChunks);
+            string newText = TextOf(newChunks);
+
+            var r = new ReImportResult
+            {
+                BaseText = baseText,
+                CurrentText = currentText ?? "",
+                NewText = newText,
+                BaseElements = baseChunks ?? new List<ImportChunk>(),
+                NewElements = newChunks ?? new List<ImportChunk>(),
+            };
+
+            return ThreeWayChunkDiffer.Diff(r, SnapshotOf(baseChunks));
         }
 
         static ElementDiff ById(ReImportDiffReport report, string id)
@@ -124,42 +190,38 @@ namespace LutheRun.ReImport.Tests
         [TestMethod]
         public void Idempotent_Merge_Of_Unchanged_Project_Is_Identity()
         {
-            // A realistic OURS text: unmarked text before, between and after marked chunks,
-            // a sys: region (id-only) and an element chunk with an empty body.
-            string text = "User preamble\r\n"
-                + Wrap("sys:header", "// preamble comment")
-                + "middle user text\r\n"
-                + El("el-1", SrcA, "Hymn", "hymn one")
-                + El("el-2", SrcB, "Hymn", "");
+            // A realistic unmarked v2 text: a sys: region (id-only), two element bodies, and an
+            // empty-body element (zero-line unit — the inverted-range convention). Every line is
+            // covered by a unit body, so an unchanged project has NO user-owned runs (§D5 G6 argument).
+            var baseChunks = new List<ImportChunk>
+            {
+                Sys("sys:header", "// preamble comment\n"),
+                El("el-1", SrcA, "Hymn", "hymn one line\n"),
+                El("el-empty", SrcB, "Hymn", ""),
+                El("el-2", SrcC, "Hymn", "\nhymn two line\n"),
+            };
 
-            ReImportDiffReport report = Diff(text, text, text);
+            string text = TextOf(baseChunks);
+            ReImportDiffReport report = Diff(text, baseChunks, baseChunks);
 
-            // Sanity: the differ sees an unchanged project (nothing to adopt).
-            Assert.HasCount(5, report.Elements, "test setup: 3 UNCHANGED + 2 USER_OWNED");
-            Assert.AreEqual(3, report.UnchangedCount, "test setup");
-            Assert.IsGreaterThanOrEqualTo(2, report.UserOwnedCount, "test setup");
+            // Sanity: the differ sees an unchanged project — every tracked entry UNCHANGED and no
+            // user-owned runs (all lines are covered by unit bodies).
+            Assert.HasCount(4, report.Elements, "test setup: 4 tracked entries");
+            Assert.AreEqual(4, report.UnchangedCount, "test setup");
+            Assert.AreEqual(0, report.UserOwnedCount, "test setup: an unchanged project has no user-owned runs");
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
             Assert.AreEqual(text, m.MergedText, "an all-default merge of an unchanged project must be the identity");
             Assert.HasCount(0, m.Warnings, "the identity merge must not degrade anything");
-        }
 
-        [TestMethod]
-        [DataRow("fixture1-marked.xenon")]
-        [DataRow("fixture2-marked.xenon")]
-        [DataRow("fixture3-marked.xenon")]
-        public void Idempotent_Merge_Of_Fixture_Golden_Is_Identity(string fixtureName)
-        {
-            string text = File.ReadAllText(FixturePath(fixtureName));
-
-            ReImportDiffReport report = Diff(text, text, text);
-            MergeResult m = MergeRunner.Merge(report);
-
-            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(text, m.MergedText,
-                $"{fixtureName}: an all-default merge of the unchanged golden must reproduce it byte-for-byte");
-            Assert.HasCount(0, m.Warnings, $"{fixtureName}: the identity merge must not degrade anything");
+            // The construction geometry records every emitted unit — including the empty body as an
+            // inverted (zero-line) range with the "" hash.
+            Assert.HasCount(4, m.Units, "one record per tracked unit in document order");
+            MergedUnitRecord empty = m.Units.Single(u => u.Id == "el-empty");
+            Assert.AreEqual(0, empty.LineCount, "the empty body is a zero-line unit");
+            Assert.IsTrue(empty.EndLine < empty.StartLine, "the empty body keeps its inverted range");
+            Assert.AreEqual(OptionsHasher.Sha256Hex(""), empty.Sha256, "the empty body hashes the empty string");
         }
 
         #endregion
@@ -170,37 +232,36 @@ namespace LutheRun.ReImport.Tests
         public void AdoptNew_Emits_The_Verbatim_Span_Of_The_New_Text()
         {
             // B: el-a v1, el-b v1   O: same   T: el-a v1, el-b v2 → el-b GENERATED_UPDATED (default adopt).
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string ours = baseText;
-            string newText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v2");
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
+            var newChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v2\n") };
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            string baseText = TextOf(baseChunks);
+            ReImportDiffReport report = Diff(baseText, baseChunks, newChunks);
             Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, ById(report, "el-b").Classification, "test setup");
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(newText, m.MergedText,
-                "the adopted chunk must be the new text's span verbatim (fresh markers of §D6.1)");
+            Assert.AreEqual(TextOf(newChunks), m.MergedText,
+                "the adopted chunk must be the new text's slice verbatim (this run's emission)");
             Assert.HasCount(0, m.Warnings);
         }
 
         [TestMethod]
         public void AdoptNew_Overrides_A_User_Edited_Chunk()
         {
-            // O: el-a edited, T: el-a re-emitted exactly as the base (USER_EDITED — default keep);
+            // O: el-a edited; T: el-a re-emitted exactly as the base (USER_EDITED — default keep);
             // the user still forces the new text.
-            string baseText = El("el-a", SrcA, "Hymn", "a v1");
-            string ours = El("el-a", SrcA, "Hymn", "a user-edited");
-            string newText = baseText; // generator text unchanged → USER_EDITED
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") };
+            string newText = TextOf(new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") });
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff("a user-edited\n", baseChunks, new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") });
             ElementDiff d = ByClass(report, ChunkClassification.USER_EDITED);
             Assert.AreEqual("el-a", d.Chunk.Id, "test setup");
             d.Decision = ChunkDecision.AdoptNew;
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(newText, m.MergedText, "the adopted body is the verbatim NEW span");
+            Assert.AreEqual(newText, m.MergedText, "the adopted body is the verbatim NEW-side slice");
             Assert.HasCount(0, m.Warnings);
         }
 
@@ -208,16 +269,15 @@ namespace LutheRun.ReImport.Tests
         public void KeepCurrent_Emits_The_Verbatim_Ours_Span()
         {
             // O: el-a edited; T: el-a changed too (CONFLICT — default keep).
-            string baseText = El("el-a", SrcA, "Hymn", "a v1");
-            string ours = El("el-a", SrcA, "Hymn", "a user-edited");
-            string newText = El("el-a", SrcA, "Hymn", "a v2");
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") };
+            string ours = "a user-edited\n";
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff(ours, baseChunks, new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v2\n") });
             Assert.AreEqual(ChunkClassification.CONFLICT, ById(report, "el-a").Classification, "test setup");
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(ours, m.MergedText, "a CONFLICT kept by default must keep the OURS span verbatim");
+            Assert.AreEqual(ours, m.MergedText, "a CONFLICT kept by default must keep the CURRENT-region slice verbatim");
             Assert.HasCount(0, m.Warnings);
         }
 
@@ -225,19 +285,17 @@ namespace LutheRun.ReImport.Tests
         public void User_Deleted_Chunk_Kept_By_Default_Emits_The_Verbatim_Base_Span()
         {
             // The user removed el-a from OURS, but the new run's text still matches the base
-            // (USER_EDITED, O absent) and the user keeps it → the BASE span verbatim.
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string ours = El("el-b", SrcB, "Hymn", "b v1");
-            string newText = baseText;
+            // (USER_EDITED, O absent) and the user keeps it → the BASE-side slice verbatim.
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff("b v1\n", baseChunks, baseChunks);
             ElementDiff d = ById(report, "el-a");
             Assert.AreEqual(ChunkClassification.USER_EDITED, d.Classification, "test setup: O absent, T == B");
             Assert.AreEqual("", d.CurrentText, "test setup: the user has no copy");
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(baseText, m.MergedText, "a kept user-deleted entry must emit its BASE span verbatim");
+            Assert.AreEqual(TextOf(baseChunks), m.MergedText, "a kept user-deleted entry must emit its BASE-side slice verbatim");
             Assert.HasCount(0, m.Warnings);
         }
 
@@ -246,11 +304,9 @@ namespace LutheRun.ReImport.Tests
         {
             // The new run dropped el-b entirely (REMOVED — no THEIRS match). R2-6: an unedited
             // removed element defaults to REMOVE, so keeping it is now an explicit user override.
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string ours = El("el-a", SrcA, "Hymn", "a v1");
-            string newText = El("el-a", SrcA, "Hymn", "a v1");
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff("a v1\n", baseChunks, new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") });
             ElementDiff rem = ByClass(report, ChunkClassification.REMOVED);
             Assert.AreEqual("el-b", rem.Chunk.Id, "test setup");
             Assert.AreEqual(ChunkDecision.Delete, rem.Decision, "test setup: R2-6 — an unedited removed element defaults to REMOVE");
@@ -260,39 +316,34 @@ namespace LutheRun.ReImport.Tests
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
             // el-b is kept from BASE (the user has no copy) and lands after el-a — report order.
-            Assert.AreEqual(baseText, m.MergedText, "a kept REMOVED entry must emit its BASE span verbatim");
+            Assert.AreEqual(TextOf(baseChunks), m.MergedText, "a kept REMOVED entry must emit its BASE-side slice verbatim");
             Assert.HasCount(0, m.Warnings);
         }
 
         [TestMethod]
-        public void HandMerged_Rewraps_The_User_Text_In_The_Chunk_S_Markers()
+        public void HandMerged_Emits_The_User_Text_Verbatim()
         {
-            string baseText = El("el-a", SrcA, "Hymn", "a v1");
-            string ours = El("el-a", SrcA, "Hymn", "a user-edited");
-            string newText = El("el-a", SrcA, "Hymn", "a v2");
+            // v2: nothing is ever re-wrapped (§D5) — the user's hand-merged text IS the output.
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") };
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff("a user-edited\n", baseChunks, new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v2\n") });
             ElementDiff d = ByClass(report, ChunkClassification.CONFLICT);
             d.Decision = ChunkDecision.HandMerged;
             d.HandMergedText = "a hand-merged";
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-
-            // The chunk's markers (type/src from the parsed THEIRS chunk; order/inf non-nullable).
-            string expected = XenonMarkerWriter.WrapChunk("el-a", "a hand-merged", "Hymn", null, 0, false, SrcA, null);
-            Assert.AreEqual(expected, m.MergedText, "a hand-merged body must be re-wrapped in the chunk's markers");
+            Assert.AreEqual("a hand-merged", m.MergedText, "a hand-merged body is emitted verbatim (no re-wrapping in v2)");
             Assert.HasCount(0, m.Warnings);
         }
 
         [TestMethod]
         public void HandMerged_With_Empty_Text_Falls_Back_To_The_Kept_Body_With_A_Warning()
         {
-            string baseText = El("el-a", SrcA, "Hymn", "a v1");
-            string ours = El("el-a", SrcA, "Hymn", "a user-edited");
-            string newText = El("el-a", SrcA, "Hymn", "a v2");
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") };
+            string ours = "a user-edited\n";
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff(ours, baseChunks, new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v2\n") });
             ElementDiff d = ByClass(report, ChunkClassification.CONFLICT);
             d.Decision = ChunkDecision.HandMerged;
             d.HandMergedText = "";
@@ -309,17 +360,14 @@ namespace LutheRun.ReImport.Tests
         {
             // el-b REMOVED (no OURS copy); the explicit Delete (R2-6's default, pinned here as an
             // explicit decision) — nothing may be emitted for el-b.
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string ours = El("el-a", SrcA, "Hymn", "a v1");
-            string newText = El("el-a", SrcA, "Hymn", "a v1");
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff("a v1\n", baseChunks, new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") });
             ByClass(report, ChunkClassification.REMOVED).Decision = ChunkDecision.Delete;
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(El("el-a", SrcA, "Hymn", "a v1"), m.MergedText, "a deleted entry must leave no trace in the output");
-            Assert.DoesNotContain("el-b", m.MergedText, "the deleted id must not appear anywhere");
+            Assert.AreEqual("a v1\n", m.MergedText, "a deleted entry must leave no trace in the output");
             Assert.HasCount(0, m.Warnings);
         }
 
@@ -327,58 +375,53 @@ namespace LutheRun.ReImport.Tests
         public void Added_Entry_Is_Adopted_By_Default_At_Its_New_Position()
         {
             // B: el-a v1   O: el-a v1   T: el-a v1, el-c (new) → el-c ADDED, default adopt.
-            string baseText = El("el-a", SrcA, "Hymn", "a v1");
-            string ours = baseText;
-            string newText = baseText + El("el-c", SrcC, "Hymn", "c v1");
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") };
+            var newChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-c", SrcC, "Hymn", "c v1\n") };
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff(TextOf(baseChunks), baseChunks, newChunks);
             ElementDiff added = ByClass(report, ChunkClassification.ADDED);
             Assert.AreEqual("el-c", added.Chunk.Id, "test setup");
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(newText, m.MergedText, "an ADDED chunk defaults to adopt at its new (THEIRS) position");
+            Assert.AreEqual(TextOf(newChunks), m.MergedText, "an ADDED chunk defaults to adopt at its new (THEIRS) position");
             Assert.HasCount(0, m.Warnings);
         }
 
         [TestMethod]
         public void Delete_On_An_Added_Entry_Omits_It()
         {
-            string baseText = El("el-a", SrcA, "Hymn", "a v1");
-            string ours = baseText;
-            string newText = baseText + El("el-c", SrcC, "Hymn", "c v1");
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n") };
+            var newChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-c", SrcC, "Hymn", "c v1\n") };
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff(TextOf(baseChunks), baseChunks, newChunks);
             ByClass(report, ChunkClassification.ADDED).Decision = ChunkDecision.Delete;
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(baseText, m.MergedText);
-            Assert.DoesNotContain("el-c", m.MergedText, "the deleted ADDED id must not appear anywhere");
+            Assert.AreEqual("a v1\n", m.MergedText, "the deleted ADDED entry leaves no trace (v2 output is unmarked — the id never appears)");
         }
 
         #endregion
 
-        #region user-owned (unmarked) text — preserved verbatim at its OURS neighborhood
+        #region user-owned (untracked) text — preserved verbatim at its CURRENT neighborhood
 
         [TestMethod]
         public void UserOwned_Span_Before_The_First_Chunk_Keeps_Its_Position()
         {
-            // OURS: [unmarked, A, B]; A is removed from the new run and deleted → the span must
-            // land BEFORE B (anchored to the nearest surviving chunk), not at the end.
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string span = "user preamble text\r\n";
-            string ours = span + El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string newText = El("el-b", SrcB, "Hymn", "b v1");
+            // OURS: [user preamble, A, B]; A is removed from the new run and deleted → the span must
+            // land BEFORE B (anchored to the nearest surviving unit), not at the end.
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
+            string span = "user preamble text\n";
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff(span + TextOf(baseChunks), baseChunks, new List<ImportChunk> { El("el-b", SrcB, "Hymn", "b v1\n") });
             ElementDiff remA = ByClass(report, ChunkClassification.REMOVED);
             Assert.AreEqual("el-a", remA.Chunk.Id, "test setup");
             remA.Decision = ChunkDecision.Delete;
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(span + El("el-b", SrcB, "Hymn", "b v1"), m.MergedText,
+            Assert.AreEqual(span + "b v1\n", m.MergedText,
                 "the user-owned span must keep its position before the first surviving chunk");
             Assert.HasCount(0, m.Warnings);
         }
@@ -386,67 +429,65 @@ namespace LutheRun.ReImport.Tests
         [TestMethod]
         public void UserOwned_Spans_Between_Two_Chunks_Keep_Their_Relative_Order()
         {
-            // OURS: [A, U1, U2, B]; A is removed and deleted → both spans must land BEFORE B,
-            // U1 then U2 (OURS relative order kept within the slot).
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string u1 = "first user block\r\n";
-            string u2 = "second user block\r\n";
-            string ours = El("el-a", SrcA, "Hymn", "a v1") + u1 + u2 + El("el-b", SrcB, "Hymn", "b v1");
-            string newText = El("el-b", SrcB, "Hymn", "b v1");
+            // OURS: [A, U1+U2 (one contiguous run), B]; A is removed and deleted → the whole run must
+            // land BEFORE B with both blocks verbatim in their CURRENT order.
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
+            string u1 = "first user block\n";
+            string u2 = "second user block\n";
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff(TextOf(baseChunks).Replace("a v1\n", "a v1\n" + u1 + u2), baseChunks, new List<ImportChunk> { El("el-b", SrcB, "Hymn", "b v1\n") });
             ByClass(report, ChunkClassification.REMOVED).Decision = ChunkDecision.Delete;
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(u1 + u2 + El("el-b", SrcB, "Hymn", "b v1"), m.MergedText,
-                "both spans must land before the surviving chunk, in OURS order");
-            Assert.HasCount(0, m.Warnings);
+            Assert.AreEqual(u1 + u2 + "b v1\n", m.MergedText,
+                "the user-owned run must land before the surviving chunk, verbatim in CURRENT order");
         }
 
         [TestMethod]
         public void UserOwned_Text_Survives_Around_Kept_And_Adopted_Chunks()
         {
-            // OURS: [U0, A, U1, B, U2]; A deleted; B adopted new. Every unmarked span survives
-            // verbatim, anchored to the nearest surviving chunk.
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string u0 = "preamble\r\n";
-            string u1 = "between\r\n";
-            string u2 = "epilogue\r\n";
-            string ours = u0 + El("el-a", SrcA, "Hymn", "a v1") + u1 + El("el-b", SrcB, "Hymn", "b v1") + u2;
-            string newText = El("el-b", SrcB, "Hymn", "b v2");
+            // OURS: [U0, A, U1, B, U2]; A deleted; B adopted new. Every user-owned run survives
+            // verbatim, anchored to the nearest surviving unit (A's keep slice, then B's CURRENT region).
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
+            string u0 = "preamble\n";
+            string u1 = "between\n";
+            string u2 = "epilogue\n";
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
+            ReImportDiffReport report = Diff(
+                u0 + TextOf(baseChunks).Replace("b v1\n", u1 + "b v1\n" + u2),
+                baseChunks,
+                new List<ImportChunk> { El("el-b", SrcB, "Hymn", "b v2\n") });
             ByClass(report, ChunkClassification.REMOVED).Decision = ChunkDecision.Delete;
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(u0 + u1 + newText + u2, m.MergedText,
-                "each unmarked span keeps its neighborhood relative to the surviving chunks");
+            Assert.AreEqual(u0 + u1 + "b v2\n" + u2, m.MergedText,
+                "each user-owned run keeps its neighborhood relative to the surviving chunks");
             Assert.HasCount(0, m.Warnings);
         }
 
         [TestMethod]
         public void Unanchored_UserOwned_Text_Is_Appended_With_A_Warning()
         {
-            // No marked chunk survives the merge (both deleted by the user) — the span has no
-            // surviving neighbor: it is appended, with a warning (plan §7 R2).
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string span = "orphan user text\r\n";
-            string ours = span; // the user deleted both marked chunks
-            string newText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v2");
+            // OURS: [orphan run, A]; B is gone from current (absent). The user deletes BOTH entries —
+            // no surviving unit remains to anchor the orphan run: it is appended, with a warning
+            // (plan §7 R2). (At least one unit must resolve in CURRENT for the orphan line to be an
+            // uncovered insertion run rather than absorbed into a changed region.)
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
+            string span = "orphan user text\n";
 
-            ReImportDiffReport report = Diff(baseText, ours, newText);
-            // Both entries pair (O absent): el-a USER_EDITED (T == B), el-b CONFLICT (T != B).
-            ByClass(report, ChunkClassification.USER_EDITED).Decision = ChunkDecision.Delete;
+            ReImportDiffReport report = Diff(span + "a v1\n", baseChunks, new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v2\n") });
+            // el-a UNCHANGED (O == B == T); el-b CONFLICT (O absent, T != B).
+            ByClass(report, ChunkClassification.UNCHANGED).Decision = ChunkDecision.Delete;
             ByClass(report, ChunkClassification.CONFLICT).Decision = ChunkDecision.Delete;
 
             MergeResult m = MergeRunner.Merge(report);
 
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(span, m.MergedText, "with no surviving chunk the orphan span is the whole output");
+            Assert.AreEqual(span, m.MergedText, "with no surviving unit the orphan run is the whole output");
             Assert.IsTrue(m.Warnings.Any(w => w.Contains("could not be placed")),
-                "expected the unplaced-span warning: " + string.Join("; ", m.Warnings));
+                "expected the unplaced-run warning: " + string.Join("; ", m.Warnings));
         }
 
         #endregion
@@ -456,42 +497,40 @@ namespace LutheRun.ReImport.Tests
         [TestMethod]
         public void Malformed_Chunk_Is_Not_Auto_Adopted_By_Default()
         {
-            // The new run produced a malformed el-a (unbalanced markers): the base body "a v1"
-            // vs. the new body "broken" (GENERATED_UPDATED — default adopt), but the differ's
-            // malformed guard (plan §6.1 / §7 R2) must have forced keep already.
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string newText = "/// @lsb-import v1 id=\"el-a\" type=\"Hymn\" src=\"" + SrcA + "\"\r\nbroken\r\n"
-                + El("el-b", SrcB, "Hymn", "b v1");
+            // The new run produced a malformed el-a: the base body "a v1" vs. the new body "broken"
+            // (GENERATED_UPDATED — default adopt), but the differ's malformed guard (plan §6.1 / §7 R2)
+            // must have forced keep already.
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
+            var brokenNew = El("el-a", SrcA, "Hymn", "broken\n");
+            brokenNew.Malformed = true;
 
-            ReImportDiffReport report = Diff(baseText, baseText, newText);
+            ReImportDiffReport report = Diff(TextOf(baseChunks), baseChunks, new List<ImportChunk> { brokenNew, El("el-b", SrcB, "Hymn", "b v1\n") });
             ElementDiff d = ById(report, "el-a");
-            Assert.IsTrue(d.Chunk.Malformed, "test setup: the parser must flag the unbalanced chunk");
+            Assert.IsTrue(d.Chunk.Malformed, "test setup: the chunk carries the malformed flag");
             Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, d.Classification, "test setup");
             Assert.AreEqual(ChunkDecision.KeepCurrent, d.Decision, "test setup: the differ's malformed guard must already force keep");
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            // Kept: OURS copy present (O == B) → the verbatim OURS span.
-            Assert.Contains(El("el-a", SrcA, "Hymn", "a v1"), m.MergedText,
-                "the malformed chunk must be kept, not adopted");
+            // Kept: OURS copy present (O == B) → the verbatim CURRENT-region slice.
+            Assert.AreEqual(TextOf(baseChunks), m.MergedText, "the malformed chunk must be kept, not adopted");
             Assert.DoesNotContain("broken", m.MergedText, "the malformed new body must not leak into the output");
         }
 
         [TestMethod]
         public void Malformed_Chunk_Explicit_AdoptNew_Override_Is_Forced_To_Keep_With_A_Warning()
         {
-            string baseText = El("el-a", SrcA, "Hymn", "a v1") + El("el-b", SrcB, "Hymn", "b v1");
-            string newText = "/// @lsb-import v1 id=\"el-a\" type=\"Hymn\" src=\"" + SrcA + "\"\r\nbroken\r\n"
-                + El("el-b", SrcB, "Hymn", "b v1");
+            var baseChunks = new List<ImportChunk> { El("el-a", SrcA, "Hymn", "a v1\n"), El("el-b", SrcB, "Hymn", "b v1\n") };
+            var brokenNew = El("el-a", SrcA, "Hymn", "broken\n");
+            brokenNew.Malformed = true;
 
-            ReImportDiffReport report = Diff(baseText, baseText, newText);
+            ReImportDiffReport report = Diff(TextOf(baseChunks), baseChunks, new List<ImportChunk> { brokenNew, El("el-b", SrcB, "Hymn", "b v1\n") });
             ElementDiff d = ById(report, "el-a");
             d.Decision = ChunkDecision.AdoptNew; // the user insists — the merge re-guards (W4.1)
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.Contains(El("el-a", SrcA, "Hymn", "a v1"), m.MergedText,
-                "an explicit AdoptNew on a malformed chunk must still keep the current text");
+            Assert.AreEqual(TextOf(baseChunks), m.MergedText, "an explicit AdoptNew on a malformed chunk must still keep the current text");
             Assert.DoesNotContain("broken", m.MergedText, "the malformed new body must not leak into the output");
             Assert.IsTrue(m.Warnings.Any(w => w.Contains("never auto-merge a malformed chunk")),
                 "expected the malformed-chunk guard warning: " + string.Join("; ", m.Warnings));
@@ -499,15 +538,14 @@ namespace LutheRun.ReImport.Tests
 
         #endregion
 
-        #region re-wrap fallbacks — hand-built reports whose source texts carry no matching span
+        #region stored-body fallbacks — hand-built reports whose entries carry no per-side geometry
 
         [TestMethod]
-        public void Keep_With_No_Matching_Ours_Span_Rewraps_The_Ours_Body()
+        public void Keep_With_No_Geometry_Emits_The_Stored_Ours_Body_With_A_Warning()
         {
-            // Hand-built entry: the bodies come from the report fields, but the OURS text carries
-            // no span for el-a (the differ would have found one in production). The unmarked
-            // surroundings are kept verbatim (plan §7 R2); with no surviving chunk anchored
-            // around them they are appended, with a warning.
+            // Hand-built entry: the body comes from the report's stored fields, but neither side
+            // carries line geometry (the differ would have filled it in production). v2 never
+            // reconstructs — it emits the stored body verbatim and records a warning.
             ReImportResult r = new ReImportResult
             {
                 BaseText = "",
@@ -544,19 +582,14 @@ namespace LutheRun.ReImport.Tests
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            // Element re-wraps carry the chunk's full marker set (order/inf are non-nullable on
-            // ImportChunk).
-            string expected = XenonMarkerWriter.WrapChunk("el-a", "ours body", "Hymn", null, 0, false, SrcA, null);
-            Assert.AreEqual(expected + "unmarked surroundings only", m.MergedText,
-                "a kept body with no source span must be re-wrapped in the chunk's markers; the unmarked OURS text is kept");
-            Assert.IsTrue(m.Warnings.Any(w => w.Contains("the current text does not carry the span")),
-                "expected the re-wrap warning: " + string.Join("; ", m.Warnings));
-            Assert.IsTrue(m.Warnings.Any(w => w.Contains("could not be placed")),
-                "the unanchored unmarked text must warn on append: " + string.Join("; ", m.Warnings));
+            Assert.AreEqual("ours body", m.MergedText,
+                "a kept body with no per-side geometry is emitted from the stored fields (never reconstructed)");
+            Assert.IsTrue(m.Warnings.Any(w => w.Contains("no per-side geometry")),
+                "expected the stored-body fallback warning: " + string.Join("; ", m.Warnings));
         }
 
         [TestMethod]
-        public void Keep_With_No_Ours_Body_Rewraps_The_Base_Body()
+        public void Keep_With_No_Ours_Body_Emits_The_Stored_Base_Body_With_A_Warning()
         {
             var chunk = new ImportChunk
             {
@@ -585,17 +618,16 @@ namespace LutheRun.ReImport.Tests
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            string expected = XenonMarkerWriter.WrapChunk("el-a", "base body", "Hymn", null, 0, false, SrcA, null);
-            Assert.AreEqual(expected, m.MergedText, "a REMOVED keep with no BASE span must re-wrap the BASE body");
-            Assert.IsTrue(m.Warnings.Any(w => w.Contains("the BASE text does not carry the span")),
-                "expected the BASE re-wrap warning: " + string.Join("; ", m.Warnings));
+            Assert.AreEqual("base body", m.MergedText, "a REMOVED keep with no current copy emits the stored BASE body");
+            Assert.IsTrue(m.Warnings.Any(w => w.Contains("no per-side geometry")),
+                "expected the stored-body fallback warning: " + string.Join("; ", m.Warnings));
         }
 
         [TestMethod]
-        public void ReWrapped_SysRegion_Is_IdOnly()
+        public void Kept_SysRegion_Emits_Its_Body_Verbatim()
         {
-            // The generator emits sys:* regions id-only; the re-wrap fallback must too (an
-            // ImportChunk's non-nullable ElementOrder/Inferred must not add order="0" inf="false").
+            // v2 has no markers to re-wrap — a kept sys:* region emits its body exactly as stored,
+            // through the same keep path as elements.
             var chunk = new ImportChunk { Id = "sys:header", XenonCode = "sys body" };
 
             var report = new ReImportDiffReport
@@ -615,12 +647,11 @@ namespace LutheRun.ReImport.Tests
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(XenonMarkerWriter.WrapChunk("sys:header", "sys body"), m.MergedText,
-                "a sys:* re-wrap must be id-only (no order/inf attributes)");
+            Assert.AreEqual("sys body", m.MergedText, "a kept region emits its stored body verbatim (nothing is ever wrapped)");
         }
 
         [TestMethod]
-        public void Adopted_Body_With_No_Id_Is_Emitted_Bare_With_A_Warning()
+        public void Adopted_Body_With_No_Geometry_Is_Emitted_Bare_With_A_Warning()
         {
             var chunk = new ImportChunk { Id = "", XenonCode = "body" };
 
@@ -641,9 +672,9 @@ namespace LutheRun.ReImport.Tests
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual("body", m.MergedText, "a no-id body is emitted bare (it cannot be marked)");
-            Assert.IsTrue(m.Warnings.Any(w => w.Contains("no marker id")),
-                "expected the no-id warning: " + string.Join("; ", m.Warnings));
+            Assert.AreEqual("body", m.MergedText, "a body with no NEW-side geometry is emitted bare from the stored fields");
+            Assert.IsTrue(m.Warnings.Any(w => w.Contains("no NEW-side geometry")),
+                "expected the no-geometry warning: " + string.Join("; ", m.Warnings));
         }
 
         #endregion
@@ -659,14 +690,25 @@ namespace LutheRun.ReImport.Tests
         /// aux entries are then materialized by the merge per D6.1.
         /// </summary>
         static ReImportDiffReport DiffWithAux(
-            string baseText,
             string currentText,
-            string newText,
+            List<ImportChunk> baseChunks,
+            List<ImportChunk> newChunks,
             Dictionary<string, string>? baseAux,
             Dictionary<string, string>? curAux,
             Dictionary<string, string>? newAux)
         {
-            var r = Sides(baseText, currentText, newText);
+            string baseText = TextOf(baseChunks);
+            string newText = TextOf(newChunks);
+
+            var r = new ReImportResult
+            {
+                BaseText = baseText,
+                CurrentText = currentText ?? "",
+                NewText = newText,
+                BaseElements = baseChunks ?? new List<ImportChunk>(),
+                NewElements = newChunks ?? new List<ImportChunk>(),
+            };
+
             if (curAux != null)
             {
                 foreach (KeyValuePair<string, string> kv in curAux)
@@ -683,7 +725,7 @@ namespace LutheRun.ReImport.Tests
                 }
             }
 
-            var snap = new ImportSnapshot { TargetFile = "main.xenon" };
+            var snap = SnapshotOf(baseChunks, "main.xenon");
             if (baseAux != null)
             {
                 foreach (KeyValuePair<string, string> kv in baseAux)
@@ -707,10 +749,10 @@ namespace LutheRun.ReImport.Tests
         {
             // All three sides identical: the file is in its post-write state already — the merge
             // records it (the apply flow's skip-if-unchanged then leaves it untouched).
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
             ReImportDiffReport report = DiffWithAux(
-                main, main, main,
+                TextOf(mainChunks), mainChunks, mainChunks,
                 new Dictionary<string, string> { [AuxName] = "p1\np2" },
                 new Dictionary<string, string> { [AuxName] = "p1\np2" },
                 new Dictionary<string, string> { [AuxName] = "p1\np2" });
@@ -719,7 +761,7 @@ namespace LutheRun.ReImport.Tests
 
             MergeResult m = MergeRunner.Merge(report);
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
-            Assert.AreEqual(main, m.MergedText, "the main text is the identity (unchanged project)");
+            Assert.AreEqual("body\n", m.MergedText, "the main text is the identity (unchanged project)");
             Assert.AreEqual("p1\np2", m.MergedFiles[AuxName], "an UNCHANGED aux file materializes its current text");
             Assert.HasCount(0, m.DeletedFiles, "nothing was deleted");
         }
@@ -728,10 +770,10 @@ namespace LutheRun.ReImport.Tests
         public void Aux_GeneratedUpdated_DefaultAdopt_MaterializesNewText()
         {
             // O == B != T: online panel drift / option change → adopt NEW by default (D3).
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
             ReImportDiffReport report = DiffWithAux(
-                main, main, main,
+                TextOf(mainChunks), mainChunks, mainChunks,
                 new Dictionary<string, string> { [AuxName] = "p1" },
                 new Dictionary<string, string> { [AuxName] = "p1" },
                 new Dictionary<string, string> { [AuxName] = "p1 (new)" });
@@ -749,10 +791,10 @@ namespace LutheRun.ReImport.Tests
         {
             // O != B, T == B: THE REPORTED CASE — the user edited the panel file, generation
             // unchanged → keep CURRENT (D3). The merge must not touch the user's text.
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
             ReImportDiffReport report = DiffWithAux(
-                main, main, main,
+                TextOf(mainChunks), mainChunks, mainChunks,
                 new Dictionary<string, string> { [AuxName] = "p1" },
                 new Dictionary<string, string> { [AuxName] = "p1 (user edit)" },
                 new Dictionary<string, string> { [AuxName] = "p1" });
@@ -769,10 +811,10 @@ namespace LutheRun.ReImport.Tests
         public void Aux_Conflict_HandMerged_UsesTheUsersText()
         {
             // O != B, T != B: 3-way resolve — the user's hand-merged whole-file text wins (D6.1).
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
             ReImportDiffReport report = DiffWithAux(
-                main, main, main,
+                TextOf(mainChunks), mainChunks, mainChunks,
                 new Dictionary<string, string> { [AuxName] = "p1" },
                 new Dictionary<string, string> { [AuxName] = "p1 (user)" },
                 new Dictionary<string, string> { [AuxName] = "p1 (new)" });
@@ -793,10 +835,10 @@ namespace LutheRun.ReImport.Tests
         {
             // An empty hand-merged whole-file text must not silently emit an empty file — the merge
             // falls back to the kept (CURRENT) body with a warning (D6.1, cf. the element path).
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
             ReImportDiffReport report = DiffWithAux(
-                main, main, main,
+                TextOf(mainChunks), mainChunks, mainChunks,
                 new Dictionary<string, string> { [AuxName] = "p1" },
                 new Dictionary<string, string> { [AuxName] = "p1 (user)" },
                 new Dictionary<string, string> { [AuxName] = "p1 (new)" });
@@ -816,10 +858,10 @@ namespace LutheRun.ReImport.Tests
         {
             // B + O present, no NEW: no longer generated by this run → delete by default (Q6). The
             // file name goes to DeletedFiles for the apply flow; it is NOT a MergedFiles entry.
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
             ReImportDiffReport report = DiffWithAux(
-                main, main, main,
+                TextOf(mainChunks), mainChunks, mainChunks,
                 new Dictionary<string, string> { [AuxName] = "p1\np2" },
                 new Dictionary<string, string> { [AuxName] = "p1\np2" },
                 null);
@@ -837,10 +879,10 @@ namespace LutheRun.ReImport.Tests
         {
             // Only the NEW side: a new panel file this run generates → adopt by default (Q4). The
             // apply flow's write creates the ExtraSourceFiles entry (CreatedNewFile).
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
             ReImportDiffReport report = DiffWithAux(
-                main, main, main,
+                TextOf(mainChunks), mainChunks, mainChunks,
                 null,
                 null,
                 new Dictionary<string, string> { [AuxName] = "np1\nnp2" });
@@ -859,10 +901,10 @@ namespace LutheRun.ReImport.Tests
             // Only the CURRENT side: a hand-added aux file the import never generated → never
             // touched (D3). It lands in neither MergedFiles nor DeletedFiles — the merge leaves it
             // to the project as-is.
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
             ReImportDiffReport report = DiffWithAux(
-                main, main, main,
+                TextOf(mainChunks), mainChunks, mainChunks,
                 null,
                 new Dictionary<string, string> { [AuxName] = "hand added" },
                 null);
@@ -873,7 +915,7 @@ namespace LutheRun.ReImport.Tests
             Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
             Assert.IsFalse(m.MergedFiles.ContainsKey(AuxName), "a USER_OWNED file is never written by the merge");
             Assert.HasCount(0, m.DeletedFiles, "a USER_OWNED file is never deleted by the merge");
-            Assert.AreEqual(main, m.MergedText, "the main text is unaffected");
+            Assert.AreEqual("body\n", m.MergedText, "the main text is unaffected");
         }
 
         [TestMethod]
@@ -882,10 +924,10 @@ namespace LutheRun.ReImport.Tests
             // B present, no CURRENT (the user deleted a generated file), T == B: the differ keeps
             // the deletion (USER_EDITED keep-default); the merge's keep body falls back to the BASE
             // text — re-creating the file exactly as it was generated.
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
             ReImportDiffReport report = DiffWithAux(
-                main, main, main,
+                TextOf(mainChunks), mainChunks, mainChunks,
                 new Dictionary<string, string> { [AuxName] = "p1" },
                 null,
                 new Dictionary<string, string> { [AuxName] = "p1" });
@@ -902,9 +944,9 @@ namespace LutheRun.ReImport.Tests
         {
             // Regression gate (D6.1): with no aux entries anywhere, MergedFiles carries exactly one
             // entry — the main file under its name — equal to MergedText, and DeletedFiles is empty.
-            string main = El("el-1", SrcA, "Hymn", "body");
+            var mainChunks = new List<ImportChunk> { El("el-1", SrcA, "Hymn", "body\n") };
 
-            ReImportDiffReport report = DiffWithAux(main, main, main, null, null, null);
+            ReImportDiffReport report = DiffWithAux(TextOf(mainChunks), mainChunks, mainChunks, null, null, null);
             Assert.HasCount(0, report.Elements.Where(e => e != null && (e.Chunk?.Id ?? "").StartsWith("aux:", StringComparison.Ordinal)),
                 "test setup: no aux entries");
 

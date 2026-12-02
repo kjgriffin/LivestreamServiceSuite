@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Threading.Tasks;
 
 using CommonVersionInfo;
+using LutheRun.Generators;
 using LutheRun.Parsers;
 using LutheRun.ReImport;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -95,7 +96,6 @@ namespace LutheRun.ReImport.Tests
         static LSBImportOptions BuildPinnedOptions()
         {
             LSBImportOptions options = new LSBImportOptions();
-            options.EmitProvenance = true;
             options.UsePIPHymns = false;
             options.ExpandSermonWithAutoShutdown = false;
             options.FlightPlanning = true;
@@ -121,6 +121,7 @@ namespace LutheRun.ReImport.Tests
             byte[] htmlBytes = File.ReadAllBytes(fixturePath);
             ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
                 parser.ServiceElements,
+                parser.EmissionChunks,
                 parser.XenonText,
                 OptionsSnapshot.Capture(options),
                 Path.GetFileName(fixturePath),
@@ -158,6 +159,7 @@ namespace LutheRun.ReImport.Tests
             await parser.ParseHTML(fixturePath);
             parser.Serviceify(options);
             parser.CompileToXenon();
+
             return BuildSnapshot(parser, fixturePath, options);
         }
 
@@ -165,8 +167,9 @@ namespace LutheRun.ReImport.Tests
 
         /// <summary>
         /// The re-import run under test — the EDITED service against the BASE snapshot — run once.
-        /// OURS = the BASE import's text (the project as imported, no user edits) so a removed
-        /// element the user did not edit classifies REMOVED, not CONFLICT; current assets = none
+        /// OURS = the BASE import's unmarked v2 pipeline output (the project as imported, no user edits):
+        /// the differ's re-anchor resolves every tracked unit against it exactly as in production, so a
+        /// removed element the user did not edit classifies REMOVED, not CONFLICT; current assets = none
         /// (the asset delta is out of scope here).
         /// </summary>
         static Task<ReImportDiffReport> Report()
@@ -246,18 +249,18 @@ namespace LutheRun.ReImport.Tests
             return string.Join(" ", rows);
         }
 
-        /// <summary>Finds the snapshot element whose stored full markup carries <paramref name="caption"/> (unique per HTM).</summary>
-        static SnapshotElement FindSnapshotElement(ImportSnapshot snapshot, string caption)
+        /// <summary>Finds the snapshot's element unit whose stored full markup carries <paramref name="caption"/> (unique per HTM).</summary>
+        static TrackedUnit FindSnapshotElement(ImportSnapshot snapshot, string caption)
         {
-            SnapshotElement hit = null;
-            foreach (SnapshotElement se in snapshot.Elements)
+            TrackedUnit hit = null;
+            foreach (TrackedUnit u in snapshot.TrackedUnits)
             {
-                if (se == null)
+                if (u == null || u.Kind != TrackedUnit.KindElement)
                 {
                     continue;
                 }
 
-                string hay = se.SourceHtml?.FullHtml ?? "";
+                string hay = u.SourceHtml?.FullHtml ?? "";
                 if (hay.IndexOf(caption, StringComparison.Ordinal) >= 0)
                 {
                     if (hit != null)
@@ -265,7 +268,7 @@ namespace LutheRun.ReImport.Tests
                         Assert.Fail($"caption '{caption}' matched more than one snapshot element");
                     }
 
-                    hit = se;
+                    hit = u;
                 }
             }
 
@@ -297,8 +300,8 @@ namespace LutheRun.ReImport.Tests
             }
 
             // Byte-equal to the snapshot's stored full markup (the ground truth the UI binds to).
-            SnapshotElement se = FindSnapshotElement(snapshot, caption);
-            Assert.AreEqual(se.SourceHtml.FullHtml, baseHtml, $"{label}: BaseSourceHtml must equal the snapshot's full markup");
+            TrackedUnit se = FindSnapshotElement(snapshot, caption);
+            Assert.AreEqual(se.SourceHtml?.FullHtml ?? "", baseHtml, $"{label}: BaseSourceHtml must equal the snapshot's full markup");
         }
 
         /// <summary>
@@ -553,9 +556,9 @@ namespace LutheRun.ReImport.Tests
                 "BASE: BaseSourceHtml must carry the blessing body");
 
             // Byte-equal to the snapshot's stored full markup (the ground truth the UI binds to).
-            SnapshotElement se = FindSnapshotElement(snapshot, caption);
+            TrackedUnit se = FindSnapshotElement(snapshot, caption);
             Assert.AreEqual(
-                se.SourceHtml.FullHtml, baseHtml,
+                se.SourceHtml?.FullHtml ?? "", baseHtml,
                 "Benediction: BaseSourceHtml must equal the snapshot's full markup");
         }
 

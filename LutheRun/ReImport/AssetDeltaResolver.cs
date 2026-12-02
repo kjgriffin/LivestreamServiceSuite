@@ -51,8 +51,8 @@ namespace LutheRun.ReImport
             "img\\s*\\[[^\\]]*\\]\\s*\\(\\s*(" + "[" + NameClass + "]+?)\\s*\\)",
             RegexOptions.Compiled);
 
-        // The #stitchedimage command line itself (anchored: the word may otherwise appear in
-        // marker gen= text or body text and must not open a block).
+        // The #stitchedimage command line itself (anchored: the word may otherwise appear in a
+        // unit's generator string or body text and must not open a block).
         private static readonly Regex StitchedCommandLinePattern = new Regex(
             @"^\s*#stitchedimage\b",
             RegexOptions.Compiled);

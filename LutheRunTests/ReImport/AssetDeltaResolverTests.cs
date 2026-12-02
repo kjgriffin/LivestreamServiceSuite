@@ -218,7 +218,8 @@ namespace LutheRun.ReImport.Tests
         [TestMethod]
         public void Extract_GoldenFixture_OnlyTwoImgAliases()
         {
-            string text = File.ReadAllText(FixturePath("fixture1-marked.xenon"));
+            // The unmarked legacy golden (G1: the v2 output is this text exactly — markers were inert comment lines).
+            string text = File.ReadAllText(FixturePath("fixture1-legacy.xenon"));
 
             List<string> names = AssetDeltaResolver.ExtractAssetNames(text);
 

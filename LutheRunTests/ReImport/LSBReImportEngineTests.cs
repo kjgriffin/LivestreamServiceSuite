@@ -65,17 +65,21 @@ namespace LutheRun.ReImport.Tests
             return p;
         }
 
-        /// <summary>The current project text for the scenarios — the marked golden of the BASE import (fixture1).</summary>
+        /// <summary>
+        /// The current project text for the scenarios — the unmarked golden of the BASE import
+        /// (fixture1). v2 pipeline output is always unmarked and byte-identical to the legacy
+        /// goldens (G1), so an unchanged project holds exactly this text; the differ's re-anchor
+        /// resolves the snapshot's tracked units against it (element-tracking-v2.plan.md §D3/§D4).
+        /// </summary>
         static string CurrentText()
         {
-            return File.ReadAllText(FixturePath("fixture1-marked.xenon"));
+            return File.ReadAllText(FixturePath("fixture1-legacy.xenon"));
         }
 
         /// <summary>Builds the locked hermetic option set (same pins as <c>LSBImportSmokeTests</c>).</summary>
         static LSBImportOptions BuildPinnedOptions(bool flightPlanning)
         {
             LSBImportOptions options = new LSBImportOptions();
-            options.EmitProvenance = true;
             options.UsePIPHymns = false;
             options.ExpandSermonWithAutoShutdown = false;
             options.FlightPlanning = flightPlanning;
@@ -125,6 +129,7 @@ namespace LutheRun.ReImport.Tests
             byte[] htmlBytes = File.ReadAllBytes(fixturePath);
             ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
                 parser.ServiceElements,
+                parser.EmissionChunks,
                 parser.XenonText,
                 OptionsSnapshot.Capture(options),
                 Path.GetFileName(fixturePath),
@@ -404,8 +409,8 @@ namespace LutheRun.ReImport.Tests
             Assert.IsEmpty(r.Result.StagedAssets, "A: no image hymns → zero staged assets (zero network I/O)");
 
             // --- the three texts (byte-exact goldens + caller-supplied OURS) ---
-            Assert.AreEqual(File.ReadAllText(FixturePath("fixture2-marked.xenon")), r.Result.NewText, "A: NEW text must be byte-exact fixture2 golden");
-            Assert.AreEqual(File.ReadAllText(FixturePath("fixture1-marked.xenon")), r.Result.BaseText, "A: BASE text must be byte-exact fixture1 golden");
+            Assert.AreEqual(File.ReadAllText(FixturePath("fixture2-legacy.xenon")), r.Result.NewText, "A: NEW text must be byte-exact fixture2 legacy golden (G1)");
+            Assert.AreEqual(File.ReadAllText(FixturePath("fixture1-legacy.xenon")), r.Result.BaseText, "A: BASE text must be byte-exact fixture1 legacy golden (G1)");
             Assert.AreEqual(baseText, r.Result.CurrentText, "A: OURS text is the caller's, verbatim");
 
             // R10: the captured options instance is carried through by identity.
@@ -449,7 +454,7 @@ namespace LutheRun.ReImport.Tests
 
             AssertRowTable("B", r.Elements, ScenarioBRows);
 
-            Assert.AreEqual(File.ReadAllText(FixturePath("fixture1-marked.xenon")), r.Result.NewText, "B: NEW text must be byte-exact fixture1 golden");
+            Assert.AreEqual(File.ReadAllText(FixturePath("fixture1-legacy.xenon")), r.Result.NewText, "B: NEW text must be byte-exact fixture1 legacy golden (G1)");
 
             Assert.IsEmpty(r.Assets.Added);
             Assert.IsEmpty(r.Assets.Replaced);

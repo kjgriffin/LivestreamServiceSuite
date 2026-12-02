@@ -672,21 +672,22 @@ Each `ILSBElement` implements `XenonAutoGen()` for self-generation.
 
 ## Iterative Re-Import (Approved Design & Status)
 
-> **Status (2026-11-05):** Design approved — this section supersedes the earlier speculative "Future Considerations". See `feature-implementation-plan.md` (repo root) for the full normative spec, including §10 decisions (confirmed 2026-11-05). Phase 0 is complete: marker inertness proven (W0.1), core type skeleton compiled (W0.2), marker form finalized (W0.3).
+> **Status (2026-12-02):** The v1 marker-based design (`feature-implementation-plan.md`, repo root) was implemented, then superseded by `element-tracking-v2.plan.md` — now the normative spec. v2 Phases A–E are complete: schema-2 snapshot with a unified `trackedUnits[]` index, unmarked pipeline output (G1), re-anchor-based three-way differ, marker-free merge runner, and UI badges/banner. See `v2.quick.md` for phase status and gates.
 
 ### How It Works
 
 Re-import re-runs the LutheRun pipeline against a *new* LSB HTML export of the same service and **merges** the result into the existing project, preserving user edits:
 
-1. **Provenance markers** (design D1): every generated element chunk is wrapped in `/// @lsb-import v1 …` / `/// @lsb-import /v1 …` comment pairs (grammar: plan §6.1; emitter sanitization: plan §D1). Markers are inert Xenon comments — **proven by the W0.1 spike** (`LutheRunTests\ReImport\LSBImportMarkerInertnessTests.cs`): marker-wrapped and plain sources produce identical compiled results (same success, slide count, `Slide.Hash()` multisets, and (ErrorName, Level) diagnostics).
+1. **Element tracking** (v2; supersedes design D1): the generated text carries **no in-source markers** (G1 — byte-identical to the legacy goldens). Chunk boundaries come from out-of-band tracking: the snapshot's unified `trackedUnits[]` index on the BASE side, the run's emission chunks on the NEW side, and `ElementTracker.Reanchor` against the live project files on the CURRENT side. (The v1 `/// @lsb-import` marker design — grammar in `feature-implementation-plan.md` §D1/§6.1, both marked superseded there — was deleted in element-tracking-v2 Phase E.)
 2. **Import snapshot** (design D3, **mechanism A**): stored inside the `.trusty.zip` as reserved `xtra/*` entries carried by `Project.ExtraMetadata` and round-tripped explicitly by `TrustySave`:
-   - `xtra/lsbimport.json` — element/region/options index (schema v1)
+   - `xtra/lsbimport.json` — unified tracking index + options + source HTML (schema v2, `$schema lsbimport/2`)
    - `xtra/lsbimport-base.xenon` — verbatim base text for the 3-way merge
+   - `xtra/lsbimport-aux/<name>` — verbatim aux-file texts (multi-file projects)
 
    The round-trip is required because `SaveTrustily` writes a **fresh archive** (`FileMode.Create`) and would otherwise drop in-zip entries on every save; the load side is safe on all builds (unknown zip entries are ignored). Old builds that save simply lose the snapshot — re-import degrades to *blocked*, never corrupts.
 3. **Element identity** (design D2): a deterministic per-element fingerprint (sha1 over canonical type-specific attributes + intra-type index), stable across runs. Alignment: exact fingerprint → LCS fallback with a similarity ≥ 0.7 tie-break (flagged `identityGuess` so the UI can un-associate a guessed match).
 4. **Three-way diff** — 7-way classification per chunk: `UNCHANGED` / `GENERATED_UPDATED` / `USER_EDITED` / `CONFLICT` / `ADDED` / `REMOVED` / `USER_OWNED`.
-5. **Merge** (Phases 3–4): rebuild text in new order, refresh markers, preserve user-owned (unmarked) regions verbatim, add/replace assets, mandatory compile-check gate, pre-merge backup zip with session-scoped restore.
+5. **Merge** (v2 §D5/§D6): rebuild text in new order from the report's construction record — verbatim bodies per decision, user-owned text spliced back at its CURRENT-side slot positions, no markers in or out — plus add/replace assets, mandatory compile-check gate, pre-merge backup zip with session-scoped restore.
 
 ### SlideCreater Responsibilities (Phase 4)
 
@@ -701,7 +702,7 @@ Re-import re-runs the LutheRun pipeline against a *new* LSB HTML export of the s
 ### Key Decisions (plan §10, confirmed 2026-11-05)
 
 - **Storage** = mechanism A (in-zip `xtra/*` via `Project.ExtraMetadata`), not a sidecar file.
-- **Provenance** = `/// @lsb-import` comment markers (not an out-of-band line map — line numbers rot the moment the user edits).
+- **Provenance** = ~~in-source `/// @lsb-import` comment markers~~. *Superseded by v2:* no in-source markers (G1); provenance is the snapshot's out-of-band `trackedUnits[]` index plus fingerprint-based re-anchoring against the live project files.
 - **User-owned regions** (unmarked text) are preserved verbatim, never auto-replaced; user-edited system regions are flagged conflicts.
 - **Parallel re-import** = background task, fresh parser instance, immutable options snapshot, in-memory asset staging.
 
@@ -709,12 +710,10 @@ Re-import re-runs the LutheRun pipeline against a *new* LSB HTML export of the s
 
 | Phase | Scope | Status |
 |---|---|---|
-| 0 | Marker inertness spike (W0.1 ✅), type skeleton (W0.2 ✅), marker form + docs (W0.3 ✅) | **Done 2026-11-05** |
-| 1 | `XenonMarkerWriter` (emission hook in `XenonGenerator`), `XenonMarkerParser`, HTML fixtures | Planned |
-| 2 | Fingerprinter, options snapshot, snapshot writer/reader (mechanism A), import wiring | Planned |
-| 3 | Aligner, 3-way differ, asset delta resolver, report assembly (in `LutheRun\ReImport`) | Planned |
-| 4 | Merge runner, SlideCreater glue, backup/restore, compile gate, WPF UI | Planned |
+| v1 Phases 0–4 (`feature-implementation-plan.md`) | Marker-based re-import: inertness spike, engine types, differ/merge/UI per the marker design | **Done** — then superseded; markers deleted in element-tracking-v2 Phase E |
+| v2 A–D (`element-tracking-v2.plan.md`) | Schema-2 tracking, unmarked output (G1), re-anchor differ, marker-free merge, UI span location + badges/banner | **Done** |
+| v2 E | Deletions (`XenonMarkerWriter`/`Parser`, marker tests) + docs supersession | **Done 2026-12-02** |
 
 ---
 
-This skill file provides a comprehensive reference for understanding and modifying the Slide Creator import service. It covers the architecture, data flow, key components, extension points, and the approved iterative re-import design (Phase 0 complete as of 2026-11-05; full spec in `feature-implementation-plan.md` at the repo root).
+This skill file provides a comprehensive reference for understanding and modifying the Slide Creator import service. It covers the architecture, data flow, key components, extension points, and the iterative re-import design (v2 complete as of 2026-12-02; normative spec in `element-tracking-v2.plan.md` at the repo root).

@@ -167,6 +167,8 @@ source.html (new)                lsbimport.json + lsbimport-base.xenon
 
 ### D1 — Provenance markers: `///` comment lines in the Xenon text
 
+> **SUPERSEDED by `element-tracking-v2.plan.md`.** v2 emits no in-source markers (G1 — default output is byte-identical to the legacy goldens). Chunk boundaries come from out-of-band tracking instead: the snapshot's unified `trackedUnits[]` index (`xtra/lsbimport.json`, schema v2) on the BASE side, the run's emission chunks on the NEW side, and the re-anchor engine against the live project files on the CURRENT side. The marker design below is retained for historical reference only; `XenonMarkerWriter`/`XenonMarkerParser` were deleted in element-tracking-v2 Phase E.
+
 Each element chunk is wrapped in a start/end marker pair:
 
 ```xenon
@@ -349,6 +351,8 @@ Layout (three zones):
 ## 6. Data Format Specifications
 
 ### 6.1 Marker grammar (normative)
+
+> **SUPERSEDED by `element-tracking-v2.plan.md`.** v2 has no in-source markers, so this grammar is implemented and enforced nowhere; it is retained for historical reference only. The normative v2 data format is the schema-2 snapshot (`$schema lsbimport/2`) with its unified `trackedUnits[]` index — see element-tracking-v2.plan.md §D3/§D6.
 
 ```abnf
 marker        = start-marker / end-marker

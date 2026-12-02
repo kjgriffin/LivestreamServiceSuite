@@ -25,7 +25,7 @@ namespace LutheRun.ReImport
         /// <summary>Present only in B (not in T) — keep in the project by default, flag so the user may delete.</summary>
         REMOVED,
 
-        /// <summary>Chunk has no provenance marker (user-added text) — never touched.</summary>
+        /// <summary>User-owned text with no tracked unit — never touched.</summary>
         USER_OWNED,
     }
 }

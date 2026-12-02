@@ -3,6 +3,35 @@ using System.Collections.Generic;
 
 namespace LutheRun.ReImport
 {
+    /// <summary>One op of a line edit script (element-tracking-v2.plan.md §D3).</summary>
+    public enum EditOpKind
+    {
+        /// <summary>The line is unchanged — present on both sides.</summary>
+        Equal,
+
+        /// <summary>An old-side line was deleted (no new-side counterpart).</summary>
+        Delete,
+
+        /// <summary>A new-side line was inserted (no old-side counterpart).</summary>
+        Insert,
+    }
+
+    /// <summary>
+    /// One op of a line edit script: which side's line it covers and its 1-based line number on
+    /// each side (0 for the absent side). Ops are in document order. Produced by
+    /// <see cref="LineDiff.EditScript"/> — the input of <see cref="LineMapping"/>.
+    /// </summary>
+    public struct EditOp
+    {
+        public EditOpKind Kind;
+
+        /// <summary>1-based old-side line number; 0 for Insert ops.</summary>
+        public int OldLine;
+
+        /// <summary>1-based new-side line number; 0 for Delete ops.</summary>
+        public int NewLine;
+    }
+
     /// <summary>
     /// Line-level diff utility (plan §D5: "a Myers-style line diff … produces hunks for display
     /// and for hunk-level adopt/keep decisions on <c>CONFLICT</c> / <c>GENERATED_UPDATED</c>").
@@ -196,6 +225,46 @@ namespace LutheRun.ReImport
             return map;
         }
 
+        /// <summary>
+        /// The line-level edit script between two texts (element-tracking-v2.plan.md §D3 — the
+        /// input of <see cref="LineMapping"/>): one op per line of either side, in document order.
+        /// Comparison is terminator-insensitive; splitting uses zero-line semantics — null/empty
+        /// text has no lines at all (unlike <see cref="Diff"/>'s hunk split, where an empty text
+        /// contributes one phantom line, keeping the pinned hunk behavior byte-exact). Returns
+        /// null when N·M exceeds <see cref="MaxDpCells"/> — degraded mode; the caller falls back to
+        /// positional alignment (§D8). Never throws.
+        /// </summary>
+        public static List<EditOp> EditScript(string oldText, string newText)
+        {
+            List<LineSpan> o = LineGeometry.SplitLines(oldText);
+            List<LineSpan> n = LineGeometry.SplitLines(newText);
+
+            if ((long)o.Count * (long)n.Count > MaxDpCells)
+            {
+                return null; // degraded — positional-alignment fallback (§D8)
+            }
+
+            var ops = new List<EditOp>(o.Count + n.Count);
+            int on = 0, nn = 0;
+            foreach (RawOp raw in RawEditOps(LineTexts(o), LineTexts(n)))
+            {
+                if (raw.Kind == OpKind.Equal)
+                {
+                    ops.Add(new EditOp { Kind = EditOpKind.Equal, OldLine = ++on, NewLine = ++nn });
+                }
+                else if (raw.Kind == OpKind.Delete)
+                {
+                    ops.Add(new EditOp { Kind = EditOpKind.Delete, OldLine = ++on, NewLine = 0 });
+                }
+                else
+                {
+                    ops.Add(new EditOp { Kind = EditOpKind.Insert, OldLine = 0, NewLine = ++nn });
+                }
+            }
+
+            return ops;
+        }
+
         static bool SameLines(List<LineRec> o, List<LineRec> n)
         {
             if (o.Count != n.Count)
@@ -289,59 +358,139 @@ namespace LutheRun.ReImport
             };
         }
 
-        /// <summary>
-        /// LCS dynamic program over the two line sequences (terminator-insensitive); the traceback
-        /// emits EQUAL / DELETE (OURS line) / INSERT (THEIRS line) ops. Deterministic: on a DP tie
-        /// the OURS side is skipped first (the same backtrack rule as <see cref="ChunkAligner"/>).
-        /// </summary>
-        static List<Op> EditOps(List<LineRec> o, List<LineRec> n)
+        /// <summary>One op of the shared LCS traceback — 0-based indices into the input line arrays (-1 for the absent side).</summary>
+        struct RawOp
         {
-            int N = o.Count, M = n.Count;
+            public OpKind Kind;
+            public int OIdx;
+            public int NIdx;
+        }
+
+        /// <summary>
+        /// The shared LCS core (element-tracking-v2.plan.md §D3): the DP over two line-text
+        /// sequences with the "old side first" tie-break, and the traceback emitting EQUAL / DELETE
+        /// / INSERT ops. Both <see cref="EditOps"/> (hunks) and <see cref="EditScript"/> run this one
+        /// DP, so hunk behavior stays byte-identical to the pre-refactor implementation. Inputs are
+        /// assumed under the cell cap — the callers check it.
+        /// </summary>
+        static List<RawOp> RawEditOps(string[] oTexts, string[] nTexts)
+        {
+            int N = oTexts.Length, M = nTexts.Length;
+            var ops = new List<RawOp>(N + M);
+
+            if (N == 0 || M == 0)
+            {
+                // One side empty: the whole other side is a single pure run — no DP grid needed.
+                for (int i = 1; i <= N; i++)
+                {
+                    ops.Add(new RawOp { Kind = OpKind.Delete, OIdx = i - 1, NIdx = -1 });
+                }
+
+                for (int j = 1; j <= M; j++)
+                {
+                    ops.Add(new RawOp { Kind = OpKind.Insert, OIdx = -1, NIdx = j - 1 });
+                }
+
+                return ops;
+            }
+
             int[,] dp = new int[N + 1, M + 1];
             for (int i = 1; i <= N; i++)
             {
                 for (int j = 1; j <= M; j++)
                 {
-                    dp[i, j] = string.Equals(o[i - 1].Text, n[j - 1].Text, StringComparison.Ordinal)
+                    dp[i, j] = string.Equals(oTexts[i - 1], nTexts[j - 1], StringComparison.Ordinal)
                         ? dp[i - 1, j - 1] + 1
                         : (dp[i - 1, j] >= dp[i, j - 1] ? dp[i - 1, j] : dp[i, j - 1]);
                 }
             }
 
-            var ops = new List<Op>(N + M);
             int ti = N, tj = M;
             while (ti > 0 && tj > 0)
             {
-                if (string.Equals(o[ti - 1].Text, n[tj - 1].Text, StringComparison.Ordinal))
+                if (string.Equals(oTexts[ti - 1], nTexts[tj - 1], StringComparison.Ordinal))
                 {
-                    // Carry BOTH sides' records so each side's hunk text keeps its own terminator.
-                    ops.Add(new Op { Kind = OpKind.Equal, ORec = o[ti - 1], NRec = n[tj - 1] });
+                    ops.Add(new RawOp { Kind = OpKind.Equal, OIdx = ti - 1, NIdx = tj - 1 });
                     ti--;
                     tj--;
                 }
                 else if (dp[ti - 1, tj] >= dp[ti, tj - 1])
                 {
-                    ops.Add(new Op { Kind = OpKind.Delete, ORec = o[ti - 1] });
+                    ops.Add(new RawOp { Kind = OpKind.Delete, OIdx = ti - 1, NIdx = -1 });
                     ti--;
                 }
                 else
                 {
-                    ops.Add(new Op { Kind = OpKind.Insert, NRec = n[tj - 1] });
+                    ops.Add(new RawOp { Kind = OpKind.Insert, OIdx = -1, NIdx = tj - 1 });
                     tj--;
                 }
             }
             while (ti > 0)
             {
-                ops.Add(new Op { Kind = OpKind.Delete, ORec = o[ti - 1] });
+                ops.Add(new RawOp { Kind = OpKind.Delete, OIdx = ti - 1, NIdx = -1 });
                 ti--;
             }
             while (tj > 0)
             {
-                ops.Add(new Op { Kind = OpKind.Insert, NRec = n[tj - 1] });
+                ops.Add(new RawOp { Kind = OpKind.Insert, OIdx = -1, NIdx = tj - 1 });
                 tj--;
             }
             ops.Reverse();
             return ops;
+        }
+
+        /// <summary>
+        /// LCS dynamic program over the two line sequences (terminator-insensitive); the traceback
+        /// emits EQUAL / DELETE (OURS line) / INSERT (THEIRS line) ops. Deterministic: on a DP tie
+        /// the OURS side is skipped first (the same backtrack rule as <see cref="ChunkAligner"/>).
+        /// Runs over the shared core (<see cref="RawEditOps"/>) so it and <see cref="EditScript"/>
+        /// share one DP; each op carries BOTH sides' records so each side's hunk text keeps its own
+        /// terminator.
+        /// </summary>
+        static List<Op> EditOps(List<LineRec> o, List<LineRec> n)
+        {
+            var ops = new List<Op>(o.Count + n.Count);
+            foreach (RawOp raw in RawEditOps(LineTexts(o), LineTexts(n)))
+            {
+                if (raw.Kind == OpKind.Equal)
+                {
+                    ops.Add(new Op { Kind = OpKind.Equal, ORec = o[raw.OIdx], NRec = n[raw.NIdx] });
+                }
+                else if (raw.Kind == OpKind.Delete)
+                {
+                    ops.Add(new Op { Kind = OpKind.Delete, ORec = o[raw.OIdx] });
+                }
+                else
+                {
+                    ops.Add(new Op { Kind = OpKind.Insert, NRec = n[raw.NIdx] });
+                }
+            }
+
+            return ops;
+        }
+
+        /// <summary>The line texts (terminators stripped) of a <see cref="LineSpan"/> list.</summary>
+        static string[] LineTexts(List<LineSpan> lines)
+        {
+            var arr = new string[lines.Count];
+            for (int i = 0; i < lines.Count; i++)
+            {
+                arr[i] = lines[i].Text;
+            }
+
+            return arr;
+        }
+
+        /// <summary>The line texts (terminators stripped) of a <see cref="LineRec"/> list.</summary>
+        static string[] LineTexts(List<LineRec> recs)
+        {
+            var arr = new string[recs.Count];
+            for (int i = 0; i < recs.Count; i++)
+            {
+                arr[i] = recs[i].Text;
+            }
+
+            return arr;
         }
 
         /// <summary>

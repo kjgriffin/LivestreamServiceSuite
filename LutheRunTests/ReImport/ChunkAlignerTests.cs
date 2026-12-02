@@ -85,7 +85,7 @@ namespace LutheRunTests.ReImport
         [TestMethod]
         public void Align_MixedFingerprintShapes_FullVsPrefix_ExactMatch()
         {
-            // The snapshot index carries the full 40-hex fingerprint; the marker carries the
+            // The snapshot index carries the full 40-hex fingerprint; the unit record carries the
             // 16-hex src prefix. Both shapes must recognize each other as exact (plan §D2 step 1).
             string full = SrcA + "deadbeefdeadbeefdeadbeef"; // 40 hex
             ImportChunk baseChunk = El("el-a1b2", "", TypeHymn, "#var(\"caption\", \"O Lord\")");
@@ -333,7 +333,7 @@ namespace LutheRunTests.ReImport
             // A marked element still aligns when an unmarked chunk is interleaved on one side.
             ImportChunk a = El("el-a1b2", SrcA, TypeHymn, "#var(\"caption\", \"O Lord\")");
             ImportChunk aPrime = El("el-a1b2", SrcA, TypeHymn, "#var(\"caption\", \"O Lord\")");
-            ImportChunk u3 = Unmarked("/// user block between markers");
+            ImportChunk u3 = Unmarked("/// user block in the middle of the file");
 
             AlignmentResult mixed = ChunkAligner.Align(new List<ImportChunk> { a, u3 }, new List<ImportChunk> { aPrime });
             Assert.HasCount(1, mixed.Pairs);

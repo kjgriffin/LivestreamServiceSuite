@@ -5,7 +5,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 using LutheRun.ReImport;
 
-namespace LutheRunTests.ReImport
+namespace LutheRun.ReImport.Tests
 {
     /// <summary>
     /// W3.2 — <see cref="ThreeWayChunkDiffer"/>: the seven-way (BASE, OURS, THEIRS) classification
@@ -38,17 +38,60 @@ namespace LutheRunTests.ReImport
             return new ImportChunk { Id = id, XenonCode = body, Marked = true };
         }
 
-        /// <summary>A well-formed OURS (current-project) text: start marker + body + end marker (plan §6.1 grammar).</summary>
-        static string OursText(string id, string body)
+        /// <summary>
+        /// A consistent v2 snapshot for the given BASE chunks (element-tracking-v2.plan.md §D4 test
+        /// convention): BaseText is the unmarked concatenation of the chunk bodies — exactly what the
+        /// v2 pipeline emits — and each chunk becomes an element unit with its exact line geometry and
+        /// slice hash, so the re-anchor resolves every unit against a matching current text.
+        /// </summary>
+        static ImportSnapshot SnapshotOf(List<ImportChunk> baseChunks, string targetFile = "")
         {
-            return "/// @lsb-import v1 id=\"" + id + "\" type=\"LSBElementHymn\" src=\"a1b2c3d4e5f60718\"\n"
-                 + body + "\n"
-                 + "/// @lsb-import /v1 id=\"" + id + "\"";
+            var snap = new ImportSnapshot { TargetFile = targetFile ?? "" };
+
+            string text = "";
+            List<string> bodies = new List<string>();
+            foreach (ImportChunk c in baseChunks ?? new List<ImportChunk>())
+            {
+                bodies.Add(c?.XenonCode ?? "");
+            }
+
+            for (int i = 0; i < bodies.Count; i++)
+            {
+                if (i > 0)
+                {
+                    text += "\n";
+                }
+
+                text += bodies[i];
+            }
+
+            snap.BaseText = text;
+            int cursor = 0;
+            for (int i = 0; i < bodies.Count; i++)
+            {
+                string body = bodies[i];
+                int lines = LineGeometry.CountLines(body);
+                snap.TrackedUnits.Add(new TrackedUnit
+                {
+                    Kind = TrackedUnit.KindElement,
+                    Id = baseChunks[i].Id ?? "",
+                    File = snap.TargetFile ?? "",
+                    StartLine = cursor + 1,
+                    EndLine = cursor + lines,
+                    LineCount = lines,
+                    Sha256 = OptionsHasher.Sha256Hex(lines > 0 ? LineGeometry.Slice(text, cursor + 1, cursor + lines) : ""),
+                });
+                cursor += lines;
+            }
+
+            return snap;
         }
 
         static ReImportDiffReport Run(ReImportResult result, ImportSnapshot snapshot = null)
         {
-            return ThreeWayChunkDiffer.Diff(result, snapshot ?? new ImportSnapshot());
+            // No explicit snapshot → build the consistent v2 one from the BASE chunks (the differ's
+            // re-anchor needs the index to resolve OURS bodies — element-tracking-v2.plan.md §D4).
+            return ThreeWayChunkDiffer.Diff(result, snapshot ?? SnapshotOf(result.BaseElements));
         }
 
         static ReImportResult One(ImportChunk b, ImportChunk t, string currentText)
@@ -92,7 +135,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "body-base"),
                 El(IdA, SrcA, TypeHymn, "body-base"),
-                OursText(IdA, "body-base")));
+                "body-base"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.UNCHANGED, e.Classification);
@@ -114,7 +157,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
                 El(IdA, SrcA, TypeHymn, "line1\nline2-changed"),
-                OursText(IdA, "line1\nline2")));
+                "line1\nline2"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification);
@@ -130,7 +173,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
-                OursText(IdA, "line1\nline2 (user edit)")));
+                "line1\nline2 (user edit)"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.USER_EDITED, e.Classification);
@@ -145,7 +188,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
                 El(IdA, SrcA, TypeHymn, "line1\nline2 (new)"),
-                OursText(IdA, "line1\nline2 (user)")));
+                "line1\nline2 (user)"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.CONFLICT, e.Classification);
@@ -161,7 +204,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "body-base"),
                 El(IdA, SrcA, TypeHymn, "body-new"),
-                OursText(IdA, "body-new")));
+                "body-new"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification);
@@ -208,7 +251,7 @@ namespace LutheRunTests.ReImport
                     El(IdA, SrcA, TypeHymn, "body-base"),
                     El(IdF, SrcF, TypeHymn, "body-new"),
                 },
-                CurrentText = OursText(IdA, "body-base"),
+                CurrentText = "body-base",
             };
 
             ReImportDiffReport report = Run(result);
@@ -234,7 +277,7 @@ namespace LutheRunTests.ReImport
                     El(IdE, SrcE, TypeHymn, "body-e"),
                 },
                 NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-a") },
-                CurrentText = OursText(IdA, "body-a") + "\n" + OursText(IdE, "body-e"),
+                CurrentText = "body-a\nbody-e",
             };
 
             ReImportDiffReport report = Run(result);
@@ -262,7 +305,7 @@ namespace LutheRunTests.ReImport
                     El(IdE, SrcE, TypeHymn, "body-e"),
                 },
                 NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-a") },
-                CurrentText = OursText(IdA, "body-a") + "\n" + OursText(IdE, "body-e (user edit)"),
+                CurrentText = "body-a\nbody-e (user edit)",
             };
 
             ReImportDiffReport report = Run(result);
@@ -287,7 +330,7 @@ namespace LutheRunTests.ReImport
             {
                 BaseElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") },
                 NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") },
-                CurrentText = "user line 1\nuser line 2\n" + OursText(IdA, "body-base"),
+                CurrentText = "user line 1\nuser line 2\nbody-base",
             };
 
             ReImportDiffReport report = Run(result);
@@ -325,12 +368,7 @@ namespace LutheRunTests.ReImport
                     El(IdD, SrcD, TypeHymn, "d-new"),
                     El(IdF, SrcF, TypeHymn, "f-new"),
                 },
-                CurrentText = "user line\n"
-                    + OursText(IdA, "a-base") + "\n"
-                    + OursText(IdB, "b-base") + "\n"
-                    + OursText(IdC, "c-user") + "\n"
-                    + OursText(IdD, "d-user") + "\n"
-                    + OursText(IdE, "e-base"),
+                CurrentText = "user line\na-base\nb-base\nc-user\nd-user\ne-base",
             };
 
             ReImportDiffReport report = Run(result);
@@ -372,7 +410,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "body-base"),
                 theirs,
-                OursText(IdA, "body-base")));
+                "body-base"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification,
@@ -390,7 +428,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 b,
                 El(IdA, SrcA, TypeHymn, "body-new"),
-                OursText(IdA, "body-base")));
+                "body-base"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification);
@@ -411,7 +449,7 @@ namespace LutheRunTests.ReImport
                     El(IdA, SrcA, TypeHymn, "body-base"),
                     added,
                 },
-                CurrentText = OursText(IdA, "body-base"),
+                CurrentText = "body-base",
             };
 
             ReImportDiffReport report = Run(result);
@@ -420,6 +458,111 @@ namespace LutheRunTests.ReImport
             Assert.AreEqual(ChunkClassification.ADDED, e.Classification);
             Assert.AreEqual(ChunkDecision.KeepCurrent, e.Decision,
                 "a malformed added chunk is never auto-merged (plan §6.1/§7 R2)");
+        }
+
+        // --- re-anchor status flags + §D8 safety rails (element-tracking-v2.plan.md §D4/§D7/§D8) ---
+
+        /// <summary>One side's text as <paramref name="count"/> distinct lines ("prefix1"…"prefixN").</summary>
+        static string DistinctLines(int count, string prefix)
+        {
+            var sb = new System.Text.StringBuilder();
+            for (int i = 1; i <= count; i++)
+            {
+                if (i > 1)
+                {
+                    sb.Append('\n');
+                }
+
+                sb.Append(prefix).Append(i);
+            }
+
+            return sb.ToString();
+        }
+
+        [TestMethod]
+        public void Relocated_PureMove_Unchanged_CarriesTheBadgeFlag()
+        {
+            // BASE: a, b, c (SnapshotOf joins the bodies with "\n" → "A1\nA2\nB1\nB2\nC1\nC2").
+            // CURRENT: el-a cut and pasted after el-c — its lines map nowhere at their expected
+            // positions (the LCS keeps B/C), so the relocation fallback finds it at the bottom
+            // (§D3 step 3). D1 is a trailing user line so the moved block keeps its terminator in
+            // both files (the relocation window must match the BASE body exactly). T == B for every
+            // element → a pure move is UNCHANGED, flagged.
+            var baseChunks = new List<ImportChunk>
+            {
+                El(IdA, SrcA, TypeHymn, "A1\nA2"),
+                El(IdB, SrcB, TypeHymn, "B1\nB2"),
+                El(IdC, SrcC, TypeHymn, "C1\nC2"),
+            };
+
+            ReImportResult result = new ReImportResult
+            {
+                BaseElements = baseChunks,
+                NewElements = baseChunks, // no generator change — T == B for every element
+                CurrentText = "B1\nB2\nC1\nC2\nA1\nA2\nD1",
+            };
+
+            ReImportDiffReport report = Run(result);
+
+            ElementDiff a = report.Elements.Single(e => e.Chunk.Id == IdA);
+            Assert.AreEqual(ChunkClassification.UNCHANGED, a.Classification, "a pure move with T == B is UNCHANGED (§D4)");
+            Assert.IsTrue(a.Relocated, "the relocation fallback found the moved block — the badge flag must be set");
+            Assert.IsFalse(a.TrackingDegraded);
+            Assert.AreEqual(ChunkDecision.Default, a.Decision, "UNCHANGED keeps Default (a keep in the merge)");
+
+            ElementDiff b = report.Elements.Single(e => e.Chunk.Id == IdB);
+            Assert.IsFalse(b.Relocated, "the unmoved neighbors carry no badge");
+        }
+
+        [TestMethod]
+        public void Relocated_RemovedUnit_DefaultDelete_ForcedKeepCurrent_ByRail()
+        {
+            // el-a is cut and pasted to the bottom of CURRENT (relocated) but dropped from the new
+            // run: REMOVED by classification, Delete by default — §D8 never auto-deletes on a
+            // relocation guess, so the rail forces KeepCurrent.
+            var baseChunks = new List<ImportChunk>
+            {
+                El(IdA, SrcA, TypeHymn, "A1\nA2"),
+                El(IdB, SrcB, TypeHymn, "B1\nB2"),
+                El(IdC, SrcC, TypeHymn, "C1\nC2"),
+            };
+
+            ReImportResult result = new ReImportResult
+            {
+                BaseElements = baseChunks,
+                NewElements = new List<ImportChunk> { baseChunks[1], baseChunks[2] }, // el-a no longer generated
+                CurrentText = "B1\nB2\nC1\nC2\nA1\nA2\nD1", // D1 keeps the moved block's terminator
+            };
+
+            ReImportDiffReport report = Run(result);
+
+            ElementDiff a = report.Elements.Single(e => e.Chunk.Id == IdA);
+            Assert.AreEqual(ChunkClassification.REMOVED, a.Classification, "no THEIRS match; the user's copy is unedited");
+            Assert.IsTrue(a.Relocated);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, a.Decision,
+                "§D8: a relocated unit is never auto-deleted on the guess — Delete is forced to KeepCurrent");
+        }
+
+        [TestMethod]
+        public void DegradedMapping_EntriesCarryTheFlag_AdoptForcedToKeep()
+        {
+            // 2001 base lines × 2001 current lines > MaxDpCells (4M) → the line-LCS degrades to
+            // positional alignment (§D8): every unit is tracking-degraded, and a would-be adopt-new
+            // default is forced to KeepCurrent. The entry carries the flag for the UI badge/banner.
+            // CURRENT already equals NEW (the user edited to the new output) → GENERATED_UPDATED.
+            ImportChunk b = El(IdA, SrcA, TypeHymn, DistinctLines(2001, "base-"));
+            string newText = DistinctLines(2001, "new-");
+            ImportChunk t = El(IdA, SrcA, TypeHymn, newText);
+
+            ReImportDiffReport report = Run(One(b, t, newText));
+
+            ElementDiff e = Entry(report);
+            Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification,
+                "the classification is still computed — only the default decision is forced");
+            Assert.IsTrue(e.TrackingDegraded, "every unit of a capped mapping is flagged tracking-degraded (§D8)");
+            Assert.IsFalse(e.Relocated);
+            Assert.AreEqual(ChunkDecision.KeepCurrent, e.Decision,
+                "§D8: degraded units are never auto-adopted — AdoptNew is forced to KeepCurrent");
         }
 
         // --- options delta vs. the persisted snapshot (plan §D4.2, §10.3) -------------
@@ -479,14 +622,16 @@ namespace LutheRunTests.ReImport
         [TestMethod]
         public void OptionsDelta_SettingAppeared_RowWithNullPrevious()
         {
+            // The key must exist on the current LSBImportOptions — the v2 stale-key rule (§D6)
+            // ignores snapshot keys the live type no longer carries.
             SnapshotOptions snapshot = new SnapshotOptions { Sha256 = "hash-a" };
             OptionsSnapshot current = new OptionsSnapshot { Sha256 = "hash-b" };
-            current.Settings["NewSetting"] = true;
+            current.Settings["UsePIPHymns"] = true;
 
             OptionsDelta delta = ThreeWayChunkDiffer.ComputeOptionsDelta(snapshot, current);
 
             Assert.HasCount(1, delta.Changes, "a setting row must suppress the hash sentinel");
-            Assert.AreEqual("NewSetting", delta.Changes[0].Name);
+            Assert.AreEqual("UsePIPHymns", delta.Changes[0].Name);
             Assert.IsNull(delta.Changes[0].Previous);
             Assert.IsTrue((bool)delta.Changes[0].Current);
         }
@@ -494,14 +639,16 @@ namespace LutheRunTests.ReImport
         [TestMethod]
         public void OptionsDelta_SettingDisappeared_RowWithNullCurrent()
         {
+            // The key must exist on the current LSBImportOptions — the v2 stale-key rule (§D6)
+            // ignores snapshot keys the live type no longer carries.
             SnapshotOptions snapshot = new SnapshotOptions { Sha256 = "hash-a" };
-            snapshot.Settings["OldSetting"] = true;
+            snapshot.Settings["UsePIPHymns"] = true;
             OptionsSnapshot current = new OptionsSnapshot { Sha256 = "hash-b" };
 
             OptionsDelta delta = ThreeWayChunkDiffer.ComputeOptionsDelta(snapshot, current);
 
             Assert.HasCount(1, delta.Changes);
-            Assert.AreEqual("OldSetting", delta.Changes[0].Name);
+            Assert.AreEqual("UsePIPHymns", delta.Changes[0].Name);
             Assert.IsTrue((bool)delta.Changes[0].Previous);
             Assert.IsNull(delta.Changes[0].Current);
         }
@@ -511,13 +658,10 @@ namespace LutheRunTests.ReImport
         [TestMethod]
         public void Reason_BothPreviewsPresentAndDifferent_SourceChanged()
         {
-            ImportSnapshot snapshot = new ImportSnapshot();
-            snapshot.Elements.Add(new SnapshotElement
-            {
-                Id = IdA,
-                Fingerprint = SrcA,
-                SourceHtml = new SnapshotElementSourceHtml { PreviewHtml = "<p>old preview</p>" },
-            });
+            ImportSnapshot snapshot = SnapshotOf(new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") });
+            TrackedUnit u = snapshot.TrackedUnits[0];
+            u.Fingerprint = SrcA;
+            u.SourceHtml = new SnapshotElementSourceHtml { PreviewHtml = "<p>old preview</p>" };
 
             ImportChunk theirs = El(IdA, SrcA, TypeHymn, "body-new");
             theirs.SourceHtmlPreview = "<p>new preview</p>";
@@ -526,7 +670,7 @@ namespace LutheRunTests.ReImport
                 One(
                     El(IdA, SrcA, TypeHymn, "body-base"),
                     theirs,
-                    OursText(IdA, "body-base")),
+                    "body-base"),
                 snapshot));
 
             Assert.AreEqual(ThreeWayChunkDiffer.ReasonSourceChanged, e.ChangeReason);
@@ -535,13 +679,10 @@ namespace LutheRunTests.ReImport
         [TestMethod]
         public void Reason_BothPreviewsPresentAndEqual_NoSourceChange()
         {
-            ImportSnapshot snapshot = new ImportSnapshot();
-            snapshot.Elements.Add(new SnapshotElement
-            {
-                Id = IdA,
-                Fingerprint = SrcA,
-                SourceHtml = new SnapshotElementSourceHtml { PreviewHtml = "<p>same preview</p>" },
-            });
+            ImportSnapshot snapshot = SnapshotOf(new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") });
+            TrackedUnit u = snapshot.TrackedUnits[0];
+            u.Fingerprint = SrcA;
+            u.SourceHtml = new SnapshotElementSourceHtml { PreviewHtml = "<p>same preview</p>" };
 
             ImportChunk theirs = El(IdA, SrcA, TypeHymn, "body-new");
             theirs.SourceHtmlPreview = "<p>same preview</p>";
@@ -550,7 +691,7 @@ namespace LutheRunTests.ReImport
                 One(
                     El(IdA, SrcA, TypeHymn, "body-base"),
                     theirs,
-                    OursText(IdA, "body-base")),
+                    "body-base"),
                 snapshot));
 
             Assert.AreEqual(ThreeWayChunkDiffer.ReasonNoSourceChange, e.ChangeReason);
@@ -562,13 +703,10 @@ namespace LutheRunTests.ReImport
         public void Reason_NewPreviewMissing_FallsBackToOptionsHeuristic(bool optionsChanged)
         {
             // A missing new-side preview must not read as "source changed" — the options delta decides.
-            ImportSnapshot snapshot = new ImportSnapshot();
-            snapshot.Elements.Add(new SnapshotElement
-            {
-                Id = IdA,
-                Fingerprint = SrcA,
-                SourceHtml = new SnapshotElementSourceHtml { PreviewHtml = "<p>old preview</p>" },
-            });
+            ImportSnapshot snapshot = SnapshotOf(new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") });
+            TrackedUnit u = snapshot.TrackedUnits[0];
+            u.Fingerprint = SrcA;
+            u.SourceHtml = new SnapshotElementSourceHtml { PreviewHtml = "<p>old preview</p>" };
             if (optionsChanged)
             {
                 snapshot.Options.Sha256 = "hash-a";
@@ -577,7 +715,7 @@ namespace LutheRunTests.ReImport
             ReImportResult result = One(
                 El(IdA, SrcA, TypeHymn, "body-base"),
                 El(IdA, SrcA, TypeHymn, "body-new"), // SourceHtmlPreview stays ""
-                OursText(IdA, "body-base"));
+                "body-base");
             if (optionsChanged)
             {
                 result.OptionsSnapshot = new OptionsSnapshot { Sha256 = "hash-b" };
@@ -603,10 +741,10 @@ namespace LutheRunTests.ReImport
                     El(IdA, SrcA, TypeHymn, "body-base"),
                     El(IdF, SrcF, TypeHymn, "body-new"),
                 },
-                CurrentText = OursText(IdA, "body-base"),
+                CurrentText = "body-base",
             };
 
-            ImportSnapshot snapshot = new ImportSnapshot();
+            ImportSnapshot snapshot = SnapshotOf(result.BaseElements);
             if (optionsChanged)
             {
                 snapshot.Options.Sha256 = "hash-a";
@@ -627,9 +765,7 @@ namespace LutheRunTests.ReImport
             {
                 BaseElements = new List<ImportChunk> { Sys("sys:header", "hdr-base") },
                 NewElements = new List<ImportChunk> { Sys("sys:header", "hdr-new") },
-                CurrentText = "/// @lsb-import v1 id=\"sys:header\" type=\"header\"\n"
-                            + "hdr-base\n"
-                            + "/// @lsb-import /v1 id=\"sys:header\"",
+                CurrentText = "hdr-base",
             };
 
             ReImportDiffReport report = Run(result);
@@ -658,7 +794,7 @@ namespace LutheRunTests.ReImport
                     El(IdF, SrcF, TypeHymn, "poem zeta three"),
                     El(IdA, SrcA, TypeHymn, "hymn alpha one"),
                 },
-                CurrentText = "user line\n" + OursText(IdA, "hymn alpha one") + "\n" + OursText(IdE, "reading epsilon two"),
+                CurrentText = "user line\nhymn alpha one\nreading epsilon two",
             };
 
             ReImportDiffReport report = Run(result);
@@ -717,7 +853,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
                 El(IdA, SrcA, TypeHymn, "line1\nline2-new"),
-                OursText(IdA, "line1\nline2")));
+                "line1\nline2"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.GENERATED_UPDATED, e.Classification);
@@ -739,7 +875,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
-                OursText(IdA, "line1\nline2 (user)")));
+                "line1\nline2 (user)"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.USER_EDITED, e.Classification);
@@ -757,7 +893,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
                 El(IdA, SrcA, TypeHymn, "line1\nline2 (new)"),
-                OursText(IdA, "line1\nline2 (user)")));
+                "line1\nline2 (user)"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.CONFLICT, e.Classification);
@@ -779,7 +915,7 @@ namespace LutheRunTests.ReImport
                     El(IdA, SrcA, TypeHymn, "body-base"),
                     El(IdF, SrcF, TypeHymn, "added line 1\nadded line 2"),
                 },
-                CurrentText = OursText(IdA, "body-base"),
+                CurrentText = "body-base",
             };
 
             ElementDiff added = Run(result).Elements[1];
@@ -812,7 +948,7 @@ namespace LutheRunTests.ReImport
                     El(IdE, SrcE, TypeHymn, "rem line 1\nrem line 2"),
                 },
                 NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-a") },
-                CurrentText = OursText(IdA, "body-a") + "\n" + OursText(IdE, "rem line 1\nrem line 2"),
+                CurrentText = "body-a\nrem line 1\nrem line 2",
             };
 
             ElementDiff removed = Run(result).Elements[1];
@@ -844,7 +980,7 @@ namespace LutheRunTests.ReImport
                     El(IdE, SrcE, TypeHymn, "rem base line"),
                 },
                 NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-a") },
-                CurrentText = OursText(IdA, "body-a") + "\n" + OursText(IdE, "rem user line"),
+                CurrentText = "body-a\nrem user line",
             };
 
             ElementDiff conflict = Run(result).Elements[1];
@@ -864,7 +1000,7 @@ namespace LutheRunTests.ReImport
             {
                 BaseElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") },
                 NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body-base") },
-                CurrentText = "user line 1\nuser line 2\n" + OursText(IdA, "body-base"),
+                CurrentText = "user line 1\nuser line 2\nbody-base",
             };
 
             ElementDiff owned = Run(result).Elements[1];
@@ -889,7 +1025,7 @@ namespace LutheRunTests.ReImport
             ReImportDiffReport report = Run(One(
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
                 El(IdA, SrcA, TypeHymn, "line1\nline2"),
-                OursText(IdA, "line1\nline2")));
+                "line1\nline2"));
 
             ElementDiff e = Entry(report);
             Assert.AreEqual(ChunkClassification.UNCHANGED, e.Classification);
@@ -974,7 +1110,7 @@ namespace LutheRunTests.ReImport
             Assert.AreEqual(AuxName, e.FileName);
             Assert.AreEqual("aux:" + AuxName, e.Chunk.Id);
             Assert.AreEqual("auxfile", e.Chunk.Type);
-            Assert.IsFalse(e.Chunk.Marked, "a whole-file entry is not a marker-delimited region");
+            Assert.IsFalse(e.Chunk.Marked, "a whole-file entry is not a tracked unit");
             Assert.AreEqual("p1\np2", e.BaseText);
             Assert.AreEqual("p1\np2", e.CurrentText);
             Assert.AreEqual("p1\np2", e.NewText);
@@ -1214,8 +1350,8 @@ namespace LutheRunTests.ReImport
         {
             // D5: main-file entries carry the snapshot's target file name so the UI can group.
             ReImportDiffReport report = Run(
-                One(El(IdA, SrcA, TypeHymn, "body"), El(IdA, SrcA, TypeHymn, "body"), OursText(IdA, "body")),
-                AuxSnap(MainFile, null));
+                One(El(IdA, SrcA, TypeHymn, "body"), El(IdA, SrcA, TypeHymn, "body"), "body"),
+                SnapshotOf(new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body") }, MainFile));
 
             Assert.AreEqual(MainFile, report.Elements[0].FileName);
         }
@@ -1224,7 +1360,7 @@ namespace LutheRunTests.ReImport
         public void FileName_Empty_WhenNoSnapshot()
         {
             ReImportDiffReport report = ThreeWayChunkDiffer.Diff(
-                One(El(IdA, SrcA, TypeHymn, "body"), El(IdA, SrcA, TypeHymn, "body"), OursText(IdA, "body")),
+                One(El(IdA, SrcA, TypeHymn, "body"), El(IdA, SrcA, TypeHymn, "body"), "body"),
                 null);
 
             Assert.AreEqual("", report.Elements[0].FileName);
@@ -1235,8 +1371,8 @@ namespace LutheRunTests.ReImport
         {
             // Regression gate: no aux files anywhere → zero "aux:" entries, element pass untouched.
             ReImportDiffReport report = Run(
-                One(El(IdA, SrcA, TypeHymn, "line1\nline2"), El(IdA, SrcA, TypeHymn, "line1\nline2-new"), OursText(IdA, "line1\nline2")),
-                AuxSnap(MainFile, null));
+                One(El(IdA, SrcA, TypeHymn, "line1\nline2"), El(IdA, SrcA, TypeHymn, "line1\nline2-new"), "line1\nline2"),
+                SnapshotOf(new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "line1\nline2") }, MainFile));
 
             Assert.AreEqual(0, AuxEntryCount(report));
             ElementDiff e = report.Elements[0];
@@ -1252,14 +1388,14 @@ namespace LutheRunTests.ReImport
             {
                 BaseElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body") },
                 NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "body") },
-                CurrentText = OursText(IdA, "body"),
+                CurrentText = "body",
             };
 
             r.CurrentAuxFiles["b-panels.xenon"] = "bb";
             r.CurrentAuxFiles["a-panels.xenon"] = "aa (user)";
             r.NewAuxFiles["a-panels.xenon"] = "aa (new)"; // CURRENT+NEW, no BASE → Q2 degradation
 
-            ReImportDiffReport report = Run(r, AuxSnap(MainFile, null));
+            ReImportDiffReport report = Run(r, SnapshotOf(r.BaseElements, MainFile));
 
             Assert.HasCount(3, report.Elements);
             Assert.IsFalse((report.Elements[0].Chunk.Id ?? "").StartsWith("aux:", StringComparison.Ordinal),
@@ -1280,13 +1416,15 @@ namespace LutheRunTests.ReImport
             {
                 BaseElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "line1\nline2") },
                 NewElements = new List<ImportChunk> { El(IdA, SrcA, TypeHymn, "line1\nline2") },
-                CurrentText = OursText(IdA, "line1\nline2"),
+                CurrentText = "line1\nline2",
             };
 
             r.CurrentAuxFiles[AuxName] = "panel line 1 (user edit)";
             r.NewAuxFiles[AuxName] = "panel line 1"; // regenerated identically to BASE
 
-            ReImportDiffReport report = Run(r, AuxSnap(MainFile, new Dictionary<string, string> { [AuxName] = "panel line 1" }));
+            ImportSnapshot snap = SnapshotOf(r.BaseElements, MainFile);
+            snap.AuxFileContents[AuxName] = "panel line 1";
+            ReImportDiffReport report = Run(r, snap);
 
             Assert.AreEqual(1, AuxEntryCount(report));
             ElementDiff aux = AuxEntry(report, AuxName);

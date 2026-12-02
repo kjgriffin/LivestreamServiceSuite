@@ -1,6 +1,7 @@
 using AngleSharp.Dom;
 
 using LutheRun.Elements.Interface;
+using LutheRun.Generators;
 using LutheRun.Parsers.DataModel;
 
 using System;
@@ -11,22 +12,23 @@ using System.Text;
 namespace LutheRun.ReImport
 {
     /// <summary>
-    /// Builds the <see cref="ImportSnapshot"/> — the BASE-side index of an LSB import
-    /// (feature-implementation-plan.md §6.2, work item W2.4) — from a completed import pipeline:
-    /// the parsed service elements plus the marked Xenon text the generator produced.
+    /// Builds the <see cref="ImportSnapshot"/> — the BASE-side tracking index of an LSB import
+    /// (element-tracking-v2.plan.md §D1, work item W2.4) — from a completed import pipeline:
+    /// the ordered emission chunk list plus the parsed service elements.
     /// <para>
     /// Pure: no file I/O, no UI. The source-HTML identity (name / sha256 / size), the app version
     /// and the target file name are supplied by the caller.
     /// </para>
     /// <para>
-    /// The marked text is the source of truth for chunk boundaries and order (plan §D1):
-    /// <c>elements[]</c> is exactly the <c>el-*</c> chunks in document order (plan §6.2) and
-    /// <c>regions[]</c> the <c>sys:*</c> chunks. An element chunk's marker carries only the first
-    /// 16 hex of its §D2 fingerprint (the <c>src</c> attribute), so the full fingerprint — and the
-    /// element-only data (assets, source-HTML preview) — is recovered by re-fingerprinting the
-    /// service elements in the generator's exact emission order
-    /// (<c>XenonGenerator.CompileToXenonMappedToSource</c> element loop) and joining on that
-    /// 16-hex prefix.
+    /// The emission chunk list is the source of truth for unit boundaries and order
+    /// (element-tracking-v2.plan.md §D1): one <see cref="TrackedUnit"/> per chunk — <c>el-*</c>
+    /// chunks become <see cref="TrackedUnit.KindElement"/> units, <c>sys:*</c> chunks become
+    /// <see cref="TrackedUnit.KindRegion"/> units — with 1-based inclusive line ranges derived from
+    /// the cumulative body offsets in the generated text (the verbatim concatenation of the chunk
+    /// bodies) and a sha256 over each unit's exact body slice. Element-only data (full fingerprint,
+    /// assets, source-HTML preview/full markup) is recovered by re-fingerprinting the service
+    /// elements in the generator's exact emission order and joining on the 16-hex <c>src</c>.
+    /// Whole aux files become <see cref="TrackedUnit.KindAuxFile"/> units (one per file, name-sorted).
     /// </para>
     /// </summary>
     public static class ImportSnapshotBuilder
@@ -41,7 +43,12 @@ namespace LutheRun.ReImport
         /// The parser's <c>ServiceElements</c>. Post-<c>CompileToXenon</c> is fine — the
         /// generator's pseudo-elements (<c>Generator == "XenonAutoGen"</c>) are skipped.
         /// </param>
-        /// <param name="xenonText">The generated target text (<c>parser.XenonText</c>), with provenance markers.</param>
+        /// <param name="chunks">
+        /// The ordered emission chunk list (<see cref="LSBParser.EmissionChunks"/>). The generated
+        /// text must be the verbatim concatenation of these bodies — an inconsistency is a
+        /// contract violation and throws (the geometry below is derived from that invariant).
+        /// </param>
+        /// <param name="xenonText">The generated target text (<c>parser.XenonText</c>) — unmarked, the legacy byte sequence.</param>
         /// <param name="options">The options snapshot (e.g. <c>OptionsSnapshot.Capture(options)</c>).</param>
         /// <param name="sourceHtmlFileName">The source HTML file name.</param>
         /// <param name="sourceHtmlSha256">SHA-256 hex (lowercase) of the source HTML bytes (plan §6.2 hash rule).</param>
@@ -51,13 +58,14 @@ namespace LutheRun.ReImport
         /// <param name="importedAtUtc">The import timestamp (defaults to <c>DateTimeOffset.UtcNow</c>).</param>
         /// <param name="auxFileContents">
         /// The generated aux-file texts, keyed by file name (e.g. <c>parser.ExtraFileContents</c>;
-        /// reimport-multifile.plan.md D4). One <see cref="SnapshotAuxFile"/> index entry is added per
-        /// file — whole-file BASE-text identity (sha256 + line count), sorted by name for
-        /// deterministic output. The texts themselves are stored by the caller via
-        /// <c>ImportSnapshotCodec</c>'s companion entries; null writes no aux index entries.
+        /// reimport-multifile.plan.md D4). One <see cref="TrackedUnit.KindAuxFile"/> unit is added per
+        /// file — whole-file identity (sha256 + line count), sorted by name for deterministic output.
+        /// The texts themselves are stored by the caller via <c>ImportSnapshotCodec</c>'s companion
+        /// entries; null writes no aux units.
         /// </param>
         public static ImportSnapshot Build(
             IEnumerable<ParsedLSBElement> serviceElements,
+            IReadOnlyList<EmissionChunk> chunks,
             string xenonText,
             OptionsSnapshot options,
             string sourceHtmlFileName,
@@ -72,6 +80,10 @@ namespace LutheRun.ReImport
             {
                 throw new ArgumentNullException(nameof(serviceElements));
             }
+            if (chunks == null)
+            {
+                throw new ArgumentNullException(nameof(chunks));
+            }
             if (xenonText == null)
             {
                 throw new ArgumentNullException(nameof(xenonText));
@@ -81,7 +93,19 @@ namespace LutheRun.ReImport
                 throw new ArgumentNullException(nameof(options));
             }
 
-            XenonMarkerParseResult parse = XenonMarkerParser.Parse(xenonText);
+            // The generated text must be exactly the concatenation of the chunk bodies — the unit
+            // geometry below is derived from that invariant (element-tracking-v2.plan.md §D1).
+            StringBuilder assembled = new StringBuilder();
+            foreach (EmissionChunk c in chunks)
+            {
+                assembled.Append(c.Content ?? "");
+            }
+            if (assembled.ToString() != xenonText)
+            {
+                throw new ArgumentException(
+                    "the generated text is not the verbatim concatenation of its emission chunk bodies — cannot derive tracked-unit geometry",
+                    nameof(xenonText));
+            }
 
             var snapshot = new ImportSnapshot
             {
@@ -104,29 +128,45 @@ namespace LutheRun.ReImport
             };
 
             Dictionary<string, (string fingerprint, ParsedLSBElement element)> bySrc = IndexElementsBySource(serviceElements);
+            List<LineSpan> lines = LineGeometry.SplitLines(xenonText);
 
-            foreach (ImportChunk chunk in parse.Chunks)
+            // One unit per emission chunk, in document order — the cumulative body offsets give each
+            // unit's exact line range in the generated text (1-based inclusive, terminator-including).
+            int cursor = 0;
+            foreach (EmissionChunk c in chunks)
             {
-                if (chunk.Id.StartsWith("el-", StringComparison.Ordinal))
+                string content = c.Content ?? "";
+                int startOffset = cursor;
+                int endOffset = cursor + content.Length;
+                cursor = endOffset;
+
+                TrackedUnit unit = new TrackedUnit
                 {
-                    snapshot.Elements.Add(ToSnapshotElement(chunk, bySrc));
-                }
-                else if (chunk.Id.StartsWith("sys:", StringComparison.Ordinal))
+                    Id = c.Id ?? "",
+                    File = targetFile ?? "",
+                    StartLine = LineGeometry.LineOf(lines, startOffset),
+                    EndLine = content.Length == 0 ? LineGeometry.LineOf(lines, startOffset) - 1 : LineGeometry.LineOf(lines, endOffset - 1),
+                };
+                unit.LineCount = unit.EndLine >= unit.StartLine ? unit.EndLine - unit.StartLine + 1 : 0;
+                unit.Sha256 = OptionsHasher.Sha256Hex(unit.LineCount == 0 ? "" : LineGeometry.Slice(xenonText, unit.StartLine, unit.EndLine));
+
+                if ((c.Id ?? "").StartsWith("el-", StringComparison.Ordinal))
                 {
-                    snapshot.Regions.Add(new SnapshotRegion
-                    {
-                        Id = chunk.Id,
-                        StartLine = chunk.LineStart,
-                        EndLine = chunk.LineEnd,
-                        Sha256 = OptionsHasher.Sha256Hex(chunk.XenonCode),
-                    });
+                    ToElementUnit(unit, c, bySrc);
                 }
+                else
+                {
+                    // sys:* region — no element-only fields (null → omitted from the JSON).
+                    unit.Kind = TrackedUnit.KindRegion;
+                }
+
+                snapshot.TrackedUnits.Add(unit);
             }
 
-            // Aux files (reimport-multifile.plan.md D4): one index entry per aux file — the whole-file
-            // BASE-text identity (sha256 + line count, plan §6.2 hash rule). Sorted by name so the
-            // JSON "auxFiles[]" array is deterministic across runs. The texts themselves are stored
-            // verbatim in the companion xtra/lsbimport-aux/<name> entries by ImportSnapshotCodec.
+            // Aux files (reimport-multifile.plan.md D4): one whole-file unit per aux file, name-sorted
+            // for deterministic output. The texts themselves are stored verbatim in the companion
+            // xtra/lsbimport-aux/<name> entries by ImportSnapshotCodec. An empty file is an empty
+            // body (lineCount 0, inverted range).
             if (auxFileContents != null)
             {
                 foreach (string name in auxFileContents.Keys.OrderBy(n => n, StringComparer.Ordinal))
@@ -138,11 +178,16 @@ namespace LutheRun.ReImport
                     }
 
                     text = text ?? "";
-                    snapshot.AuxFiles.Add(new SnapshotAuxFile
+                    int lineCount = LineGeometry.CountLines(text);
+                    snapshot.TrackedUnits.Add(new TrackedUnit
                     {
-                        Name = name,
+                        Id = "aux:" + name,
+                        Kind = TrackedUnit.KindAuxFile,
+                        File = name,
+                        StartLine = 1,
+                        EndLine = lineCount,
+                        LineCount = lineCount,
                         Sha256 = OptionsHasher.Sha256Hex(text),
-                        LineCount = CountLines(text),
                     });
                 }
             }
@@ -151,9 +196,53 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
+        /// Fills the element-only fields of one <see cref="TrackedUnit.KindElement"/> unit: the full
+        /// fingerprint (the chunk's own, falling back to the re-fingerprinted join), type/block/order/
+        /// inference/generator, the source-HTML identity (sha256 + 4 KB preview + full markup) and the
+        /// referenced asset names.
+        /// </summary>
+        static void ToElementUnit(TrackedUnit unit, EmissionChunk c, Dictionary<string, (string fingerprint, ParsedLSBElement element)> bySrc)
+        {
+            unit.Kind = TrackedUnit.KindElement;
+
+            ParsedLSBElement source = null;
+            string fingerprint = c.Fingerprint ?? "";
+            if (!string.IsNullOrEmpty(c.Src) &&
+                bySrc.TryGetValue(c.Src, out (string fp, ParsedLSBElement el) hit))
+            {
+                fingerprint = hit.fp;
+                source = hit.el;
+            }
+
+            unit.Fingerprint = fingerprint;
+            unit.Type = c.Type ?? "";
+            unit.BlockType = c.Block ?? "";
+            unit.ElementOrder = c.Order;
+            unit.AddedByInference = c.Inferred;
+            unit.Generator = source?.Generator ?? c.Gen ?? "";
+
+            string sourceHtml = SourceOuterHtml(source);
+            unit.SourceHtml = new SnapshotElementSourceHtml
+            {
+                Sha256 = sourceHtml == null ? "" : OptionsHasher.Sha256Hex(sourceHtml),
+                PreviewHtml = sourceHtml == null ? "" : Truncate(sourceHtml, PreviewHtmlMaxChars),
+                // The full, untruncated source markup — the diff window's BASE-side rendered
+                // preview (LSBReImportDiffUI prefers this over the 4 KB PreviewHtml). Without it,
+                // elements longer than 4 KB (hymns with images, long readings) render cut off in
+                // the BASE column.
+                FullHtml = sourceHtml ?? "",
+            };
+
+            if (source != null)
+            {
+                unit.Assets = AssetNamesOf(source.LSBElement);
+            }
+        }
+
+        /// <summary>
         /// Re-fingerprints the service elements exactly as the generator does (XenonGenerator.cs
         /// element loop: skip <c>FilterFromOutput</c>; intra-type counter per element type) and
-        /// indexes them by the marker's 16-hex <c>src</c> prefix — the join key against the parsed
+        /// indexes them by the chunk's 16-hex <c>src</c> prefix — the join key against the emission
         /// chunks.
         /// <para>
         /// Pseudo-elements (<c>Generator == "XenonAutoGen"</c>, XenonGenerator.cs:301/:393) are
@@ -195,58 +284,6 @@ namespace LutheRun.ReImport
             }
 
             return bySrc;
-        }
-
-        /// <summary>
-        /// One <c>elements[]</c> entry from its marker chunk (identity, order, baseChunk) joined to
-        /// the element model (full fingerprint, assets, source-HTML preview).
-        /// </summary>
-        static SnapshotElement ToSnapshotElement(ImportChunk chunk, Dictionary<string, (string fingerprint, ParsedLSBElement element)> bySrc)
-        {
-            ParsedLSBElement source = null;
-            string fingerprint = "";
-            if (!string.IsNullOrEmpty(chunk.SourceFingerprint) &&
-                bySrc.TryGetValue(chunk.SourceFingerprint, out var hit))
-            {
-                fingerprint = hit.fingerprint;
-                source = hit.element;
-            }
-
-            string sourceHtml = SourceOuterHtml(source);
-
-            var element = new SnapshotElement
-            {
-                Id = chunk.Id,
-                Fingerprint = fingerprint,
-                Type = chunk.Type,
-                BlockType = chunk.BlockType,
-                ElementOrder = chunk.ElementOrder,
-                AddedByInference = chunk.Inferred,
-                FilteredFromOutput = false, // el- chunks are by definition emitted (the generator skips filtered elements)
-                Generator = source?.Generator ?? chunk.Generator,
-                SourceHtml = new SnapshotElementSourceHtml
-                {
-                    Sha256 = sourceHtml == null ? "" : OptionsHasher.Sha256Hex(sourceHtml),
-                    PreviewHtml = sourceHtml == null ? "" : Truncate(sourceHtml, PreviewHtmlMaxChars),
-                    // The full, untruncated source markup — the diff window's BASE-side rendered
-                    // preview (LSBReImportDiffUI.LookupBasePreview prefers this over the 4 KB
-                    // PreviewHtml). Without it, elements longer than 4 KB (hymns with images, long
-                    // readings) render cut off in the BASE column.
-                    FullHtml = sourceHtml ?? "",
-                },
-                BaseChunk = new SnapshotElementBaseChunk
-                {
-                    LineCount = CountLines(chunk.XenonCode),
-                    Sha256 = OptionsHasher.Sha256Hex(chunk.XenonCode),
-                },
-            };
-
-            if (source != null)
-            {
-                element.Assets = AssetNamesOf(source.LSBElement);
-            }
-
-            return element;
         }
 
         /// <summary>
@@ -322,26 +359,6 @@ namespace LutheRun.ReImport
                 }
             }
             return names;
-        }
-
-        /// <summary>The line count of a chunk body (a trailing newline does not add an extra line).</summary>
-        static int CountLines(string text)
-        {
-            if (string.IsNullOrEmpty(text))
-            {
-                return 0;
-            }
-
-            int count = 1;
-            foreach (char c in text)
-            {
-                if (c == '\n')
-                {
-                    count++;
-                }
-            }
-
-            return count;
         }
 
         /// <summary>Truncates <paramref name="text"/> to at most <paramref name="maxChars"/> characters.</summary>

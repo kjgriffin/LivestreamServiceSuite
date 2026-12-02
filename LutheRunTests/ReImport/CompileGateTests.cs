@@ -71,9 +71,9 @@ namespace LutheRun.ReImport.Tests
         #region test data
 
         /// <summary>
-        /// The LordsPrayer element in FINAL Xenon source form — the same fixture the W0.1
-        /// inertness test (<c>LSBImportMarkerInertnessTests.PlainLines</c>) proved compiles to one
-        /// or more slides with <c>success = true</c> when the <c>HCLogo-white</c> asset is present.
+        /// The LordsPrayer element in FINAL Xenon source form — plain (unmarked) Xenon that
+        /// compiles to one or more slides with <c>success = true</c> when the <c>HCLogo-white</c>
+        /// asset is present.
         /// Copied here so the gate test is self-contained. The <c>asset=("HCLogo-white","fg")</c>
         /// line is the hook the missing-asset variant edits.
         /// </summary>
@@ -111,7 +111,6 @@ namespace LutheRun.ReImport.Tests
         /// The <c>MANUAL_UPDATE</c> boilerplate TrustySave emits during version upgrades
         /// (Xenon\SaveLoad\TrustySave.cs:422-424): a <c>///</c> line the compiler's
         /// <c>XMLErrorGenerator</c> scans for and reports as a ManualIntervention message.
-        /// Same fixture as <c>LSBImportMarkerInertnessTests.ManualUpdateBoilerplate</c>.
         /// </summary>
         static readonly string[] ManualUpdateBoilerplate =
         {

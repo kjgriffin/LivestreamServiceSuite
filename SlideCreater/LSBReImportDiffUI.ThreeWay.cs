@@ -576,9 +576,10 @@ namespace SlideCreater
         /// <summary>
         /// The file context around the element — one canonical ctxBefore/ctxAfter sequence from
         /// the first whole file in which the element's span is locatable (priority NEW &gt;
-        /// CURRENT &gt; BASE): the exact marker range via <see cref="XenonMarkerParser.TryFindSpan"/>
-        /// when present, else the chunk's stored line hint on the side it was parsed from. The
-        /// sequence renders identically in all three panes (it exists in every file).
+        /// CURRENT &gt; BASE). v2: the span comes straight from the report entry's per-side line
+        /// ranges (element-tracking-v2.plan.md §D4/§D7 — exact on every side, no text scanning);
+        /// a 0/0 range means that side is absent for this entry. The sequence renders identically
+        /// in all three panes (it exists in every file).
         /// </summary>
         private void LocateFileContext(ElementDiff entry, out string[] before, out string[] after)
         {
@@ -591,10 +592,9 @@ namespace SlideCreater
             }
 
             // Whole-file aux entries: the three-way rows ARE the file — there is no surrounding
-            // context to show. Slicing here would fall through to the stored-hint branch and cut
-            // the chunk's line range out of the MAIN target's text (WholeTextFor), rendering the
-            // wrong file around the element (reimport-multifile.plan.md D2/Q1: the whole file is
-            // the diff unit).
+            // context to show. Slicing here would cut the entry's line range out of the MAIN
+            // target's text (WholeTextFor), rendering the wrong file around the element
+            // (reimport-multifile.plan.md D2/Q1: the whole file is the diff unit).
             if (entry.Chunk.Type == "auxfile")
             {
                 return;
@@ -609,25 +609,27 @@ namespace SlideCreater
                     continue;
                 }
 
-                int startLine = 1;
-                int endLine = 1;
-                bool found = false;
-                if (!string.IsNullOrEmpty(entry.Chunk.Id) &&
-                    XenonMarkerParser.TryFindSpan(text, entry.Chunk.Id, out startLine, out endLine))
+                int startLine;
+                int endLine;
+                switch (side)
                 {
-                    found = true; // markers found in THIS file — exact span
-                }
-                else if (entry.Chunk.LineStart > 0 && entry.Chunk.LineEnd >= entry.Chunk.LineStart &&
-                         StoredHintAppliesTo(entry, side))
-                {
-                    startLine = entry.Chunk.LineStart;
-                    endLine = entry.Chunk.LineEnd;
-                    found = true; // stored hint — only on the side it was parsed from
+                    case ReferenceSide.Current:
+                        startLine = entry.CurrentStartLine;
+                        endLine = entry.CurrentEndLine;
+                        break;
+                    case ReferenceSide.Base:
+                        startLine = entry.BaseStartLine;
+                        endLine = entry.BaseEndLine;
+                        break;
+                    default: // NEW — the priority side (the report's element order is theirs-order)
+                        startLine = entry.NewStartLine;
+                        endLine = entry.NewEndLine;
+                        break;
                 }
 
-                if (!found)
+                if (startLine <= 0 || endLine < startLine)
                 {
-                    continue;
+                    continue; // this side is absent for this entry — try the next one
                 }
 
                 string[] lines = SplitLines(text);

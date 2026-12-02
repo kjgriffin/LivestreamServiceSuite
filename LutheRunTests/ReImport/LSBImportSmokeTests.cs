@@ -11,18 +11,17 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace LutheRun.ReImport.Tests
 {
     /// <summary>
-    /// W1.3 smoke test (feature-implementation-plan.md §D1, W1.3): drives the full LSB parse
-    /// pipeline over the committed HTML fixtures with a locked set of hermetic option pins and
-    /// asserts the generated Xenon is (a) byte-for-byte identical to the committed goldens in
-    /// both <c>EmitProvenance</c> modes, (b) well-formed against the plan §6.1 ABNF (via the
-    /// tested W1.2 marker parser), (c) structurally the fine-grained chunk model (plan §D1),
-    /// (d) a lossless parser round-trip (span slices reproduce the marked input exactly — the
-    /// property the merge runner relies on to keep unmarked text verbatim, plan §7 R2), and
-    /// (e) deterministic across runs.
+    /// W1.3 smoke test (feature-implementation-plan.md §D1, W1.3; element-tracking-v2.plan.md G1):
+    /// drives the full LSB parse pipeline over the committed HTML fixtures with a locked set of
+    /// hermetic option pins and asserts the generated Xenon is (a) byte-for-byte identical to the
+    /// committed legacy golden — the v2 default output carries no tracking markers (G1),
+    /// (b) structurally the fine-grained emission chunk model (element-tracking-v2.plan.md §D1:
+    /// header + element + pilot chunks), (c) consistent — the emitted text is exactly the verbatim
+    /// concatenation of its emission chunk bodies, and (d) deterministic across runs.
     /// <para>
-    /// This is the load-bearing gate for W1.1: it proves <c>EmitProvenance=false</c> reproduces
-    /// the legacy bytes exactly (plan :427) and that the marker-emitting path produces a
-    /// well-formed, parseable, deterministic superset of that same text.
+    /// This is the load-bearing G1 gate: it proves the v2 default output reproduces the legacy
+    /// bytes exactly (plan :427), with unit boundaries carried by the emission chunk list rather
+    /// than in-source markers.
     /// </para>
     /// <para>
     /// Hermetic pins (locked, see handoff.md W1.3): local-only, no themed/network paths.
@@ -60,11 +59,10 @@ namespace LutheRun.ReImport.Tests
             return p;
         }
 
-        /// <summary>Builds the locked hermetic option set for <paramref name="emitProvenance"/>.</summary>
-        static LSBImportOptions BuildPinnedOptions(bool emitProvenance)
+        /// <summary>Builds the locked hermetic option set.</summary>
+        static LSBImportOptions BuildPinnedOptions()
         {
             LSBImportOptions options = new LSBImportOptions();
-            options.EmitProvenance = emitProvenance;
 
             // Locked hermetic pins (handoff.md W1.3): local-only, no themed/network paths.
             options.UsePIPHymns = false;
@@ -86,10 +84,10 @@ namespace LutheRun.ReImport.Tests
         /// over one fixture and returns the parser. Guards against <c>ParseHTML</c>'s silent
         /// exception-swallowing by asserting a non-empty element list and non-empty output.
         /// </summary>
-        async Task<LSBParser> RunPipeline(string fixtureName, bool emitProvenance)
+        async Task<LSBParser> RunPipeline(string fixtureName)
         {
             LSBParser parser = new LSBParser();
-            LSBImportOptions options = BuildPinnedOptions(emitProvenance);
+            LSBImportOptions options = BuildPinnedOptions();
             parser.LSBImportOptions = options;
 
             await parser.ParseHTML(FixturePath(fixtureName));
@@ -103,57 +101,35 @@ namespace LutheRun.ReImport.Tests
             return parser;
         }
 
-        /// <summary>The full W1.3 assertion battery for one fixture + its two goldens.</summary>
-        async Task SmokeTestFixture(string fixtureName, string markedGolden, string legacyGolden)
+        /// <summary>The full v2 assertion battery for one fixture + its legacy golden.</summary>
+        async Task SmokeTestFixture(string fixtureName, string legacyGolden)
         {
-            string marked = (await RunPipeline(fixtureName, true)).XenonText;
-            string legacy = (await RunPipeline(fixtureName, false)).XenonText;
+            LSBParser parser = await RunPipeline(fixtureName);
+            string generated = parser.XenonText;
 
-            // (a) Golden byte-exact — the authoritative contract (plan :427: EmitProvenance=false
-            //     must reproduce the legacy bytes exactly; the marked golden is the W1.1 superset).
-            string expectedMarked = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "ReImport", "Fixtures", markedGolden));
+            // (a) G1 byte-exact — the authoritative contract: the v2 default output is unmarked and
+            //     must reproduce the legacy golden exactly (element-tracking-v2.plan.md §D1/G1). The
+            //     goldens are marker-free, so this also pins "no tracking markers anywhere".
             string expectedLegacy = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "ReImport", "Fixtures", legacyGolden));
-            Assert.AreEqual(expectedMarked, marked, $"{fixtureName}: marked output differs from golden {markedGolden}");
-            Assert.AreEqual(expectedLegacy, legacy, $"{fixtureName}: legacy output differs from golden {legacyGolden}");
+            Assert.AreEqual(expectedLegacy, generated, $"{fixtureName}: output differs from the legacy golden {legacyGolden}");
 
-            // (b) Structural presence of the fine-grained chunk model (plan §D1): a system header,
-            //     at least one element chunk, and at least one pilot sub-chunk.
-            StringAssert.Contains(marked, "/// @lsb-import v1 id=\"sys:header\"");
-            StringAssert.Contains(marked, "/// @lsb-import v1 id=\"el-");
-            StringAssert.Contains(marked, "/// @lsb-import v1 id=\"sys:pilot-a\"");
-            // ...and the legacy (unmarked) output must contain NO markers at all.
-            Assert.IsFalse(marked.Substring(0, 1).Length > 0 && legacy.Contains("@lsb-import"),
-                $"{fixtureName}: legacy (EmitProvenance=false) output must contain no provenance markers");
+            // (b) Structural presence of the fine-grained emission chunk model (§D1): a system
+            //     header chunk, at least one element chunk, and at least one pilot sub-chunk.
+            Assert.IsTrue(parser.EmissionChunks.Any(c => c.Id == "sys:header"), $"{fixtureName}: expected the sys:header chunk");
+            Assert.IsTrue(parser.EmissionChunks.Any(c => (c.Id ?? "").StartsWith("el-", StringComparison.Ordinal)),
+                $"{fixtureName}: expected at least one el- element chunk");
+            Assert.IsTrue(parser.EmissionChunks.Any(c => (c.Id ?? "").StartsWith("sys:pilot-", StringComparison.Ordinal)),
+                $"{fixtureName}: expected at least one sys:pilot- sub-chunk");
 
-            // (c) Well-formed against plan §6.1 ABNF, verified by the tested W1.2 parser: no
-            //     warnings, no malformed chunks, markers present, >=3 chunks (header+element+pilot),
-            //     and every chunk marked (a fully generated service owns no unmarked regions).
-            XenonMarkerParseResult parse = XenonMarkerParser.Parse(marked);
-            Assert.IsTrue(parse.HasMarkers, $"{fixtureName}: expected provenance markers in the marked output");
-            Assert.HasCount(0, parse.Warnings, $"{fixtureName}: expected no parse warnings. Got: {string.Join("; ", parse.Warnings)}");
-            Assert.IsFalse(parse.AnyMalformed, $"{fixtureName}: marked output contains malformed chunks");
-            Assert.IsGreaterThanOrEqualTo(3, parse.Chunks.Count, $"{fixtureName}: expected >=3 chunks (header + element + pilot), got {parse.Chunks.Count}");
-            Assert.IsTrue(parse.Chunks.All(c => c.Marked), $"{fixtureName}: expected every chunk to be a marked import region");
+            // (c) Consistency gate (§D1): the emitted text is exactly the verbatim concatenation of
+            //     its emission chunk bodies — the invariant every derived unit geometry is built on.
+            string assembled = string.Concat(parser.EmissionChunks.Select(c => c.Content ?? ""));
+            Assert.AreEqual(generated, assembled,
+                $"{fixtureName}: emitted text must be the verbatim concatenation of its emission chunk bodies");
 
-            // (d) Lossless round-trip: concatenating the parser's span slices reproduces the
-            //     marked input exactly, byte-for-byte. This is the property the merge runner relies
-            //     on to preserve unmarked (user-owned) regions verbatim (plan §7 R2: "merge keeps
-            //     unmarked text verbatim") — load-bearing for the re-import, not merely a parser
-            //     detail.
-            //     NOTE: the marked mode is a *different rendering* of the same chunk list than the
-            //     legacy mode — WrapChunk trims each body's trailing newlines so the end marker
-            //     sits on its own line — so the two modes are NOT byte-equal to each other. The
-            //     byte-exactness contract (plan :427) is specifically about EmitProvenance=false,
-            //     covered by (a) above.
-            string reconstructed = string.Concat(parse.Spans.Select(s => s.Text));
-            Assert.AreEqual(marked, reconstructed,
-                $"{fixtureName}: parser span slices must reproduce the marked input exactly (round-trip)");
-
-            // (e) Determinism: a second run is byte-identical in both modes.
-            string marked2 = (await RunPipeline(fixtureName, true)).XenonText;
-            string legacy2 = (await RunPipeline(fixtureName, false)).XenonText;
-            Assert.AreEqual(marked, marked2, $"{fixtureName}: marked output is not deterministic across runs");
-            Assert.AreEqual(legacy, legacy2, $"{fixtureName}: legacy output is not deterministic across runs");
+            // (d) Determinism: a second run is byte-identical.
+            string generated2 = (await RunPipeline(fixtureName)).XenonText;
+            Assert.AreEqual(generated, generated2, $"{fixtureName}: output is not deterministic across runs");
         }
 
         #endregion
@@ -163,19 +139,19 @@ namespace LutheRun.ReImport.Tests
         [TestMethod]
         public async Task Fixture1_FullService_Smoke()
         {
-            await SmokeTestFixture("fixture1-full-service.html", "fixture1-marked.xenon", "fixture1-legacy.xenon");
+            await SmokeTestFixture("fixture1-full-service.html", "fixture1-legacy.xenon");
         }
 
         [TestMethod]
         public async Task Fixture2_VariantService_Smoke()
         {
-            await SmokeTestFixture("fixture2-variant-service.html", "fixture2-marked.xenon", "fixture2-legacy.xenon");
+            await SmokeTestFixture("fixture2-variant-service.html", "fixture2-legacy.xenon");
         }
 
         [TestMethod]
         public async Task Fixture3_MinimalService_Smoke()
         {
-            await SmokeTestFixture("fixture3-minimal-service.html", "fixture3-marked.xenon", "fixture3-legacy.xenon");
+            await SmokeTestFixture("fixture3-minimal-service.html", "fixture3-legacy.xenon");
         }
 
         #endregion

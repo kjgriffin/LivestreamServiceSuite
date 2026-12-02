@@ -1,5 +1,6 @@
 using AngleSharp.Dom;
 
+using LutheRun.Generators;
 using LutheRun.Parsers;
 using LutheRun.Parsers.DataModel;
 
@@ -23,8 +24,9 @@ namespace LutheRun.ReImport
     /// (R10) → fresh <see cref="LSBParser"/> under the R7 static lock (<c>ParseHTML</c> →
     /// <c>Serviceify</c> → <c>CompileToXenon</c> → <c>LoadWebAssets</c>) with the R8 in-memory
     /// asset staging callback (no project mutation) → state-based verification (the parser
-    /// swallows exceptions, so the run is judged by its state, not by throws) → the mandatory
-    /// compile gate (marker parse warning-free, no <c>Malformed</c> chunks) → a fully populated
+    /// swallows exceptions, so the run is judged by its state, not by throws) → the consistency
+    /// gate (emitted text == verbatim concatenation of the emission chunk bodies — no in-source
+    /// tracking markers, element-tracking-v2.plan.md §D1/G1) → a fully populated
     /// <see cref="ReImportResult"/> (<c>CurrentText</c> is filled by the caller — it belongs to
     /// the project, not the pipeline).
     /// </para>
@@ -111,8 +113,10 @@ namespace LutheRun.ReImport
             result.SourceHtmlSha256 = Sha256HexBytes(htmlBytes);
             result.SourceHtmlSizeBytes = htmlBytes.Length;
 
-            // --- BASE-side chunks: the differ aligns BaseElements x NewElements (§D4.4). ---
-            result.BaseElements = ParseChunks(result.BaseText);
+            // --- BASE-side chunks (element-tracking-v2.plan.md §D3): built from the snapshot's tracked
+            //     element/region units + exact BASE-text slices — no marker parsing. The differ aligns
+            //     BaseElements x NewElements (§D4.4). ---
+            result.BaseElements = BaseChunksFromSnapshot(snapshot);
 
             LSBImportOptions materialized = MaterializeOptions(options, macros);
             Action<Bitmap, string, string, string> staging = CreateStagingCallback(result.StagedAssets);
@@ -163,21 +167,18 @@ namespace LutheRun.ReImport
                 return result;
             }
 
-            // --- Compile gate (W3.4): the new text must parse warning-free with no malformed
-            //     chunks before the result is accepted — the merge never auto-applies otherwise (R2). ---
-            XenonMarkerParseResult markerParse = XenonMarkerParser.Parse(newText);
-            if (markerParse.Warnings.Count > 0 || markerParse.AnyMalformed)
+            // --- Consistency gate (element-tracking-v2.plan.md §D1): the emitted text must be exactly
+            //     the concatenation of its emission chunk bodies before the result is accepted — the
+            //     NEW-side chunk list and every derived geometry are built on that invariant. The
+            //     generated source carries no tracking markers (G1), so there is nothing to parse. ---
+            StringBuilder assembled = new StringBuilder();
+            foreach (EmissionChunk c in parser.EmissionChunks)
             {
-                foreach (string warning in markerParse.Warnings)
-                {
-                    result.Errors.Add("marker parse: " + warning);
-                }
-
-                if (markerParse.AnyMalformed)
-                {
-                    result.Errors.Add("marker parse: malformed chunks present — the new text is not mergeable");
-                }
-
+                assembled.Append(c.Content ?? "");
+            }
+            if (assembled.ToString() != newText)
+            {
+                result.Errors.Add("the emitted text is not the verbatim concatenation of its emission chunk bodies — the new text is not mergeable");
                 return result;
             }
 
@@ -201,25 +202,26 @@ namespace LutheRun.ReImport
             }
 
             // --- R2-5 (ui-improvement.plan.md): bridge the parser's live source DOM onto the
-            //     NEW-side marker chunks — the Import Debugger's correlation (it walks
+            //     NEW-side emission chunks — the Import Debugger's correlation (it walks
             //     parser.ServiceElements in order and prints each element's SourceElements),
-            //     keyed the way the generator keys its markers. Before this, chunk.Source and
+            //     keyed the way the generator keys its chunks. Before this, chunk.Source and
             //     chunk.SourceHtmlPreview had no production writers, so the diff window's
             //     NEW-side preview (FullNewHtml) was always empty. ---
-            BridgeSourceElements(markerParse.Chunks, parser.ServiceElements);
+            List<ImportChunk> newElements = NewChunksFromEmission(parser.EmissionChunks);
+            BridgeSourceElements(newElements, parser.ServiceElements);
 
-            result.NewElements = markerParse.Chunks;
+            result.NewElements = newElements;
             return result;
         }
 
         /// <summary>
-        /// R2-5: bridges the parser's live source DOM onto the NEW-side marker chunks — the same
+        /// R2-5: bridges the parser's live source DOM onto the NEW-side emission chunks — the same
         /// correlation the Import Debugger does (<c>LSBReCompiler.GenerateHTMLReport</c> walks
         /// <c>parser.ServiceElements</c> in order and prints each element's
-        /// <c>SourceElements</c>), keyed the way the generator keys its markers: each element is
+        /// <c>SourceElements</c>), keyed the way the generator keys its emission chunks: each element is
         /// re-fingerprinted exactly as <see cref="XenonGenerator"/> does (skip
         /// <c>FilterFromOutput</c>; 0-based intra-type counter keyed by
-        /// <see cref="ElementFingerprinter.TypeNameOf"/>) and matched against the marker's 16-hex
+        /// <see cref="ElementFingerprinter.TypeNameOf"/>) and matched against the chunk's 16-hex
         /// <c>src</c> (<see cref="ImportChunk.SourceFingerprint"/>) via
         /// <see cref="ElementFingerprinter.ShortSrc"/>.
         /// <para>
@@ -502,17 +504,109 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// Parses <paramref name="text"/> into its ordered chunk list (element + region chunks;
-        /// null/empty text → empty list, no throw).
+        /// The BASE-side chunk list (element-tracking-v2.plan.md §D3): one <see cref="ImportChunk"/>
+        /// per tracked element/region unit of the main target file, in document order — the unit's
+        /// identity fields plus its exact body slice from the immutable BASE text. Aux-file units are
+        /// whole files, not chunks of the main text (the differ's aux-file pass covers them via
+        /// <see cref="ImportSnapshot.AuxFileContents"/>). The chunks carry
+        /// <see cref="ImportChunk.Marked"/> = true: they are tracked generated units — what
+        /// <see cref="ChunkAligner"/> aligns on. Never throws; null/empty snapshot → empty list.
         /// </summary>
-        internal static List<ImportChunk> ParseChunks(string text)
+        internal static List<ImportChunk> BaseChunksFromSnapshot(ImportSnapshot snapshot)
         {
-            if (string.IsNullOrEmpty(text))
+            var list = new List<ImportChunk>();
+            if (snapshot == null || snapshot.TrackedUnits == null)
             {
-                return new List<ImportChunk>();
+                return list;
             }
 
-            return XenonMarkerParser.Parse(text).Chunks ?? new List<ImportChunk>();
+            string baseText = snapshot.BaseText ?? "";
+            foreach (TrackedUnit unit in snapshot.TrackedUnits)
+            {
+                if (unit == null || unit.Kind == TrackedUnit.KindAuxFile)
+                {
+                    continue; // aux-file units are whole files, not chunks of the main text
+                }
+
+                list.Add(new ImportChunk
+                {
+                    Id = unit.Id ?? "",
+                    Type = unit.Type ?? "",
+                    BlockType = unit.BlockType ?? "",
+                    ElementOrder = unit.ElementOrder ?? 0,
+                    Inferred = unit.AddedByInference ?? false,
+                    // BASE-side chunk carries the 16-hex src prefix only (the aligner's exact-identity
+                    // key); Fingerprint stays empty.
+                    SourceFingerprint = SrcPrefix(unit.Fingerprint),
+                    Generator = unit.Generator ?? "",
+                    XenonCode = LineGeometry.Slice(baseText, unit.StartLine, unit.EndLine),
+                    LineStart = unit.StartLine,
+                    LineEnd = unit.EndLine,
+                    Marked = true,
+                });
+            }
+
+            return list;
+        }
+
+        /// <summary>
+        /// The NEW-side chunk list from the run's ordered emission chunks (element-tracking-v2.plan.md
+        /// §D1): identity fields plus each body's exact line range in the emitted text (the verbatim
+        /// concatenation of the bodies). Carries <see cref="ImportChunk.Marked"/> = true — tracked
+        /// generated units, what <see cref="ChunkAligner"/> aligns on. Never throws; null/empty → empty list.
+        /// </summary>
+        internal static List<ImportChunk> NewChunksFromEmission(IReadOnlyList<EmissionChunk> chunks)
+        {
+            var list = new List<ImportChunk>();
+            if (chunks == null || chunks.Count == 0)
+            {
+                return list;
+            }
+
+            StringBuilder text = new StringBuilder();
+            foreach (EmissionChunk c in chunks)
+            {
+                text.Append(c.Content ?? "");
+            }
+            List<LineSpan> lines = LineGeometry.SplitLines(text.ToString());
+
+            int cursor = 0;
+            foreach (EmissionChunk c in chunks)
+            {
+                string content = c.Content ?? "";
+                int startOffset = cursor;
+                int endOffset = cursor + content.Length;
+                cursor = endOffset;
+
+                list.Add(new ImportChunk
+                {
+                    Id = c.Id ?? "",
+                    Type = c.Type ?? "",
+                    BlockType = c.Block ?? "",
+                    ElementOrder = c.Order ?? 0,
+                    Inferred = c.Inferred ?? false,
+                    Fingerprint = c.Fingerprint ?? "",
+                    SourceFingerprint = c.Src ?? "",
+                    Generator = c.Gen ?? "",
+                    XenonCode = content,
+                    LineStart = LineGeometry.LineOf(lines, startOffset),
+                    LineEnd = content.Length == 0 ? LineGeometry.LineOf(lines, startOffset) : LineGeometry.LineOf(lines, endOffset - 1),
+                    Marked = true,
+                });
+            }
+
+            return list;
+        }
+
+        /// <summary>The first 16 hex of a fingerprint (the unit's <c>src</c> identity — "" when absent/short).</summary>
+        internal static string SrcPrefix(string fingerprint)
+        {
+            if (string.IsNullOrEmpty(fingerprint))
+            {
+                return "";
+            }
+
+            return fingerprint.Substring(0, Math.Min(16, fingerprint.Length));
         }
 
         /// <summary>Applies captured <c>[BoolSetting]</c> values to a fresh instance by property name (mirror of <see cref="OptionsHasher.CaptureBoolSettings"/>).</summary>

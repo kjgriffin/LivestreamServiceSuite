@@ -13,7 +13,7 @@ namespace LutheRun.ReImport.Tests
     /// W2.1 unit tests (feature-implementation-plan.md §D2): the §D2 fingerprint is the element's
     /// cross-run identity, so these pin its normative properties — the canonical() form, the exact
     /// sha1 over the five §D2 fields, determinism, per-field sensitivity, and the id/src derivations
-    /// that the markers and the (W3.1) chunk aligner rely on.
+    /// that the snapshot index and the (W3.1) chunk aligner rely on.
     /// </summary>
     [TestClass]
     public class ElementFingerprinterTests

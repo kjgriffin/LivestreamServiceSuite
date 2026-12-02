@@ -28,11 +28,14 @@ namespace LutheRun.ReImport.Tests
     /// the re-import pipeline execution: guard (§D4.1 / §10.5) → options materialization (R10) →
     /// fresh <c>LSBParser</c> under the R7 lock (<c>ParseHTML</c> → <c>Serviceify</c> →
     /// <c>CompileToXenon</c> → <c>LoadWebAssets</c>) with the R8 in-memory asset staging callback →
-    /// state-based verification → the compile gate → a fully populated <c>ReImportResult</c>.
+    /// state-based verification → the concatenation-consistency gate (element-tracking-v2.plan.md §D1)
+    /// → a fully populated <c>ReImportResult</c>.
     /// <para>
-    /// Coverage: (a) the pinned-options run over fixture1 reproduces the W1.3 marked golden
-    /// byte-for-byte — hermetic, since the fixtures contain no image hymns (<c>LoadWebAssets</c>
-    /// therefore does zero network I/O); (b) the R7 lock — concurrent runs both complete valid;
+    /// Coverage: (a) the pinned-options run over fixture1 reproduces the legacy (unmarked) golden
+    /// byte-for-byte (G1, element-tracking-v2.plan.md §D1 — the v2 generated text carries no tracking
+    /// markers; unit boundaries come from the emission chunk list) — hermetic, since the fixtures
+    /// contain no image hymns (<c>LoadWebAssets</c> therefore does zero network I/O); (b) the R7 lock
+    /// — concurrent runs both complete valid;
     /// (c) the R8 staging callback — a synthetic <c>IDownloadWebResource</c> element stages assets
     /// in memory (null-bitmap tolerance included) with no network; (d) guard failures and the
     /// swallowed-<c>ParseHTML</c> failure path — no throw, a clean failure state;
@@ -90,7 +93,6 @@ namespace LutheRun.ReImport.Tests
         static LSBImportOptions BuildPinnedOptions()
         {
             LSBImportOptions options = new LSBImportOptions();
-            options.EmitProvenance = true; // the re-import path: the markers ARE the diff seams
             options.UsePIPHymns = false;
             options.ExpandSermonWithAutoShutdown = false;
             options.FlightPlanning = true;
@@ -123,6 +125,7 @@ namespace LutheRun.ReImport.Tests
             byte[] htmlBytes = File.ReadAllBytes(fixturePath);
             ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
                 parser.ServiceElements,
+                parser.EmissionChunks,
                 parser.XenonText,
                 OptionsSnapshot.Capture(options),
                 Path.GetFileName(fixturePath),
@@ -185,7 +188,7 @@ namespace LutheRun.ReImport.Tests
         #region pipeline runs
 
         [TestMethod]
-        public async Task Run_Fixture1_PinnedOptions_ReproducesW13MarkedGolden()
+        public async Task Run_Fixture1_PinnedOptions_ReproducesLegacyGolden()
         {
             string fixture = FixturePath("fixture1-full-service.html");
             OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions());
@@ -195,13 +198,16 @@ namespace LutheRun.ReImport.Tests
             ReImportResult result = await new PipelineRunner().RunAsync(fixture, options, snapshot, progress: sink);
 
             Assert.IsTrue(result.Succeeded, string.Join("; ", result.Errors));
-            string expected = File.ReadAllText(FixturePath("fixture1-marked.xenon"));
-            Assert.AreEqual(expected, result.NewText, "fixture1: marked output differs from the W1.3 golden");
+            // G1 (element-tracking-v2.plan.md §D1): the v2 generated text is unmarked — byte-identical to
+            // the legacy golden. Unit boundaries come from the emission chunk list, not markers.
+            string expected = File.ReadAllText(FixturePath("fixture1-legacy.xenon"));
+            Assert.AreEqual(expected, result.NewText, "fixture1: output differs from the legacy (unmarked) golden");
 
-            // BASE side: the snapshot's exact text round-trips into the result.
+            // BASE side: the snapshot's exact text round-trips into the result; its tracked units become
+            // the BASE-side chunk list (no marker parsing — element-tracking-v2.plan.md §D3).
             Assert.AreEqual(snapshot.BaseText, result.BaseText, "BASE text must round-trip from the snapshot");
-            Assert.IsTrue(result.BaseElements.Count > 0, "BASE chunks parsed from the snapshot text");
-            Assert.IsTrue(result.NewElements.Count > 0, "THEIRS chunks parsed from the new text");
+            Assert.IsTrue(result.BaseElements.Count > 0, "BASE chunks built from the snapshot's tracked units");
+            Assert.IsTrue(result.NewElements.Count > 0, "NEW-side chunks built from the emission chunk list");
 
             // Hermetic: fixture1 has no image hymns — zero staged assets, zero network I/O.
             Assert.HasCount(0, result.StagedAssets, "no image hymns in fixture1 — nothing staged");
@@ -230,7 +236,7 @@ namespace LutheRun.ReImport.Tests
             Assert.IsTrue(results[0].Succeeded, string.Join("; ", results[0].Errors));
             Assert.IsTrue(results[1].Succeeded, string.Join("; ", results[1].Errors));
 
-            string expected = File.ReadAllText(FixturePath("fixture1-marked.xenon"));
+            string expected = File.ReadAllText(FixturePath("fixture1-legacy.xenon"));
             Assert.AreEqual(expected, results[0].NewText, "run A: element IDs must not be interleaved with run B (R7)");
             Assert.AreEqual(expected, results[1].NewText, "run B: element IDs must not be interleaved with run A (R7)");
         }
@@ -242,7 +248,16 @@ namespace LutheRun.ReImport.Tests
             File.WriteAllText(badHtml, "this is not an LSB service page at all");
 
             OptionsSnapshot options = OptionsSnapshot.Capture(BuildPinnedOptions());
-            ImportSnapshot snapshot = new ImportSnapshot { BaseText = File.ReadAllText(FixturePath("fixture1-marked.xenon")) };
+            // A minimal v2 snapshot: the guard only needs formatVersion + base text; one tracked unit
+            // so the BASE-side chunk list is non-empty even though the run itself fails.
+            ImportSnapshot snapshot = new ImportSnapshot
+            {
+                BaseText = File.ReadAllText(FixturePath("fixture1-legacy.xenon")),
+                TrackedUnits = new List<TrackedUnit>
+                {
+                    new TrackedUnit { Kind = TrackedUnit.KindElement, Id = "el-abcd", StartLine = 1, EndLine = 2 },
+                },
+            };
 
             ReImportResult result = await new PipelineRunner().RunAsync(badHtml, options, snapshot);
 
@@ -250,7 +265,7 @@ namespace LutheRun.ReImport.Tests
             Assert.IsFalse(result.Succeeded);
             Assert.IsTrue(result.Errors.Count > 0, "a failure reason must be recorded");
             Assert.AreEqual("", result.NewText, "no text is accepted from a failed run");
-            Assert.IsTrue(result.BaseElements.Count > 0, "BASE chunks still come from the snapshot");
+            Assert.IsTrue(result.BaseElements.Count > 0, "BASE chunks still come from the snapshot's tracked units");
         }
 
         #endregion
@@ -488,7 +503,8 @@ namespace LutheRun.ReImport.Tests
         public void Guard_FailureModes()
         {
             string fixture = FixturePath("fixture1-full-service.html");
-            ImportSnapshot ok = new ImportSnapshot { BaseText = "text" };
+            ImportSnapshot ok = new ImportSnapshot { BaseText = "text" }; // default formatVersion is the current one (2)
+            ImportSnapshot v1 = new ImportSnapshot { FormatVersion = 1, BaseText = "text" }; // v1 was never released — refused, no migration
             ImportSnapshot wrongVersion = new ImportSnapshot { FormatVersion = 99, BaseText = "text" };
             ImportSnapshot noBase = new ImportSnapshot { BaseText = "" };
             string missing = Path.Combine(TempDir(), "missing.html");
@@ -496,6 +512,7 @@ namespace LutheRun.ReImport.Tests
             Assert.IsNotNull(PipelineRunner.GuardError("", null), "no path → guard fails");
             Assert.IsNotNull(PipelineRunner.GuardError(missing, ok), "missing HTML → guard fails");
             Assert.IsNotNull(PipelineRunner.GuardError(fixture, null), "no snapshot → guard fails (§10.5: no re-baseline)");
+            Assert.IsNotNull(PipelineRunner.GuardError(fixture, v1), "formatVersion-1 snapshot → guard fails (v1 was never released; no migration)");
             Assert.IsNotNull(PipelineRunner.GuardError(fixture, wrongVersion), "unknown formatVersion → guard fails (plan §6.2)");
             Assert.IsNotNull(PipelineRunner.GuardError(fixture, noBase), "snapshot without base text → guard fails");
             Assert.IsNull(PipelineRunner.GuardError(fixture, ok), "valid path + snapshot → guard passes");
@@ -597,7 +614,7 @@ namespace LutheRun.ReImport.Tests
 
         /// <summary>
         /// A one-element service element with a live source DOM node, plus the generator src key the
-        /// marker would carry (the <see cref="ElementFingerprinter.ShortSrc"/> of the element at
+        /// emission chunk carries (the <see cref="ElementFingerprinter.ShortSrc"/> of the element at
         /// intra-type index <paramref name="intraTypeIndex"/> — the bridge's join key).
         /// </summary>
         static (ParsedLSBElement se, IElement dom, string src) MakeBridgedElement(
@@ -800,7 +817,7 @@ namespace LutheRun.ReImport.Tests
         public async Task Bridge_EndToEnd_Fixture1_ElChunksCarrySourceDom()
         {
             // The production path: RunAsync must bridge the parser's live DOM onto the NEW-side
-            // marker chunks — the Import Debugger's correlation. Before R2-5, chunk.Source and
+            // emission chunks — the Import Debugger's correlation. Before R2-5, chunk.Source and
             // chunk.SourceHtmlPreview had no production writers and the diff window's NEW-side
             // preview (FullNewHtml) was always empty.
             string fixture = FixturePath("fixture1-full-service.html");

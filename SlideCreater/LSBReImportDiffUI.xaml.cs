@@ -574,6 +574,18 @@ namespace SlideCreater
                 txtMerged.MouseLeftButtonUp += TxtMerged_Click;
             }
 
+            // element-tracking-v2.plan.md §D8: the tracking-degraded banner — visible only when a
+            // unit's BASE↔CURRENT mapping ran in positional-alignment mode (the line-LCS cap was
+            // exceeded); keep-current is forced as every default.
+            bool degraded = _report.Reanchor != null &&
+                _report.Reanchor.Units.Any(u => u != null && u.TrackingDegraded);
+            if (degraded)
+            {
+                txtTrackingBanner.Text = "⚠ tracking degraded — the file is too large for exact line mapping; " +
+                                         "positions are approximate and keep-current is forced as every default";
+                txtTrackingBanner.Visibility = Visibility.Visible;
+            }
+
             // R2-5: the rendered preview writes a temp page (and cached CSS copies) next to
             // the user's temp folder — clean them up when the window closes.
             Closing += Preview_Closing;
@@ -1196,6 +1208,17 @@ namespace SlideCreater
                 meta += " · identity guess";
             }
 
+            // element-tracking-v2.plan.md §D4/§D7: the re-anchor status badges.
+            if (entry.Relocated)
+            {
+                meta += " · moved in your project";
+            }
+
+            if (entry.TrackingDegraded)
+            {
+                meta += " · tracking degraded";
+            }
+
             if (!string.IsNullOrEmpty(entry.ChangeReason))
             {
                 meta += "\nchange reason: " + entry.ChangeReason;
@@ -1450,6 +1473,19 @@ namespace SlideCreater
             if (entry.IdentityGuess)
             {
                 AddDetailChip("identity resolved by the fallback alignment (a guess — verify this is the right element)");
+            }
+
+            // element-tracking-v2.plan.md §D4/§D7/§D8: the re-anchor status chips.
+            if (entry.Relocated)
+            {
+                AddDetailChip("moved in your project — identity resolved by the relocation fallback; " +
+                              "never auto-adopted on the guess alone (plan §D8)");
+            }
+
+            if (entry.TrackingDegraded)
+            {
+                AddDetailChip("tracking degraded — positional alignment only (the file exceeded the exact-mapping cap); " +
+                              "keep-current is forced as the default (plan §D8)");
             }
 
             // S2: the meta rows share a 2-column grid, demoted to the Details tab
@@ -1804,27 +1840,6 @@ namespace SlideCreater
                 default:
                     return r.BaseText;
             }
-        }
-
-        /// <summary>
-        /// W5.3: whether the chunk's stored <c>LineStart/LineEnd</c> hint belongs to
-        /// <paramref name="side"/>. The hint is a line range in whatever file the chunk was
-        /// parsed from, and <see cref="ElementDiff.Chunk"/> carries a different side per entry
-        /// type: PAIRED/ADDED carry the NEW-side chunk (hint = NEW lines), REMOVED carries the
-        /// BASE chunk (hint = BASE lines), USER_OWNED carries the unmarked CURRENT span (hint =
-        /// CURRENT lines). Reusing a hint on another side's file would locate the wrong range.
-        /// </summary>
-        private static bool StoredHintAppliesTo(ElementDiff entry, ReferenceSide side)
-        {
-            if (entry.Classification == ChunkClassification.USER_OWNED)
-            {
-                return side == ReferenceSide.Current;
-            }
-            if (entry.Classification == ChunkClassification.REMOVED)
-            {
-                return side == ReferenceSide.Base;
-            }
-            return side == ReferenceSide.New; // PAIRED / ADDED — the chunk is the NEW-side chunk
         }
 
         // ── W5.3: reference selector (coloring only — spec §3.4) ───────────────────
@@ -3932,46 +3947,46 @@ namespace SlideCreater
 
         private string LookupBasePreview(ImportChunk chunk)
         {
-            if (_snapshot == null || _snapshot.Elements == null)
+            if (_snapshot == null || _snapshot.TrackedUnits == null)
             {
                 return "";
             }
 
-            // Id first (exact), then fingerprint (the deterministic cross-run identity).
-            SnapshotElement match = null;
+            // Id first (exact), then fingerprint (the deterministic cross-run identity). Only the v2
+            // element units carry stored source markup.
+            TrackedUnit match = null;
             if (chunk.Id != null)
             {
-                foreach (SnapshotElement se in _snapshot.Elements)
+                foreach (TrackedUnit unit in _snapshot.TrackedUnits)
                 {
-                    if (se != null && string.Equals(se.Id, chunk.Id, StringComparison.Ordinal))
+                    if (unit != null && unit.Kind == TrackedUnit.KindElement && string.Equals(unit.Id, chunk.Id, StringComparison.Ordinal))
                     {
-                        match = se;
+                        match = unit;
                         break;
                     }
                 }
             }
 
-            // R2-5: chunk.Fingerprint (the full fingerprint) has no production writer — the marker
-            // carries only the 16-hex src (chunk.SourceFingerprint), and the snapshot stores the
-            // full fingerprint. Join on the same src prefix — the generator's join key
-            // (ElementFingerprinter.ShortSrc) — so a chunk whose marker id no longer matches the
-            // snapshot still finds its stored preview.
+            // R2-5: join on the same src prefix — the generator's join key
+            // (ElementFingerprinter.ShortSrc) — so a chunk whose id no longer matches the snapshot
+            // still finds its stored preview. The stored fingerprint may be full-length (fresh
+            // import) or 16-hex (post-merge); compare against its leading src prefix.
             if (match == null && chunk.SourceFingerprint != null && chunk.SourceFingerprint.Length > 0)
             {
-                foreach (SnapshotElement se in _snapshot.Elements)
+                foreach (TrackedUnit unit in _snapshot.TrackedUnits)
                 {
-                    if (se == null || se.Fingerprint == null)
+                    if (unit == null || unit.Kind != TrackedUnit.KindElement || unit.Fingerprint == null)
                     {
                         continue;
                     }
 
-                    if (se.Fingerprint.Length >= chunk.SourceFingerprint.Length &&
+                    if (unit.Fingerprint.Length >= chunk.SourceFingerprint.Length &&
                         string.Equals(
-                            se.Fingerprint.Substring(0, chunk.SourceFingerprint.Length),
+                            unit.Fingerprint.Substring(0, chunk.SourceFingerprint.Length),
                             chunk.SourceFingerprint,
                             StringComparison.Ordinal))
                     {
-                        match = se;
+                        match = unit;
                         break;
                     }
                 }
@@ -4547,7 +4562,7 @@ namespace SlideCreater
         /// chunk's <c>XenonCode</c> (the chunk is the THEIRS side for paired/ADDED entries and
         /// the BASE side for REMOVED — that is what <see cref="ElementDiff.Chunk"/> carries),
         /// truncated to <see cref="CaptionMaxLength"/>. Fallback chain: <c>Chunk.Type</c> →
-        /// <c>Chunk.Id</c> (sys-region markers carry no <c>type</c> attribute, so <c>sys:header</c>
+        /// <c>Chunk.Id</c> (sys-region units carry no <c>Type</c>, so <c>sys:header</c>
         /// etc. is the right visible label there).
         /// </summary>
         static string DeriveCaption(ImportChunk chunk)

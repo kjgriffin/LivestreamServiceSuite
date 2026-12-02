@@ -199,6 +199,27 @@ namespace LutheRun.Generators
 
         public static string CompileToXenon(string ServiceFileName, LSBImportOptions options, List<ParsedLSBElement> fullservice, Dictionary<string, string> extraFileContents)
         {
+            StringBuilder sb = new StringBuilder();
+            foreach (var chunk in CompileToXenonWithChunks(ServiceFileName, options, fullservice, extraFileContents))
+            {
+                // The emitted text is the verbatim concatenation of the emission chunks' bodies —
+                // no in-source tracking markers. Element tracking lives out-of-band in the import
+                // snapshot's trackedUnits index (element-tracking-v2.plan.md §D1), so a fresh import
+                // reproduces the legacy unmarked byte sequence exactly (G1).
+                sb.Append(chunk.Content);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Runs the emission — the online aux-file fetch when requested, then the mapped-to-source
+        /// chunk build — and returns the ordered emission chunks: the single source of truth for the
+        /// emitted text (element-tracking-v2.plan.md §D1). The generated text is always the verbatim
+        /// concatenation of the chunk bodies; tracking metadata is derived from this list out-of-band,
+        /// never embedded in the source.
+        /// </summary>
+        public static List<EmissionChunk> CompileToXenonWithChunks(string ServiceFileName, LSBImportOptions options, List<ParsedLSBElement> fullservice, Dictionary<string, string> extraFileContents)
+        {
             if (options.OverrideRunWithSubPanelsToUseOnlineVersions)
             {
                 // add extra crap
@@ -209,25 +230,7 @@ namespace LutheRun.Generators
                 }
             }
 
-            List<EmissionChunk> chunks = CompileToXenonMappedToSource(ServiceFileName, options, fullservice, extraFileContents);
-            // Assemble the final Xenon text from the emission chunks. With provenance markers enabled
-            // (default), every chunk is wrapped in a /// @lsb-import v1 marker pair so a later
-            // re-import can diff and merge against the user's edits (plan §D1, W1.1). With markers
-            // disabled, the chunk bodies are concatenated verbatim, reproducing the legacy unmarked
-            // byte sequence exactly (plan: "EmitProvenance=false must reproduce legacy bytes exactly").
-            StringBuilder sb = new StringBuilder();
-            foreach (var chunk in chunks)
-            {
-                if (options.EmitProvenance)
-                {
-                    sb.Append(XenonMarkerWriter.WrapChunk(chunk.Id, chunk.Content, chunk.Type, chunk.Block, chunk.Order, chunk.Inferred, chunk.Src, chunk.Gen));
-                }
-                else
-                {
-                    sb.Append(chunk.Content);
-                }
-            }
-            return sb.ToString();
+            return CompileToXenonMappedToSource(ServiceFileName, options, fullservice, extraFileContents);
         }
 
         public const string PEW_DEF = "PEW-BIBLES";
@@ -235,10 +238,10 @@ namespace LutheRun.Generators
         internal static List<EmissionChunk> CompileToXenonMappedToSource(string serviceFileName, LSBImportOptions options, List<ParsedLSBElement> fullservice, Dictionary<string, string> extraFileContents)
         {
             // The ordered list of emission chunks is the single source of truth for the emitted
-            // text (plan §D1, W1.1). Each chunk carries a stable provenance-marker id and an exact
-            // byte body. When EmitProvenance is on, CompileToXenon wraps each chunk in a
-            /// @lsb-import v1 marker pair; when off, it concatenates the bodies verbatim — which is
-            // byte-for-byte identical to the legacy unmarked output.
+            // text (element-tracking-v2.plan.md §D1). Each chunk carries a stable unit id and an
+            // exact byte body; CompileToXenon concatenates the bodies verbatim — byte-for-byte
+            // identical to the legacy unmarked output (G1) — and the import snapshot's trackedUnits
+            // index is derived from this list out-of-band.
             List<EmissionChunk> chunks = new List<EmissionChunk>();
 
             int indentDepth = 0;
@@ -356,7 +359,7 @@ namespace LutheRun.Generators
                 // body's trailing whitespace (AngleSharp WHATWG white-space set) before appending the
                 // pilot, and only when a pilot was emitted. The element chunk keeps the one newline
                 // separator that the legacy output had between the element and its pilot
-                // (keeps EmitProvenance=false byte-exact).
+                // (the concatenation of chunk bodies stays byte-identical to the legacy unmarked output).
                 if (pilotBody.Length > 0)
                 {
                     elementBody = TrimTrailingWhiteSpace(elementBody) + Environment.NewLine;
@@ -366,8 +369,8 @@ namespace LutheRun.Generators
 
                 // Element identity (plan §D2, W2.1): a deterministic fingerprint over the element
                 // type + canonical caption/subcaption/reference + its 0-based index among same-type
-                // elements in document order. The marker id is the first 4 hex of the fingerprint
-                // (ABNF el-XXXX, plan §6.1) and src the first 16 (plan §D1).
+                // elements in document order. The unit id is the first 4 hex of the fingerprint
+                // (<c>el-XXXX</c>) and src the first 16.
                 string typeName = ElementFingerprinter.TypeNameOf(se.LSBElement);
                 int intraTypeIndex;
                 intraTypeCounters.TryGetValue(typeName, out intraTypeIndex);
@@ -382,6 +385,7 @@ namespace LutheRun.Generators
                     Block = se.BlockType.ToString(),
                     Order = se.ElementOrder,
                     Inferred = se.AddedByInference,
+                    Fingerprint = fingerprint,
                     Src = ElementFingerprinter.ShortSrc(fingerprint),
                     Gen = se.Generator,
                 });
@@ -410,24 +414,6 @@ namespace LutheRun.Generators
             }
 
             return chunks;
-        }
-
-        /// <summary>
-        /// One unit of generated Xenon output — a contiguous region with a stable provenance-marker
-        /// id and an exact byte body. The ordered list of chunks is the single source of truth for the
-        /// emitted text (plan §D1, W1.1).
-        /// </summary>
-        internal class EmissionChunk
-        {
-            public string Id;
-            public string Content;
-            public string Type;
-            public string Block;
-            public int? Order;
-            public bool? Inferred;
-            // Element fingerprint, first 16 hex (ElementFingerprinter, plan §D2/§D1). Null for sys: chunks.
-            public string Src = null;
-            public string Gen;
         }
 
         /// <summary>
@@ -541,7 +527,8 @@ namespace LutheRun.Generators
         /// Trims trailing white-space characters using the same predicate the legacy
         /// GeneratePilotCommand used (AngleSharp WHATWG white-space set: tab, LF, FF, CR, space).
         /// This is intentionally not string.TrimEnd(), which would also strip characters the legacy
-        /// code preserved (e.g. 0x85, 0xA0), and EmitProvenance=false must reproduce legacy bytes.
+        /// code preserved (e.g. 0x85, 0xA0) — the emitted text must reproduce the legacy unmarked
+        /// bytes exactly (element-tracking-v2.plan.md G1).
         /// </summary>
         private static string TrimTrailingWhiteSpace(string s)
         {
@@ -552,5 +539,27 @@ namespace LutheRun.Generators
             }
             return s.Substring(0, i + 1);
         }
+    }
+
+    /// <summary>
+    /// One unit of generated Xenon output — a contiguous region with a stable unit id and an exact
+    /// byte body. The ordered list of chunks is the single source of truth for the emitted text
+    /// (element-tracking-v2.plan.md §D1); the import snapshot's trackedUnits index and the
+    /// re-import pipeline's NEW-side chunk list are both derived from it out-of-band — no tracking
+    /// metadata is embedded in the generated source.
+    /// </summary>
+    public class EmissionChunk
+    {
+        public string Id;
+        public string Content;
+        public string Type;
+        public string Block;
+        public int? Order;
+        public bool? Inferred;
+        // Full sha1 hex fingerprint (ElementFingerprinter, plan §D2). Null for sys: chunks.
+        public string Fingerprint = null;
+        // Element fingerprint, first 16 hex (ElementFingerprinter, plan §D2/§D1). Null for sys: chunks.
+        public string Src = null;
+        public string Gen;
     }
 }

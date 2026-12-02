@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading.Tasks;
 
 using CommonVersionInfo;
+using LutheRun.Generators;
 using LutheRun.Parsers;
 using LutheRun.Parsers.DataModel;
 using LutheRun.ReImport;
@@ -17,16 +18,22 @@ using Xenon.SlideAssembly;
 namespace LutheRun.ReImport.Tests
 {
     /// <summary>
-    /// W2.3 (feature-implementation-plan.md §D3, §6.2; work item W2.3): the import-snapshot writer/reader
-    /// and its storage mechanism. The snapshot rides inside the <c>.trusty.zip</c> as the reserved
-    /// <c>xtra/lsbimport.json</c> + <c>xtra/lsbimport-base.xenon</c> entries via
-    /// <see cref="Project.ExtraMetadata"/> (mechanism A), which <c>TrustySave</c> round-trips explicitly.
+    /// W2.3 (feature-implementation-plan.md §D3, §6.2; work item W2.3) + element-tracking-v2.plan.md
+    /// §D1: the import-snapshot writer/reader and its storage mechanism. The snapshot rides inside
+    /// the <c>.trusty.zip</c> as the reserved <c>xtra/lsbimport.json</c> +
+    /// <c>xtra/lsbimport-base.xenon</c> entries via <see cref="Project.ExtraMetadata"/> (mechanism A),
+    /// which <c>TrustySave</c> round-trips explicitly. The JSON index is schema v2: one unified
+    /// <see cref="ImportSnapshot.TrackedUnits"/> array (element / region / auxfile units).
     /// <para>
-    /// Coverage: (a) the JSON codec shape (schema v1, camelCase, <c>BaseText</c> excluded) and the
-    /// <c>formatVersion</c> gate (plan §6.2: readers refuse versions they don't implement);
-    /// (b) base64 encode/decode pairing of the two reserved entries, including corrupt-input refusal;
-    /// (c) the <see cref="Project"/> adapter (reserved keys written, foreign <c>xtra/*</c> keys preserved);
-    /// (d) the W2.3 exit gate — save → load through <c>TrustySave</c> leaves the snapshot intact, and a
+    /// Coverage: (a) the JSON codec shape (schema v2, camelCase, <c>BaseText</c>/<c>AuxFileContents</c>
+    /// excluded) and the <c>formatVersion</c> gate (plan §6.2: readers refuse versions they don't
+    /// implement — including formatVersion 1, which was never released);
+    /// (b) base64 encode/decode pairing of the reserved entries, including corrupt-input refusal;
+    /// (c) the read-time integrity check (§D1): every unit verified against its BASE file — slice
+    /// hash, in-order non-overlapping ranges, aux companion existence + whole-text sha;
+    /// (d) the <see cref="Project"/> adapter (reserved keys written, foreign <c>xtra/*</c> keys
+    /// preserved);
+    /// (e) the W2.3 exit gate — save → load through <c>TrustySave</c> leaves the snapshot intact, and a
     /// project with no snapshot (pre-feature) still loads cleanly (R6).
     /// </para>
     /// </summary>
@@ -38,16 +45,42 @@ namespace LutheRun.ReImport.Tests
         {
             // The Project ctor calls XenonLayoutManager.LoadDefaults (Project.cs:117), which dereferences
             // Versioning.Version — null in a bare test host => NullReferenceException. Mirror production's
-            // 2.1.0.6-Debug (SlideCreater\version.json), as LSBImportMarkerInertnessTests does.
+            // 2.1.0.6-Debug (SlideCreater\version.json).
             Xenon.Versioning.Versioning.SetVersion(new BuildVersion(2, 1, 0, 6, "Debug"));
         }
 
         #region test data
 
-        /// <summary>A fully-populated v1 snapshot — the fixture every codec assertion reads from.</summary>
+        /// <summary>
+        /// BASE-side text exercising the fidelity edge cases: CRLF line endings (the generator's output
+        /// form), quotes, and non-ASCII characters — all must survive base64 round-trip exactly.
+        /// Schema v2: the generated text carries NO tracking markers (G1) — it is plain Xenon source.
+        /// </summary>
+        static string MakeSampleBaseText()
+        {
+            return string.Join(Environment.NewLine, new[]
+            {
+                "/// header comment",
+                "#DEFINE PEW-BIBLES",
+                "",
+                "    #var(\"hymn.Title\", \"Amazing Grace\")",
+                "    #var(\"hymn.Text\", \"Amazing grace, what a world\")",
+                "/// user edit: Café ☕ \"quotes\"",
+                "// seasonal footer",
+            });
+        }
+
+        /// <summary>
+        /// A fully-populated v2 snapshot — the fixture every codec assertion reads from. Its tracked
+        /// units' geometry and sha256 values are computed against <see cref="MakeSampleBaseText"/> so
+        /// the read-time integrity check (§D1) passes: main units in document order, non-overlapping,
+        /// each slice hash matching its BASE range; auxfile units matching their companion texts.
+        /// </summary>
         static ImportSnapshot MakeSampleSnapshot()
         {
-            return new ImportSnapshot
+            string baseText = MakeSampleBaseText();
+
+            var snapshot = new ImportSnapshot
             {
                 FormatVersion = ImportSnapshot.CurrentFormatVersion,
                 Schema = ImportSnapshot.SchemaId,
@@ -65,76 +98,87 @@ namespace LutheRun.ReImport.Tests
                     Sha256 = new string('b', 64),
                     Settings = new Dictionary<string, bool>
                     {
-                        ["EmitProvenance"] = true,
                         ["UsePIPHymns"] = false,
                         ["OnlyKnownCaptions"] = true,
                     },
                 },
-                Elements = new List<SnapshotElement>
-                {
-                    new SnapshotElement
-                    {
-                        Id = "el-1a2b",
-                        Fingerprint = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
-                        Type = "LSBElementHymn",
-                        BlockType = "hymn",
-                        ElementOrder = 1,
-                        Generator = "XenonGenerator",
-                        SourceHtml = new SnapshotElementSourceHtml
-                        {
-                            Sha256 = new string('c', 64),
-                            PreviewHtml = "<div class=\"hymn\"><p>Verse 1</p></div>",
-                        },
-                        BaseChunk = new SnapshotElementBaseChunk
-                        {
-                            LineCount = 12,
-                            Sha256 = new string('d', 64),
-                        },
-                        Assets = new List<string> { "hymn_bg.png", "logo.png" },
-                    },
-                    new SnapshotElement
-                    {
-                        Id = "el-9f8e",
-                        Fingerprint = "9f8e7d6c5b4a32109876543210fedcba98765432",
-                        Type = "LSBElementReading",
-                        BlockType = "reading",
-                        ElementOrder = 2,
-                        AddedByInference = true,
-                        Generator = "XenonGenerator",
-                        SourceHtml = new SnapshotElementSourceHtml
-                        {
-                            Sha256 = new string('e', 64),
-                            PreviewHtml = "<p>Reading…</p>",
-                        },
-                        BaseChunk = new SnapshotElementBaseChunk
-                        {
-                            LineCount = 4,
-                            Sha256 = new string('f', 64),
-                        },
-                    },
-                },
-                Regions = new List<SnapshotRegion>
-                {
-                    new SnapshotRegion { Id = "sys:header", StartLine = 1, EndLine = 5, Sha256 = new string('0', 64) },
-                    new SnapshotRegion { Id = "sys:seasonal", StartLine = 6, EndLine = 9, Sha256 = new string('9', 64) },
-                },
+            };
+
+            // Main-target units in document order (lines of MakeSampleBaseText).
+            snapshot.TrackedUnits.Add(MakeMainUnit("sys:header", TrackedUnit.KindRegion, 1, 3, baseText));
+            var el1 = MakeMainUnit("el-1a2b", TrackedUnit.KindElement, 4, 5, baseText);
+            el1.Fingerprint = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d";
+            el1.Type = "LSBElementHymn";
+            el1.BlockType = "hymn";
+            el1.ElementOrder = 1;
+            el1.Generator = "XenonGenerator";
+            el1.SourceHtml = new SnapshotElementSourceHtml
+            {
+                Sha256 = new string('c', 64),
+                PreviewHtml = "<div class=\"hymn\"><p>Verse 1</p></div>",
+            };
+            el1.Assets = new List<string> { "hymn_bg.png", "logo.png" };
+            snapshot.TrackedUnits.Add(el1);
+
+            var el2 = MakeMainUnit("el-9f8e", TrackedUnit.KindElement, 6, 6, baseText);
+            el2.Fingerprint = "9f8e7d6c5b4a32109876543210fedcba98765432";
+            el2.Type = "LSBElementReading";
+            el2.BlockType = "reading";
+            el2.ElementOrder = 2;
+            el2.AddedByInference = true;
+            el2.Generator = "XenonGenerator";
+            el2.SourceHtml = new SnapshotElementSourceHtml
+            {
+                Sha256 = new string('e', 64),
+                PreviewHtml = "<p>Reading…</p>",
+            };
+            snapshot.TrackedUnits.Add(el2);
+
+            snapshot.TrackedUnits.Add(MakeMainUnit("sys:footer", TrackedUnit.KindRegion, 7, 7, baseText));
+
+            return snapshot;
+        }
+
+        /// <summary>One main-target unit with its sha256 computed over the exact BASE slice (the §D1 hash convention).</summary>
+        static TrackedUnit MakeMainUnit(string id, string kind, int startLine, int endLine, string baseText)
+        {
+            return new TrackedUnit
+            {
+                Id = id,
+                Kind = kind,
+                File = "LSBImport.xenon",
+                StartLine = startLine,
+                EndLine = endLine,
+                LineCount = endLine - startLine + 1,
+                Sha256 = OptionsHasher.Sha256Hex(LineGeometry.Slice(baseText, startLine, endLine)),
             };
         }
 
-        /// <summary>
-        /// BASE-side text exercising the fidelity edge cases: CRLF line endings (the generator's output
-        /// form), quotes, and non-ASCII characters — all must survive base64 round-trip exactly.
-        /// </summary>
-        static string MakeSampleBaseText()
+        /// <summary>BASE-side texts for two aux files — CRLF line endings, quotes and non-ASCII: all must survive the base64 round-trip exactly.</summary>
+        static Dictionary<string, string> MakeSampleAuxContents()
         {
-            return string.Join(Environment.NewLine, new[]
+            return new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                "/// @lsb-import v1",
-                "/// @lsb-import v1 el-1a2b type=LSBElementHymn block=hymn order=1",
-                "    #var(\"hymn.Title\", \"Amazing Grace\")",
-                "/// @lsb-import /v1",
-                "/// user edit: Café ☕ \"quotes\"",
-            });
+                ["LSBImport-Panels.xenon"] = "#define PANEL_A\r\n#var(\"panel.Title\", \"Panels\")\r\n/// user edit: Café ☕",
+                ["LSBImport-Extras.xenon"] = "/// extra panel definitions",
+            };
+        }
+
+        /// <summary>One whole-file auxfile unit for the given text (the §D1 convention: lines 1..lineCount, sha over the whole companion text).</summary>
+        static TrackedUnit MakeSampleAuxUnit(string name, string text)
+        {
+            text = text ?? "";
+            int lineCount = LineGeometry.CountLines(text);
+            return new TrackedUnit
+            {
+                Id = "aux:" + name,
+                Kind = TrackedUnit.KindAuxFile,
+                File = name,
+                StartLine = 1,
+                EndLine = lineCount, // empty file → inverted range (EndLine < StartLine), LineCount 0
+                LineCount = lineCount,
+                Sha256 = OptionsHasher.Sha256Hex(text),
+            };
         }
 
         /// <summary>Encodes the sample snapshot + base text into the two reserved entries (the codec's public write path).</summary>
@@ -148,33 +192,40 @@ namespace LutheRun.ReImport.Tests
         #region JSON codec (shape + formatVersion gate)
 
         [TestMethod]
-        public void Serialize_ProducesV1Shape_WithSchemaAndCamelCaseFields()
+        public void Serialize_ProducesV2Shape_WithSchemaAndCamelCaseFields()
         {
             string json = ImportSnapshotCodec.Serialize(MakeSampleSnapshot());
 
-            Assert.Contains("\"$schema\": \"lsbimport/1\"", json);
-            Assert.Contains("\"formatVersion\": 1", json);
+            Assert.Contains("\"$schema\": \"lsbimport/2\"", json);
+            Assert.Contains("\"formatVersion\": 2", json);
             Assert.Contains("\"sourceHtml\"", json);
-            Assert.Contains("\"elements\"", json);
-            Assert.Contains("\"regions\"", json);
-            Assert.Contains("\"baseChunk\"", json);
+            Assert.Contains("\"trackedUnits\"", json);
+            // element-only fields present on the el-* units…
+            Assert.Contains("\"fingerprint\"", json);
             Assert.Contains("\"previewHtml\"", json);
+            // …and absent for region/auxfile units (nulls are omitted on write).
+            Assert.DoesNotContain("\"elements\"", json, "v1's separate elements array is gone — one unified trackedUnits");
+            Assert.DoesNotContain("\"regions\"", json, "v1's separate regions array is gone — one unified trackedUnits");
         }
 
         [TestMethod]
-        public void Serialize_ExcludesBaseText_FromJson()
+        public void Serialize_ExcludesBaseTextAndAuxContents_FromJson()
         {
-            // BaseText lives in the companion xtra/lsbimport-base.xenon entry, never in the JSON index (plan §D3).
-            string json = ImportSnapshotCodec.Serialize(MakeSampleSnapshot());
+            // BaseText and AuxFileContents live in the companion xtra/ entries, never in the JSON index (plan §D3).
+            ImportSnapshot sample = MakeSampleSnapshot();
+            sample.AuxFileContents["LSBImport-Panels.xenon"] = "aux text";
+
+            string json = ImportSnapshotCodec.Serialize(sample);
 
             Assert.DoesNotContain("BaseText", json);
+            Assert.DoesNotContain("AuxFileContents", json);
         }
 
         [TestMethod]
         public void Deserialize_MissingFormatVersion_Refuses()
         {
             ImportSnapshotFormatException ex = Assert.Throws<ImportSnapshotFormatException>(
-                () => ImportSnapshotCodec.Deserialize("{\"elements\": []}"));
+                () => ImportSnapshotCodec.Deserialize("{\"trackedUnits\": []}"));
 
             Assert.Contains("formatVersion", ex.Message);
         }
@@ -183,18 +234,29 @@ namespace LutheRun.ReImport.Tests
         public void Deserialize_NonNumericFormatVersion_Refuses()
         {
             ImportSnapshotFormatException ex = Assert.Throws<ImportSnapshotFormatException>(
-                () => ImportSnapshotCodec.Deserialize("{\"formatVersion\": \"1\"}"));
+                () => ImportSnapshotCodec.Deserialize("{\"formatVersion\": \"2\"}"));
 
             Assert.Contains("formatVersion", ex.Message);
         }
 
         [TestMethod]
-        public void Deserialize_UnsupportedFormatVersion_Refuses_WithBothVersionsInMessage()
+        public void Deserialize_V1FormatVersion_Refused_WithBothVersionsInMessage()
+        {
+            // element-tracking-v2.plan.md Q3: v1 was never released — no migration, the guard refuses it.
+            ImportSnapshotFormatException ex = Assert.Throws<ImportSnapshotFormatException>(
+                () => ImportSnapshotCodec.Deserialize("{\"formatVersion\": 1}"));
+
+            Assert.Contains("1", ex.Message);
+            Assert.Contains(ImportSnapshot.CurrentFormatVersion.ToString(), ex.Message);
+        }
+
+        [TestMethod]
+        public void Deserialize_FutureFormatVersion_Refused()
         {
             ImportSnapshotFormatException ex = Assert.Throws<ImportSnapshotFormatException>(
-                () => ImportSnapshotCodec.Deserialize("{\"formatVersion\": 2}"));
+                () => ImportSnapshotCodec.Deserialize("{\"formatVersion\": 3}"));
 
-            Assert.Contains("2", ex.Message);
+            Assert.Contains("3", ex.Message);
             Assert.Contains(ImportSnapshot.CurrentFormatVersion.ToString(), ex.Message);
         }
 
@@ -229,30 +291,41 @@ namespace LutheRun.ReImport.Tests
             Assert.AreEqual(sample.SourceHtml.SizeBytes, back.SourceHtml.SizeBytes);
             Assert.AreEqual(sample.Options.Sha256, back.Options.Sha256);
             Assert.HasCount(sample.Options.Settings.Count, back.Options.Settings);
-            Assert.IsTrue(back.Options.Settings["EmitProvenance"]);
             Assert.IsFalse(back.Options.Settings["UsePIPHymns"]);
+            Assert.IsTrue(back.Options.Settings["OnlyKnownCaptions"]);
 
-            Assert.HasCount(sample.Elements.Count, back.Elements);
-            for (int i = 0; i < sample.Elements.Count; i++)
+            Assert.HasCount(sample.TrackedUnits.Count, back.TrackedUnits);
+            for (int i = 0; i < sample.TrackedUnits.Count; i++)
             {
-                Assert.AreEqual(sample.Elements[i].Id, back.Elements[i].Id);
-                Assert.AreEqual(sample.Elements[i].Fingerprint, back.Elements[i].Fingerprint);
-                Assert.AreEqual(sample.Elements[i].Type, back.Elements[i].Type);
-                Assert.AreEqual(sample.Elements[i].ElementOrder, back.Elements[i].ElementOrder);
-                Assert.AreEqual(sample.Elements[i].AddedByInference, back.Elements[i].AddedByInference);
-                Assert.AreEqual(sample.Elements[i].SourceHtml.PreviewHtml, back.Elements[i].SourceHtml.PreviewHtml);
-                Assert.AreEqual(sample.Elements[i].BaseChunk.LineCount, back.Elements[i].BaseChunk.LineCount);
-                Assert.AreEqual(sample.Elements[i].BaseChunk.Sha256, back.Elements[i].BaseChunk.Sha256);
-                CollectionAssert.AreEqual(sample.Elements[i].Assets.ToArray(), back.Elements[i].Assets.ToArray());
-            }
-
-            Assert.HasCount(sample.Regions.Count, back.Regions);
-            for (int i = 0; i < sample.Regions.Count; i++)
-            {
-                Assert.AreEqual(sample.Regions[i].Id, back.Regions[i].Id);
-                Assert.AreEqual(sample.Regions[i].StartLine, back.Regions[i].StartLine);
-                Assert.AreEqual(sample.Regions[i].EndLine, back.Regions[i].EndLine);
-                Assert.AreEqual(sample.Regions[i].Sha256, back.Regions[i].Sha256);
+                TrackedUnit a = sample.TrackedUnits[i];
+                TrackedUnit b = back.TrackedUnits[i];
+                Assert.AreEqual(a.Id, b.Id);
+                Assert.AreEqual(a.Kind, b.Kind);
+                Assert.AreEqual(a.File, b.File);
+                Assert.AreEqual(a.StartLine, b.StartLine);
+                Assert.AreEqual(a.EndLine, b.EndLine);
+                Assert.AreEqual(a.LineCount, b.LineCount);
+                Assert.AreEqual(a.Sha256, b.Sha256);
+                // element-only fields (null for region units — omitted on write, null on read)
+                Assert.AreEqual(a.Fingerprint, b.Fingerprint);
+                Assert.AreEqual(a.Type, b.Type);
+                Assert.AreEqual(a.BlockType, b.BlockType);
+                Assert.AreEqual(a.ElementOrder, b.ElementOrder);
+                Assert.AreEqual(a.AddedByInference, b.AddedByInference);
+                Assert.AreEqual(a.Generator, b.Generator);
+                if (a.SourceHtml != null)
+                {
+                    Assert.IsNotNull(b.SourceHtml);
+                    Assert.AreEqual(a.SourceHtml.Sha256, b.SourceHtml.Sha256);
+                    Assert.AreEqual(a.SourceHtml.PreviewHtml, b.SourceHtml.PreviewHtml);
+                }
+                else
+                {
+                    Assert.IsNull(b.SourceHtml);
+                }
+                CollectionAssert.AreEqual(
+                    a.Assets != null ? a.Assets.ToArray() : new string[0],
+                    b.Assets != null ? b.Assets.ToArray() : new string[0]);
             }
 
             // BaseText is [JsonIgnore] — the JSON path never populates it; the pairing path does (tested below).
@@ -295,9 +368,9 @@ namespace LutheRun.ReImport.Tests
 
             Assert.AreEqual(baseText, back.BaseText);
             Assert.AreEqual(sample.TargetFile, back.TargetFile);
-            Assert.HasCount(sample.Elements.Count, back.Elements);
-            Assert.AreEqual(sample.Elements[0].Id, back.Elements[0].Id);
-            Assert.AreEqual(sample.Regions[1].Sha256, back.Regions[1].Sha256);
+            Assert.HasCount(sample.TrackedUnits.Count, back.TrackedUnits);
+            Assert.AreEqual(sample.TrackedUnits[1].Id, back.TrackedUnits[1].Id);
+            Assert.AreEqual(sample.TrackedUnits[3].Sha256, back.TrackedUnits[3].Sha256);
             Assert.AreEqual(sample.Options.Settings["OnlyKnownCaptions"], back.Options.Settings["OnlyKnownCaptions"]);
         }
 
@@ -385,6 +458,110 @@ namespace LutheRun.ReImport.Tests
 
         #endregion
 
+        #region read-time integrity check (element-tracking-v2.plan.md §D1)
+
+        [TestMethod]
+        public void Decode_UnitSliceShaMismatch_Refuses()
+        {
+            // A unit whose sha no longer matches its BASE slice: the index no longer describes its stored text.
+            ImportSnapshot sample = MakeSampleSnapshot();
+            sample.TrackedUnits[1].Sha256 = new string('0', 64);
+
+            Dictionary<string, string> entries = ImportSnapshotCodec.Encode(sample, MakeSampleBaseText());
+
+            ImportSnapshotFormatException ex = Assert.Throws<ImportSnapshotFormatException>(
+                () => ImportSnapshotCodec.Decode(entries));
+
+            Assert.Contains("integrity", ex.Message);
+            Assert.Contains("el-1a2b", ex.Message);
+        }
+
+        [TestMethod]
+        public void Decode_OverlappingRanges_Refuses()
+        {
+            // Units must be in document order and non-overlapping within each file.
+            ImportSnapshot sample = MakeSampleSnapshot();
+            sample.TrackedUnits[1].StartLine = 2; // el-1a2b now overlaps sys:header (lines 1–3)
+
+            Dictionary<string, string> entries = ImportSnapshotCodec.Encode(sample, MakeSampleBaseText());
+
+            ImportSnapshotFormatException ex = Assert.Throws<ImportSnapshotFormatException>(
+                () => ImportSnapshotCodec.Decode(entries));
+
+            Assert.Contains("integrity", ex.Message);
+        }
+
+        [TestMethod]
+        public void Decode_LineCountInconsistentWithRange_Refuses()
+        {
+            ImportSnapshot sample = MakeSampleSnapshot();
+            sample.TrackedUnits[1].LineCount = 99; // range is lines 4–5 (2 lines)
+
+            Dictionary<string, string> entries = ImportSnapshotCodec.Encode(sample, MakeSampleBaseText());
+
+            Assert.Throws<ImportSnapshotFormatException>(() => ImportSnapshotCodec.Decode(entries));
+        }
+
+        [TestMethod]
+        public void Decode_MissingAuxCompanion_Refuses()
+        {
+            // An auxfile unit with no companion BASE text entry: the snapshot is incomplete.
+            ImportSnapshot sample = MakeSampleSnapshot();
+            Dictionary<string, string> aux = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["LSBImport-Panels.xenon"] = "#define PANEL_A\r\n#var(\"panel.Title\", \"Panels\")\r\n/// user edit: Café ☕",
+            };
+            sample.TrackedUnits.Add(MakeSampleAuxUnit("LSBImport-Extras.xenon", "/// extra panel definitions"));
+
+            Dictionary<string, string> entries = ImportSnapshotCodec.Encode(sample, MakeSampleBaseText(), aux);
+
+            ImportSnapshotFormatException ex = Assert.Throws<ImportSnapshotFormatException>(
+                () => ImportSnapshotCodec.Decode(entries));
+
+            Assert.Contains("integrity", ex.Message);
+            Assert.Contains("aux:LSBImport-Extras.xenon", ex.Message);
+        }
+
+        [TestMethod]
+        public void Decode_AuxCompanionShaMismatch_Refuses()
+        {
+            // The auxfile unit's sha must match its companion text (whole-file identity).
+            ImportSnapshot sample = MakeSampleSnapshot();
+            Dictionary<string, string> aux = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["LSBImport-Panels.xenon"] = "#define PANEL_A\r\n#var(\"panel.Title\", \"Panels\")\r\n/// user edit: Café ☕",
+            };
+            sample.TrackedUnits.Add(MakeSampleAuxUnit("LSBImport-Extras.xenon", "/// extra panel definitions"));
+
+            Dictionary<string, string> entries = ImportSnapshotCodec.Encode(sample, MakeSampleBaseText(), aux);
+            // The companion for Extras is absent from the encoded set — add it with WRONG text.
+            entries[ImportSnapshot.ExtraMetadataKeyAuxPrefix + "LSBImport-Extras.xenon"] =
+                Convert.ToBase64String(Encoding.UTF8.GetBytes("/// different text"));
+
+            ImportSnapshotFormatException ex = Assert.Throws<ImportSnapshotFormatException>(
+                () => ImportSnapshotCodec.Decode(entries));
+
+            Assert.Contains("integrity", ex.Message);
+        }
+
+        [TestMethod]
+        public void TryDecode_IntegrityFailure_ReturnsFalse_WithClearMessage()
+        {
+            // The guard form surfaces the integrity failure as re-import-blocked (plan §10.5), not a throw.
+            ImportSnapshot sample = MakeSampleSnapshot();
+            sample.TrackedUnits[0].Sha256 = new string('f', 64);
+
+            Dictionary<string, string> entries = ImportSnapshotCodec.Encode(sample, MakeSampleBaseText());
+
+            bool ok = ImportSnapshotCodec.TryDecode(entries, out ImportSnapshot snapshot, out string error);
+
+            Assert.IsFalse(ok);
+            Assert.IsNull(snapshot);
+            Assert.Contains("integrity", error);
+        }
+
+        #endregion
+
         #region Project adapter (mechanism A)
 
         [TestMethod]
@@ -424,8 +601,8 @@ namespace LutheRun.ReImport.Tests
 
             Assert.AreEqual(baseText, back.BaseText);
             Assert.AreEqual(sample.TargetFile, back.TargetFile);
-            Assert.HasCount(sample.Elements.Count, back.Elements);
-            Assert.AreEqual(sample.Elements[0].Fingerprint, back.Elements[0].Fingerprint);
+            Assert.HasCount(sample.TrackedUnits.Count, back.TrackedUnits);
+            Assert.AreEqual(sample.TrackedUnits[1].Fingerprint, back.TrackedUnits[1].Fingerprint);
         }
 
         [TestMethod]
@@ -492,17 +669,15 @@ namespace LutheRun.ReImport.Tests
                 Assert.IsTrue(loaded.ExtraMetadata.ContainsKey(ImportSnapshot.ExtraMetadataKeyJson));
                 Assert.IsTrue(loaded.ExtraMetadata.ContainsKey(ImportSnapshot.ExtraMetadataKeyBase));
 
-                // decode and compare against the original
+                // decode and compare against the original (the integrity check passes — the units verify)
                 ImportSnapshot back = ImportSnapshotCodec.Decode(loaded.ExtraMetadata);
                 Assert.AreEqual(baseText, back.BaseText);
                 Assert.AreEqual(sample.TargetFile, back.TargetFile);
                 Assert.AreEqual(sample.ImportedAtUtc, back.ImportedAtUtc);
                 Assert.AreEqual(sample.AppVersion, back.AppVersion);
-                Assert.HasCount(sample.Elements.Count, back.Elements);
-                Assert.AreEqual(sample.Elements[0].Id, back.Elements[0].Id);
-                Assert.AreEqual(sample.Elements[0].Fingerprint, back.Elements[0].Fingerprint);
-                Assert.HasCount(sample.Regions.Count, back.Regions);
-                Assert.AreEqual(sample.Regions[0].Id, back.Regions[0].Id);
+                Assert.HasCount(sample.TrackedUnits.Count, back.TrackedUnits);
+                Assert.AreEqual(sample.TrackedUnits[1].Id, back.TrackedUnits[1].Id);
+                Assert.AreEqual(sample.TrackedUnits[1].Fingerprint, back.TrackedUnits[1].Fingerprint);
                 Assert.AreEqual(sample.Options.Sha256, back.Options.Sha256);
             }
             finally
@@ -583,43 +758,6 @@ namespace LutheRun.ReImport.Tests
 
         #region aux files (reimport-multifile.plan.md D4)
 
-        /// <summary>
-        /// BASE-side texts for two aux files — CRLF line endings, quotes and non-ASCII: all must
-        /// survive the base64 round-trip exactly.
-        /// </summary>
-        static Dictionary<string, string> MakeSampleAuxContents()
-        {
-            return new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["LSBImport-Panels.xenon"] = "#define PANEL_A\r\n#var(\"panel.Title\", \"Panels\")\r\n/// user edit: Café ☕",
-                ["LSBImport-Extras.xenon"] = "/// extra panel definitions",
-            };
-        }
-
-        /// <summary>One aux index entry for the given text (plan §6.2 hash rule + the builder's line-count convention).</summary>
-        static SnapshotAuxFile MakeSampleAuxIndex(string name, string text)
-        {
-            int lines = 0;
-            if (!string.IsNullOrEmpty(text))
-            {
-                lines = 1;
-                foreach (char c in text)
-                {
-                    if (c == '\n')
-                    {
-                        lines++;
-                    }
-                }
-            }
-
-            return new SnapshotAuxFile
-            {
-                Name = name,
-                Sha256 = OptionsHasher.Sha256Hex(text ?? ""),
-                LineCount = lines,
-            };
-        }
-
         [TestMethod]
         public void Encode_WithAuxFiles_WritesOneCompanionEntryPerFile()
         {
@@ -651,7 +789,7 @@ namespace LutheRun.ReImport.Tests
             Dictionary<string, string> aux = MakeSampleAuxContents();
             foreach (var kv in aux)
             {
-                sample.AuxFiles.Add(MakeSampleAuxIndex(kv.Key, kv.Value));
+                sample.TrackedUnits.Add(MakeSampleAuxUnit(kv.Key, kv.Value));
             }
 
             Project proj = new Project(false, false);
@@ -668,12 +806,14 @@ namespace LutheRun.ReImport.Tests
                 Assert.AreEqual(kv.Value, back.AuxFileContents[kv.Key], $"{kv.Key}: verbatim round-trip");
             }
 
-            // The index round-trips…
-            CollectionAssert.AreEqual(sample.AuxFiles.Select(a => a.Name).ToList(), back.AuxFiles.Select(a => a.Name).ToList());
-            for (int i = 0; i < sample.AuxFiles.Count; i++)
+            // The index round-trips… the auxfile units keep their whole-file identity.
+            List<TrackedUnit> sampleAux = sample.TrackedUnits.Where(u => u.Kind == TrackedUnit.KindAuxFile).ToList();
+            List<TrackedUnit> backAux = back.TrackedUnits.Where(u => u.Kind == TrackedUnit.KindAuxFile).ToList();
+            CollectionAssert.AreEqual(sampleAux.Select(a => a.File).ToList(), backAux.Select(a => a.File).ToList());
+            for (int i = 0; i < sampleAux.Count; i++)
             {
-                Assert.AreEqual(sample.AuxFiles[i].Sha256, back.AuxFiles[i].Sha256);
-                Assert.AreEqual(sample.AuxFiles[i].LineCount, back.AuxFiles[i].LineCount);
+                Assert.AreEqual(sampleAux[i].Sha256, backAux[i].Sha256);
+                Assert.AreEqual(sampleAux[i].LineCount, backAux[i].LineCount);
             }
 
             // …and the serialized JSON is byte-stable across the round trip.
@@ -681,10 +821,11 @@ namespace LutheRun.ReImport.Tests
         }
 
         [TestMethod]
-        public void Decode_OldV1Snapshot_NoAuxEntries_DecodesEmptySet()
+        public void Decode_V1EraSnapshot_Refused_ByFormatVersionGate()
         {
-            // Phase A acceptance: a v1-era snapshot (no "auxFiles" property, no companion entries)
-            // decodes to an empty aux set without error — additive schema, no version bump.
+            // element-tracking-v2.plan.md Q3: v1 was never released — a v1-era snapshot (no trackedUnits,
+            // formatVersion 1) is refused by the guard, not decoded additively. Dev projects with one
+            // get a fresh import instead of a migration.
             string json = "{\"$schema\":\"lsbimport/1\",\"formatVersion\":1,\"targetFile\":\"LSBImport.xenon\"}";
             var entries = new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -692,11 +833,10 @@ namespace LutheRun.ReImport.Tests
                 [ImportSnapshot.ExtraMetadataKeyBase] = Convert.ToBase64String(Encoding.UTF8.GetBytes("/// base text")),
             };
 
-            ImportSnapshot back = ImportSnapshotCodec.Decode(entries);
+            ImportSnapshotFormatException ex = Assert.Throws<ImportSnapshotFormatException>(
+                () => ImportSnapshotCodec.Decode(entries));
 
-            Assert.IsNotNull(back.AuxFiles, "the aux index must decode to an empty list, not null");
-            Assert.HasCount(0, back.AuxFiles);
-            Assert.HasCount(0, back.AuxFileContents);
+            Assert.Contains("formatVersion", ex.Message);
         }
 
         [TestMethod]
@@ -706,7 +846,7 @@ namespace LutheRun.ReImport.Tests
             // keep-current + note) instead of refusing the whole snapshot — re-import stays available.
             var entries = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                [ImportSnapshot.ExtraMetadataKeyJson] = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"$schema\":\"lsbimport/1\",\"formatVersion\":1}")),
+                [ImportSnapshot.ExtraMetadataKeyJson] = Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"$schema\":\"lsbimport/2\",\"formatVersion\":2}")),
                 [ImportSnapshot.ExtraMetadataKeyBase] = Convert.ToBase64String(Encoding.UTF8.GetBytes("/// base text")),
                 [ImportSnapshot.ExtraMetadataKeyAuxPrefix + "good.xenon"] = Convert.ToBase64String(Encoding.UTF8.GetBytes("panel text")),
                 [ImportSnapshot.ExtraMetadataKeyAuxPrefix + "corrupt.xenon"] = "!!!not-base64!!!",
@@ -751,9 +891,10 @@ namespace LutheRun.ReImport.Tests
         [TestMethod]
         public void Build_WithAuxFileContents_PopulatesSortedIndex()
         {
-            // reimport-multifile.plan.md D4: one index entry per aux file — whole-file identity
-            // (sha256 + line count), sorted by name for deterministic JSON regardless of the caller's
-            // dictionary order. A null text is indexed as the empty string.
+            // reimport-multifile.plan.md D4: one whole-file auxfile unit per aux file — whole-file
+            // identity (sha256 + line count), sorted by name for deterministic JSON regardless of the
+            // caller's dictionary order. A null text is indexed as the empty string. No emission chunks
+            // → no main-target units; the generated text is the (empty) concatenation of zero bodies.
             Dictionary<string, string> aux = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["b-panels.xenon"] = "line1\r\nline2",
@@ -763,7 +904,8 @@ namespace LutheRun.ReImport.Tests
 
             ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
                 new List<ParsedLSBElement>(),
-                MakeSampleBaseText(),
+                Array.Empty<EmissionChunk>(),
+                "",
                 OptionsSnapshot.Capture(new LSBImportOptions()),
                 "service.html",
                 new string('a', 64),
@@ -773,22 +915,24 @@ namespace LutheRun.ReImport.Tests
                 null,
                 aux);
 
-            CollectionAssert.AreEqual(new List<string> { "a-extras.xenon", "b-panels.xenon", "c-empty.xenon" }, snapshot.AuxFiles.Select(a => a.Name).ToList());
-            Assert.AreEqual(OptionsHasher.Sha256Hex("only line"), snapshot.AuxFiles[0].Sha256);
-            Assert.AreEqual(1, snapshot.AuxFiles[0].LineCount);
-            Assert.AreEqual(OptionsHasher.Sha256Hex("line1\r\nline2"), snapshot.AuxFiles[1].Sha256);
-            Assert.AreEqual(2, snapshot.AuxFiles[1].LineCount);
-            Assert.AreEqual(OptionsHasher.Sha256Hex(""), snapshot.AuxFiles[2].Sha256, "a null text is indexed as the empty string");
-            Assert.AreEqual(0, snapshot.AuxFiles[2].LineCount);
+            List<TrackedUnit> auxUnits = snapshot.TrackedUnits.Where(u => u.Kind == TrackedUnit.KindAuxFile).ToList();
+            CollectionAssert.AreEqual(new List<string> { "a-extras.xenon", "b-panels.xenon", "c-empty.xenon" }, auxUnits.Select(a => a.File).ToList());
+            Assert.AreEqual(OptionsHasher.Sha256Hex("only line"), auxUnits[0].Sha256);
+            Assert.AreEqual(1, auxUnits[0].LineCount);
+            Assert.AreEqual(OptionsHasher.Sha256Hex("line1\r\nline2"), auxUnits[1].Sha256);
+            Assert.AreEqual(2, auxUnits[1].LineCount);
+            Assert.AreEqual(OptionsHasher.Sha256Hex(""), auxUnits[2].Sha256, "a null text is indexed as the empty string");
+            Assert.AreEqual(0, auxUnits[2].LineCount);
         }
 
         [TestMethod]
         public void Build_WithoutAuxFileContents_EmptyIndex()
         {
-            // Existing callers (no aux parameter) are unchanged: no index entries.
+            // Existing callers (no aux parameter) are unchanged: no units at all.
             ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
                 new List<ParsedLSBElement>(),
-                MakeSampleBaseText(),
+                Array.Empty<EmissionChunk>(),
+                "",
                 OptionsSnapshot.Capture(new LSBImportOptions()),
                 "service.html",
                 new string('a', 64),
@@ -796,7 +940,7 @@ namespace LutheRun.ReImport.Tests
                 "LSBImport.xenon",
                 "2.1.0.6-Debug");
 
-            Assert.HasCount(0, snapshot.AuxFiles);
+            Assert.HasCount(0, snapshot.TrackedUnits);
         }
 
         #endregion

@@ -23,9 +23,8 @@ namespace LutheRun.ReImport
     /// where <see cref="Canonical"/> is trim, collapse whitespace, lowercase, strip
     /// leading/trailing punctuation, and intraTypeIndex is the 0-based index among same-type
     /// elements in document order. The fingerprint is the element's identity for the three-way
-    /// diff/merge: marker id = first 4 hex (ABNF el-XXXX, plan §6.1), marker src = first 16 hex
-    /// (plan §D1), and the full value is what the snapshot (plan §D3) and the chunk aligner (W3.1)
-    /// key on.
+    /// diff/merge: unit id = first 4 hex (<c>el-XXXX</c>), unit src = first 16 hex, and the full
+    /// value is what the snapshot index (§D3) and the chunk aligner (W3.1) key on.
     ///
     /// Pure and total: no I/O, no DOM access, null-safe on parts — unit-testable in isolation.
     /// </summary>
@@ -75,7 +74,7 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// The marker id for a fingerprint: <c>el-</c> + first 4 hex (ABNF id-value, plan §6.1).
+        /// The unit id for a fingerprint: <c>el-</c> + first 4 hex.
         /// </summary>
         public static string ShortId(string fingerprint)
         {
@@ -83,7 +82,7 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// The marker <c>src</c> attribute: first 16 hex of the fingerprint (plan §D1).
+        /// The unit's <c>src</c>: first 16 hex of the fingerprint.
         /// </summary>
         public static string ShortSrc(string fingerprint)
         {

@@ -43,13 +43,21 @@ namespace LutheRun.ReImport
 
         /// <summary>The underlying pipeline result the diff was computed from (kept for the Apply step, plan §D6).</summary>
         public ReImportResult Result { get; set; }
+
+        /// <summary>
+        /// The re-anchor output this diff was computed from (element-tracking-v2.plan.md §D4) — one
+        /// resolution per tracked unit plus the main file's user-owned runs. Always set by
+        /// <see cref="ThreeWayChunkDiffer"/> (possibly empty). Phase C's merge reads the keep-current
+        /// bodies and user-owned slots from here — no text parsing (v2).
+        /// </summary>
+        public ReanchorResult Reanchor { get; set; }
     }
 
     /// <summary>The diff state and user decisions for one aligned element (or region) — or, from the
     /// aux-file file pass on (reimport-multifile.plan.md D2/D3), one whole aux file.</summary>
     public class ElementDiff
     {
-        /// <summary>The aligned chunk (identity, provenance, marker info).</summary>
+        /// <summary>The aligned chunk (identity, provenance).</summary>
         public ImportChunk Chunk { get; set; }
 
         /// <summary>
@@ -75,6 +83,47 @@ namespace LutheRun.ReImport
 
         /// <summary>THEIRS-side text of this chunk.</summary>
         public string NewText { get; set; } = "";
+
+        // --- Per-side line ranges (element-tracking-v2.plan.md §D4, additive) -------------------
+        // 1-based inclusive in each side's own file; 0/0 when that side is absent. BASE from the
+        // snapshot index / base-chunk geometry, CURRENT from the re-anchor region, NEW from the
+        // chunk-list geometry (§D2). The UI reads spans from these ranges directly — no text search (§D7).
+
+        /// <summary>BASE-side start line in the BASE file; 0 when absent.</summary>
+        public int BaseStartLine { get; set; }
+
+        /// <summary>BASE-side end line in the BASE file; 0 when absent.</summary>
+        public int BaseEndLine { get; set; }
+
+        /// <summary>CURRENT-side start line in the current main file (or aux file); 0 when absent.</summary>
+        public int CurrentStartLine { get; set; }
+
+        /// <summary>CURRENT-side end line in the current main file (or aux file); 0 when absent.</summary>
+        public int CurrentEndLine { get; set; }
+
+        /// <summary>NEW-side start line in the new text (or aux file); 0 when absent.</summary>
+        public int NewStartLine { get; set; }
+
+        /// <summary>NEW-side end line in the new text (or aux file); 0 when absent.</summary>
+        public int NewEndLine { get; set; }
+
+        // --- Re-anchor status flags (element-tracking-v2.plan.md §D4/§D7, additive) ---------
+
+        /// <summary>
+        /// True when this entry's OURS-side resolution was Relocated (§D3 step 3) — the element was
+        /// moved in the user's project. The UI shows a "moved" badge (plan §D4); per §D8 it is never
+        /// auto-adopted or auto-deleted on the relocation guess alone. False for ADDED / USER_OWNED
+        /// entries and aux-file entries (no alignment).
+        /// </summary>
+        public bool Relocated { get; set; }
+
+        /// <summary>
+        /// True when this unit's BASE↔CURRENT mapping ran in degraded positional-alignment mode
+        /// (§D8 — the line-LCS cap was exceeded): keep-current is forced as the default and the UI
+        /// shows a badge plus a report banner. False for ADDED / USER_OWNED entries and aux-file
+        /// entries (no alignment).
+        /// </summary>
+        public bool TrackingDegraded { get; set; }
 
         /// <summary>
         /// The BASE-side element's FULL source markup — the snapshot's

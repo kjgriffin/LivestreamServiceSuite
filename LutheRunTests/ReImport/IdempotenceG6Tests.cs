@@ -22,7 +22,7 @@ namespace LutheRun.ReImport.Tests
     /// <para>
     /// The diff engine (W3) compares BASE (the stored snapshot's text/index) against THEIRS (a fresh
     /// pipeline run). G6 holds at the snapshot level before W3 exists: two runs over the same fixture +
-    /// options produce <i>byte-identical marked text</i> and <i>identical snapshots</i> (timestamp
+    /// options produce <i>byte-identical generated text</i> and <i>identical snapshots</i> (timestamp
     /// pinned), so every chunk will classify <c>UNCHANGED</i> and the options delta is empty.
     /// </para>
     /// <para>
@@ -56,8 +56,6 @@ namespace LutheRun.ReImport.Tests
         static LSBImportOptions BuildPinnedOptions()
         {
             LSBImportOptions options = new LSBImportOptions();
-            options.EmitProvenance = true; // G6 is the provenance-on path: the markers ARE the diff seams
-
             options.UsePIPHymns = false;
             options.ExpandSermonWithAutoShutdown = false;
             options.FlightPlanning = true;
@@ -101,6 +99,7 @@ namespace LutheRun.ReImport.Tests
             string sha = Sha256HexBytes(htmlBytes);
             return ImportSnapshotBuilder.Build(
                 parser.ServiceElements,
+                parser.EmissionChunks,
                 parser.XenonText,
                 options,
                 Path.GetFileName(fixturePath),
@@ -120,6 +119,18 @@ namespace LutheRun.ReImport.Tests
             }
         }
 
+        /// <summary>The element units of a snapshot's unified tracking index.</summary>
+        static List<TrackedUnit> ElementUnits(ImportSnapshot s)
+        {
+            return s.TrackedUnits.Where(u => u.Kind == TrackedUnit.KindElement).ToList();
+        }
+
+        /// <summary>The region units of a snapshot's unified tracking index.</summary>
+        static List<TrackedUnit> RegionUnits(ImportSnapshot s)
+        {
+            return s.TrackedUnits.Where(u => u.Kind == TrackedUnit.KindRegion).ToList();
+        }
+
         /// <summary>
         /// G6 core assertion: two snapshots over the same fixture + options are identical —
         /// zero changed elements, zero changed regions, empty options delta.
@@ -131,12 +142,14 @@ namespace LutheRun.ReImport.Tests
                 $"{fixtureName}: options.sha256 must be identical for the same options");
 
             // elements axis: same count, same order, same per-element identity + base content
-            Assert.HasCount(baseSide.Elements.Count, theirs.Elements,
+            List<TrackedUnit> bElements = ElementUnits(baseSide);
+            List<TrackedUnit> tElements = ElementUnits(theirs);
+            Assert.HasCount(bElements.Count, tElements,
                 $"{fixtureName}: element count must not change on re-import (G6)");
-            for (int i = 0; i < baseSide.Elements.Count; i++)
+            for (int i = 0; i < bElements.Count; i++)
             {
-                SnapshotElement b = baseSide.Elements[i];
-                SnapshotElement t = theirs.Elements[i];
+                TrackedUnit b = bElements[i];
+                TrackedUnit t = tElements[i];
 
                 Assert.AreEqual(b.Id, t.Id, $"{fixtureName}: elements[{i}].id must be identical (G6)");
                 Assert.AreEqual(b.Fingerprint, t.Fingerprint,
@@ -147,18 +160,20 @@ namespace LutheRun.ReImport.Tests
                 Assert.AreEqual(b.AddedByInference, t.AddedByInference, $"{fixtureName}: elements[{i}].addedByInference must be identical (G6)");
                 Assert.AreEqual(string.Join(";", b.Assets), string.Join(";", t.Assets),
                     $"{fixtureName}: elements[{i}].assets must be identical (G6)");
-                Assert.AreEqual(b.BaseChunk.LineCount, t.BaseChunk.LineCount, $"{fixtureName}: elements[{i}].baseChunk.lineCount must be identical (G6)");
-                Assert.AreEqual(b.BaseChunk.Sha256, t.BaseChunk.Sha256,
-                    $"{fixtureName}: elements[{i}].baseChunk.sha256 must be identical — the chunk body did not change (G6)");
+                Assert.AreEqual(b.LineCount, t.LineCount, $"{fixtureName}: elements[{i}].lineCount must be identical (G6)");
+                Assert.AreEqual(b.Sha256, t.Sha256,
+                    $"{fixtureName}: elements[{i}].sha256 must be identical — the chunk body did not change (G6)");
             }
 
             // regions axis: same count, same order, same spans + body hashes
-            Assert.HasCount(baseSide.Regions.Count, theirs.Regions,
+            List<TrackedUnit> bRegions = RegionUnits(baseSide);
+            List<TrackedUnit> tRegions = RegionUnits(theirs);
+            Assert.HasCount(bRegions.Count, tRegions,
                 $"{fixtureName}: region count must not change on re-import (G6)");
-            for (int i = 0; i < baseSide.Regions.Count; i++)
+            for (int i = 0; i < bRegions.Count; i++)
             {
-                SnapshotRegion b = baseSide.Regions[i];
-                SnapshotRegion t = theirs.Regions[i];
+                TrackedUnit b = bRegions[i];
+                TrackedUnit t = tRegions[i];
 
                 Assert.AreEqual(b.Id, t.Id, $"{fixtureName}: regions[{i}].id must be identical (G6)");
                 Assert.AreEqual(b.StartLine, t.StartLine, $"{fixtureName}: regions[{i}].startLine must be identical (G6)");
@@ -227,6 +242,49 @@ namespace LutheRun.ReImport.Tests
                 $"{fixtureName}: the stored snapshot and the re-import snapshot must serialize identically (G6)");
         }
 
+        [TestMethod]
+        [DataRow("fixture1-full-service.html")]
+        [DataRow("fixture2-variant-service.html")]
+        [DataRow("fixture3-minimal-service.html")]
+        public async Task G6_V2Path_AllDefaultsMergeOfUnchangedProject_IsByteIdenticalToCurrent(string fixtureName)
+        {
+            // element-tracking-v2.plan.md §D5 idempotence argument through the v2 path: for an unchanged
+            // project every unit resolves exact, there are no user-owned runs (every line is covered by a
+            // unit body), and NEW document order == BASE order — so the all-default merge emits each
+            // CURRENT-region slice verbatim in file order: byte-identical to CURRENT. This replaces the
+            // old marker-based G6 suite (the merge no longer parses or re-wraps anything).
+            string fixturePath = FixturePath(fixtureName);
+            (LSBParser parser, string text, OptionsSnapshot options) = await RunPipeline(fixtureName);
+            ImportSnapshot snapshot = BuildSnapshot(parser, fixturePath, options);
+            // The codec pairs BaseText from its companion entry on read (plan §D3) — mirror that pairing here.
+            snapshot.BaseText = text;
+
+            // The run the production wiring hands the differ: BASE from the stored snapshot's units, NEW
+            // from this run's emission chunks — both sides identical for an unchanged project.
+            var run = new ReImportResult
+            {
+                BaseText = text,
+                CurrentText = text, // the live project file is exactly the generated text (unchanged)
+                NewText = text,
+                BaseElements = PipelineRunner.BaseChunksFromSnapshot(snapshot),
+                NewElements = PipelineRunner.NewChunksFromEmission(parser.EmissionChunks),
+            };
+
+            ReImportDiffReport report = ThreeWayChunkDiffer.Diff(run, snapshot);
+
+            // The differ sees an unchanged project: every tracked entry UNCHANGED, zero user-owned runs.
+            Assert.IsTrue(report.Elements.All(e => e != null && e.Classification == ChunkClassification.UNCHANGED),
+                $"{fixtureName}: every entry must be UNCHANGED (G6 v2 path). Got: " +
+                string.Join(" ; ", report.Elements.Where(e => e != null).Select(e => (e.Chunk?.Id ?? "?") + "=" + e.Classification)));
+            Assert.AreEqual(0, report.UserOwnedCount, $"{fixtureName}: an unchanged project has no user-owned runs");
+
+            MergeResult m = MergeRunner.Merge(report);
+            Assert.IsTrue(m.Succeeded, string.Join("; ", m.Errors));
+            Assert.AreEqual(text, m.MergedText,
+                $"{fixtureName}: the all-default merge of an unchanged project must be byte-identical to CURRENT (G6)");
+            Assert.HasCount(0, m.Warnings, $"{fixtureName}: the identity merge must not degrade anything");
+        }
+
         #endregion
 
         #region Phase 1 exit gate — import → save → load → snapshot intact; re-run → fingerprints 100% match
@@ -245,7 +303,7 @@ namespace LutheRun.ReImport.Tests
                 // 1. import
                 (LSBParser parser1, _, OptionsSnapshot options1) = await RunPipeline(fixtureName);
                 ImportSnapshot firstImport = BuildSnapshot(parser1, fixturePath, options1);
-                Assert.IsNotEmpty(firstImport.Elements, "test setup: the fixture must produce elements");
+                Assert.IsNotEmpty(ElementUnits(firstImport), "test setup: the fixture must produce elements");
 
                 // 2. save (Mechanism A: the snapshot goes into ExtraMetadata; the base text alongside)
                 Project proj = new Project(false, false);
@@ -274,11 +332,11 @@ namespace LutheRun.ReImport.Tests
 
                 // fingerprint matches 100%: every reloaded element carries a full 40-hex §D2 fingerprint,
                 // and the multiset of fingerprints equals the re-import's (nothing unjoined, nothing shifted)
-                Assert.IsTrue(reloaded.Elements.All(e => e.Fingerprint != null && e.Fingerprint.Length == 40),
+                Assert.IsTrue(ElementUnits(reloaded).All(e => e.Fingerprint != null && e.Fingerprint.Length == 40),
                     "every reloaded element must carry a full 40-hex fingerprint (exit gate: fingerprints 100%)");
                 Assert.AreEqual(
-                    string.Join(";", reloaded.Elements.Select(e => e.Fingerprint).OrderBy(f => f, StringComparer.Ordinal)),
-                    string.Join(";", reimport.Elements.Select(e => e.Fingerprint).OrderBy(f => f, StringComparer.Ordinal)),
+                    string.Join(";", ElementUnits(reloaded).Select(e => e.Fingerprint).OrderBy(f => f, StringComparer.Ordinal)),
+                    string.Join(";", ElementUnits(reimport).Select(e => e.Fingerprint).OrderBy(f => f, StringComparer.Ordinal)),
                     "the reloaded fingerprints must match the re-import's fingerprints 100% (exit gate)");
 
                 // and the whole diff is empty, as G6 requires

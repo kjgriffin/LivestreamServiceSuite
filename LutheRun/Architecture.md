@@ -669,66 +669,63 @@ The `OutOfBandInfo` dictionary on `ParsedLSBElement` allows passing arbitrary me
 
 ## Re-Import (Iterative Re-Import)
 
-> **Status (2026-11-05):** Design approved — see `feature-implementation-plan.md` (repo root) for the full normative spec. Phase 0 complete: marker inertness proven (W0.1), core type skeleton compiled (W0.2), marker form finalized against `MANUAL_UPDATE` tooling (W0.3).
+> **Status (2026-12-02):** The v1 marker-based design (`feature-implementation-plan.md`, repo root) was implemented, then superseded by `element-tracking-v2.plan.md` — now the normative spec. v2 Phases A–E are complete: schema-2 snapshot with a unified `trackedUnits[]` index, unmarked pipeline output (G1), re-anchor-based three-way differ, marker-free merge runner, and UI badges/banner. See `v2.quick.md` for phase status and gates.
 
-LutheRun produces the base artifacts for iterative re-importing an LSB worship service: the provenance markers emitted into the Xenon text (Phase 1) and the UI-free re-import engine types in `LutheRun\ReImport\` (Phases 2–3). SlideCreater hosts the WPF UI and the project write path (Phase 4) — see `SlideCreater/Architecture.md`.
+LutheRun produces the base artifacts for iterative re-importing an LSB worship service: the unmarked Xenon text plus its out-of-band tracking index (the schema-2 snapshot in `xtra/lsbimport.json`) and the UI-free re-import engine types in `LutheRun\ReImport\`. SlideCreater hosts the WPF UI and the project write path — see `SlideCreater/Architecture.md`.
 
-### Provenance Markers (design D1; normative grammar in plan §6.1)
+### Element Tracking (v2; supersedes design D1 / plan §6.1)
 
-Every generated element chunk is wrapped in a start/end marker pair:
+> The v1 provenance-marker design (`/// @lsb-import` comment pairs in the Xenon text — grammar in `feature-implementation-plan.md` §D1/§6.1, both marked superseded there) was replaced before it could matter to users: v2 emits **no in-source markers** (G1 — default output is byte-identical to the legacy goldens), and `XenonMarkerWriter`/`XenonMarkerParser` plus their tests were deleted in element-tracking-v2 Phase E. The W0.1 marker-inertness spike was retired with them.
 
-```xenon
-/// @lsb-import v1 id="el-0007" type="LSBElementHymn" block="HYMN" order="12" inf="false" src="a1b2c3d4e5f60718" gen="HymnParser; (E) => E has <Caption>"
-image "Hymn_491_O Lord_0_7"
-#caption ...
-/// @lsb-import /v1 id="el-0007"
-```
+Chunk boundaries now come from out-of-band tracking:
 
-Rules:
+- **BASE side** — the snapshot's unified `trackedUnits[]` index (`element | region | auxfile`) over the verbatim base text (`xtra/lsbimport-base.xenon`).
+- **NEW side** — the run's ordered emission chunks (`LSBParser.EmissionChunks`); their bodies concatenate verbatim into the generated text.
+- **CURRENT side** — `ElementTracker.Reanchor` resolves every tracked unit against the live project files (fingerprint/src match, then positional fallback). Relocated or tracking-degraded units are never auto-adopted (§D8 rails force KeepCurrent).
 
-- **Grammar (strict, machine-checked)**: start marker = `/// @lsb-import v1` + space-separated `key="value"` pairs; end marker = `/// @lsb-import /v1 id="…"` (id only). Start-marker keys: `id` (required), `type`, `block`, `order`, `inf` (inferred), `src` (first 16 hex chars of the source-HTML fingerprint), `gen` (Generator string, sanitized; >120 chars truncated to a hash — the full string lives in the snapshot).
-- **Value sanitization**: no quotes, no newlines, and **no `/*` or `*/`** in any value. `StripComments` (`Xenon/Compiler/Lexer.cs:185–266`) processes block comments *before* single-line comments, so a stray `/*` or `*/` inside a marker value would open/terminate a block comment and swallow real code that follows.
-- **Coexistence with `MANUAL_UPDATE`**: existing tooling emits `/// </MANUAL_UPDATE name='…'>` single-line comments, detected by the regex in `XMLErrorGenerator.cs:18`. The `@lsb-import` prefix is token-disjoint from that regex — W0.1 verified that MANUAL_UPDATE lines are still detected identically with or without markers.
-- **Inertness (proven, W0.1)**: `LutheRunTests\ReImport\LSBImportMarkerInertnessTests.cs` proves plain vs. marker-wrapped sources compile to identical results (same success, same slide count, same `Slide.Hash()` multiset, same (ErrorName, Level) diagnostic multiset).
-- **Source of truth**: markers define chunk boundaries in the live text; the JSON snapshot is only an *index*. If a user deletes or edits markers, the parser degrades gracefully — unmarked text becomes a single user-owned region (`sys:user`) and is never auto-replaced.
-- **Versioning**: `v1` lets future parsers recognize unknown versions and skip them rather than corrupt.
-- **System regions**: non-element regions (header comment, seasonal `#var` macros, `#scope` open/close, `>>pilot{…}` flight-plan block, `MANUAL_UPDATE` boilerplate) get system IDs `sys:header`, `sys:seasonal`, `sys:pilot`, `sys:scope-open`, `sys:scope-close`, `sys:boilerplate:n` and are diffed like chunks (a user-edited system region is a flagged conflict).
+System regions keep their `sys:*` ids; user-owned text is whatever falls outside the tracked ranges — preserved verbatim by the merge runner.
 
 ### Element Identity (design D2)
 
 Element identity across runs is a **deterministic fingerprint**: `sha1(type.SimpleName | canonical(caption) | canonical(subcaption) | canonical(referenceOrTitle) | intraTypeIndex)` — not the unstable per-run `ElementOrder` (sequence number) or `Ancestory` (per-run Guid). The differ aligns BASE ↔ THEIRS elements by exact fingerprint match, falling back to LCS sequence alignment with a similarity ≥ 0.7 tie-break (flagged `identityGuess`). Unmatched on either side → `ADDED` (only in THEIRS) or `REMOVED` (only in BASE).
 
-### Re-Import Engine Types (W0.2 skeleton, `LutheRun\ReImport\`)
+### Re-Import Engine Types (`LutheRun\ReImport\`)
 
 UI-free core (classic classes, tested in `LutheRunTests`):
 
 | Type | Role |
 |---|---|
 | `ChunkClassification` | 7-way chunk classification: `UNCHANGED`, `GENERATED_UPDATED`, `USER_EDITED`, `CONFLICT`, `ADDED`, `REMOVED`, `USER_OWNED` |
-| `ImportChunk` | A text chunk with marker/identity/diff fields (extends the `XenonChunkMappedToSource` shape) |
-| `ImportSnapshot` | The `xtra/lsbimport.json` document (elements, regions, options, source HTML); `FormatVersion` (const `CurrentFormatVersion` = 1) |
+| `ImportChunk` | A text chunk with unit-identity/diff fields (extends the `XenonChunkMappedToSource` shape) |
+| `ImportSnapshot` / `TrackedUnit` | The schema-2 `xtra/lsbimport.json` document — unified `trackedUnits[]` index (`element`/`region`/`auxfile`) + options + source HTML; `$schema lsbimport/2`, `CurrentFormatVersion = 2`; formatVersion-1 snapshots are refused by the codec |
 | `OptionsSnapshot` / `OptionsDelta` | Immutable `[BoolSetting]` options capture + delta |
+| `ElementFingerprinter` | Deterministic cross-run element identity (§D2) — unit id = first 4 hex, src = first 16 hex of the sha1 fingerprint |
+| `ChunkAligner` / `ThreeWayChunkDiffer` | BASE↔THEIRS alignment + three-way classification; every entry carries per-side line ranges (no text parsing) |
+| `ElementTracker` / `LineMapping` | CURRENT-side re-anchor: unit resolutions + user-owned runs against the live project files |
+| `MergeRunner` / `PostMergeSnapshot` | Marker-free merge (verbatim bodies, slot-anchored user splicing) + post-merge schema-2 snapshot write |
 | `ReImportResult` / `StagedAsset` | Engine outcome + in-memory staged asset payloads |
-| `ReImportDiffReport` | User-facing diff report (element diffs, chunk decisions, hunks, asset deltas) |
+| `ReImportDiffReport` | User-facing diff report (element diffs with per-side line ranges, decisions, hunks, asset deltas) |
 
 ### Snapshot Storage — Mechanism A (design D3)
 
 The import snapshot lives **inside the `.trusty.zip`** as reserved `xtra/*` entries, carried by `Project.ExtraMetadata` (`Dictionary<string,string>`, base64 values) that `TrustySave` round-trips explicitly:
 
-- `xtra/lsbimport.json` — element/region/options index (schema v1, plan §6)
+- `xtra/lsbimport.json` — unified tracking index + options + source HTML (schema v2, `$schema lsbimport/2`)
 - `xtra/lsbimport-base.xenon` — verbatim base Xenon text for the 3-way merge
+- `xtra/lsbimport-aux/<name>` — verbatim aux-file texts (multi-file projects)
 
 The round-trip is required: `SaveTrustily` (`TrustySave.cs:454–455`) creates a **fresh archive** (`FileMode.Create`) and would otherwise silently drop in-zip entries on every save; the load side is safe on all builds (unknown zip entries are ignored). Old builds that save simply lose the snapshot — re-import degrades to *blocked* (no snapshot), never corrupts.
 
 ### Phase Map
 
-| Phase | LutheRun scope | Status |
+| Phase | Scope | Status |
 |---|---|---|
-| 0 | Inertness spike (W0.1 ✅), type skeleton (W0.2 ✅), marker form + docs (W0.3 ✅) | **Done 2026-11-05** |
-| 1 | `XenonMarkerWriter` (hook in `XenonGenerator.CompileToXenonMappedToSource`, `EmitProvenance` flag), `XenonMarkerParser`, HTML fixtures | Planned |
-| 2 | `ElementFingerprinter`, `OptionsHasher`, snapshot writer/reader (mechanism A), import wiring | Planned |
-| 3 | `ChunkAligner`, `ThreeWayChunkDiffer`, `AssetDeltaResolver`, report assembly + engine test suite | Planned |
-| 4 | (SlideCreater) merge runner, project write path, backup/restore, compile gate, WPF UI | Planned |
+| v1 Phases 0–4 (`feature-implementation-plan.md`) | Marker-based re-import: inertness spike, engine types, differ/merge/UI per the marker design | **Done** — then superseded; markers deleted in element-tracking-v2 Phase E |
+| v2 A (`element-tracking-v2.plan.md`) | Schema-2 snapshot: unified `trackedUnits[]`, codec, formatVersion guard | **Done** |
+| v2 B | Re-anchor differ: fate semantics, classification matrix, §D8 rails | **Done** |
+| v2 C | Marker-free merge runner + post-merge index | **Done** |
+| v2 D | UI span location from report ranges; Relocated/TrackingDegraded badges + banner | **Done** |
+| v2 E | Deletions (`XenonMarkerWriter`/`Parser`, marker tests) + docs supersession | **Done 2026-12-02** |
 
 ---
 
@@ -750,7 +747,7 @@ The round-trip is required: `SaveTrustily` (`TrustySave.cs:454–455`) creates a
 | **Camera Tracking** | `LutheRun/Pilot/CameraUsage.cs`, `LutheRun/Pilot/CamsUseTracker.cs` |
 | **Configuration** | `LutheRun/Parsers/LSBImportOptions.cs` |
 | **Re-Import Engine** | `LutheRun/ReImport/*.cs` |
-| **Re-Import Tests** | `LutheRunTests/ReImport/LSBImportMarkerInertnessTests.cs` |
+| **Re-Import Tests** | `LutheRunTests/ReImport/*.cs` |
 
 ---
 

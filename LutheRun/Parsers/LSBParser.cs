@@ -38,6 +38,16 @@ namespace LutheRun.Parsers
         public IElement HTMLHead { get; private set; }
 
         public string XenonText { get; private set; }
+
+        /// <summary>
+        /// The ordered emission chunks of the last <see cref="CompileToXenon"/> — a read-only
+        /// projection of the generator's chunk list (element-tracking-v2.plan.md §D1). The import
+        /// snapshot's trackedUnits index and the re-import pipeline's NEW-side chunk list are both
+        /// derived from this; <see cref="XenonText"/> is their verbatim concatenation. Empty until
+        /// <c>CompileToXenon</c> has run.
+        /// </summary>
+        public IReadOnlyList<EmissionChunk> EmissionChunks { get; private set; } = new List<EmissionChunk>();
+
         public Dictionary<string, string> ExtraFileContents { get; private set; } = new Dictionary<string, string>();
 
         private string ServiceFileName;
@@ -52,6 +62,7 @@ namespace LutheRun.Parsers
         {
             stringBuilder.Clear();
             ServiceElements.Clear();
+            EmissionChunks = new List<EmissionChunk>();
         }
 
         public void Serviceify(LSBImportOptions options)
@@ -645,7 +656,15 @@ namespace LutheRun.Parsers
         public void CompileToXenon()
         {
             ExtraFileContents.Clear();
-            XenonText = XenonGenerator.CompileToXenon(ServiceFileName, LSBImportOptions, ServiceElements, ExtraFileContents);
+            EmissionChunks = XenonGenerator.CompileToXenonWithChunks(ServiceFileName, LSBImportOptions, ServiceElements, ExtraFileContents);
+            StringBuilder sb = new StringBuilder();
+            foreach (EmissionChunk chunk in EmissionChunks)
+            {
+                // The emitted text is the verbatim concatenation of the emission chunks' bodies — no
+                // in-source tracking markers (element-tracking-v2.plan.md §D1/G1).
+                sb.Append(chunk.Content);
+            }
+            XenonText = sb.ToString();
         }
 
         public Task LoadWebAssets(Action<Bitmap, string, string, string> addImageAsAsset)

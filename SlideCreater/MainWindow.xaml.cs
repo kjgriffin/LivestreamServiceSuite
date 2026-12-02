@@ -1450,9 +1450,11 @@ namespace SlideCreater
                 }
 
                 // Multi-file (reimport-multifile.plan.md D4): record the aux files' BASE texts —
-                // one index entry per file plus a verbatim companion entry each.
+                // one index entry per file plus a verbatim companion entry each. The emission chunk
+                // list is the source of truth for the tracked-unit geometry (element-tracking-v2.plan.md §D1).
                 ImportSnapshot snapshot = ImportSnapshotBuilder.Build(
                     parser.ServiceElements,
+                    parser.EmissionChunks,
                     parser.XenonText,
                     OptionsSnapshot.Capture(options),
                     Path.GetFileName(sourceHtmlPath),

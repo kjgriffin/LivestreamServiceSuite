@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 
+using LutheRun.Parsers;
+
 namespace LutheRun.ReImport
 {
     /// <summary>
@@ -36,10 +38,23 @@ namespace LutheRun.ReImport
     /// <see cref="ReasonNoSourceChange"/>.
     /// </para>
     /// <para>
-    /// Report entry order: THEIRS document order for the marked entries (paired + ADDED
-    /// interleaved, then REMOVED in BASE order), then USER_OWNED entries in OURS document order.
-    /// The merge runner (W4.1) re-derives user-owned placement from the parser spans (plan
-    /// §D6.1); the report order is display order.
+    /// OURS-side sourcing (element-tracking-v2.plan.md §D4): no text parsing at all — the
+    /// re-anchor engine (<see cref="ElementTracker.Reanchor"/>) resolves every tracked unit of the
+    /// snapshot against the live project files, and a chunk's CURRENT body is its resolution's
+    /// verbatim current-region slice (found by BASE id first, then THEIRS id; a found-but-absent
+    /// resolution means "no OURS copy" — deleted-chunk rules). USER_OWNED entries come from the
+    /// re-anchor's user-owned runs. Relocated and tracking-degraded units are never auto-adopted on
+    /// the guess: their default decision is forced to KeepCurrent whenever it would adopt new or
+    /// delete (§D8). Every entry carries per-side line ranges (BASE from the index, CURRENT from the
+    /// re-anchor region, NEW from the chunk-list geometry) — additive <see cref="ElementDiff"/>
+    /// fields the UI reads directly for span work (§D7). The re-anchor output itself is kept on
+    /// the report (<see cref="ReImportDiffReport.Reanchor"/>) as Phase C's merge input.
+    /// </para>
+    /// <para>
+    /// Report entry order: THEIRS document order for the tracked entries (paired + ADDED
+    /// interleaved, then REMOVED in BASE order), then USER_OWNED entries in CURRENT document order.
+    /// The merge runner (Phase C, element-tracking-v2.plan.md §D5) splices user-owned text using
+    /// the report's CURRENT-side ranges — no text parsing; the report order is display order.
     /// </para>
     /// <para>
     /// Aux-file file pass (reimport-multifile.plan.md D2/D3): after the element pass, one synthetic
@@ -115,14 +130,37 @@ namespace LutheRun.ReImport
             report.OptionsChangedCount = optionsDelta.ChangedCount;
             bool optionsChanged = optionsDelta.HasChanges;
 
-            // --- OURS side: current project text, parsed for marked chunks + user-owned spans ---
-            XenonMarkerParseResult ours = XenonMarkerParser.Parse(r.CurrentText ?? "");
-            var oursById = new Dictionary<string, ImportChunk>(StringComparer.Ordinal);
-            foreach (ImportChunk chunk in ours.Chunks)
+            // --- OURS side: re-anchor the snapshot's tracked units against the live project files
+            //     (element-tracking-v2.plan.md §D3/§D4) — no text parsing (v2). The file maps are
+            //     keyed by file name: the main key is the snapshot's TargetFile (may be ""), aux names
+            //     non-empty, so there is no collision. ---
+            string mainKey = snapshot?.TargetFile ?? "";
+            var baseFiles = new Dictionary<string, string>(StringComparer.Ordinal);
+            baseFiles[mainKey] = snapshot?.BaseText ?? "";
+            if (snapshot != null)
             {
-                if (chunk != null && !string.IsNullOrEmpty(chunk.Id) && !oursById.ContainsKey(chunk.Id))
+                foreach (KeyValuePair<string, string> kv in snapshot.AuxFileContents ?? new Dictionary<string, string>(StringComparer.Ordinal))
                 {
-                    oursById[chunk.Id] = chunk;
+                    baseFiles[kv.Key] = kv.Value;
+                }
+            }
+
+            var currentFiles = new Dictionary<string, string>(StringComparer.Ordinal);
+            currentFiles[mainKey] = r.CurrentText ?? "";
+            foreach (KeyValuePair<string, string> kv in r.CurrentAuxFiles ?? new Dictionary<string, string>(StringComparer.Ordinal))
+            {
+                currentFiles[kv.Key] = kv.Value;
+            }
+
+            ReanchorResult reanchor = ElementTracker.Reanchor(mainKey, snapshot?.TrackedUnits, baseFiles, currentFiles);
+            report.Reanchor = reanchor;
+
+            var resById = new Dictionary<string, UnitResolution>(StringComparer.Ordinal);
+            foreach (UnitResolution res in reanchor.Units)
+            {
+                if (res != null && !string.IsNullOrEmpty(res.Id) && !resById.ContainsKey(res.Id))
+                {
+                    resById[res.Id] = res;
                 }
             }
 
@@ -137,27 +175,28 @@ namespace LutheRun.ReImport
                 }
             }
 
-            // --- snapshot element index (G4 preview lookup, by id and by fingerprint src) ---
-            var snapshotElById = new Dictionary<string, SnapshotElement>(StringComparer.Ordinal);
-            var snapshotElBySrc = new Dictionary<string, SnapshotElement>(StringComparer.OrdinalIgnoreCase);
+            // --- snapshot element-unit index (G4 preview lookup, by id and by fingerprint src) —
+            //     only the v2 element units carry stored source markup (element-tracking-v2.plan.md §D1). ---
+            var snapshotElById = new Dictionary<string, TrackedUnit>(StringComparer.Ordinal);
+            var snapshotElBySrc = new Dictionary<string, TrackedUnit>(StringComparer.OrdinalIgnoreCase);
             if (snapshot != null)
             {
-                foreach (SnapshotElement se in snapshot.Elements)
+                foreach (TrackedUnit unit in snapshot.TrackedUnits ?? new List<TrackedUnit>())
                 {
-                    if (se == null)
+                    if (unit == null || unit.Kind != TrackedUnit.KindElement)
                     {
-                        continue;
+                        continue; // region / auxfile units carry no element-only data
                     }
 
-                    if (!string.IsNullOrEmpty(se.Id) && !snapshotElById.ContainsKey(se.Id))
+                    if (!string.IsNullOrEmpty(unit.Id) && !snapshotElById.ContainsKey(unit.Id))
                     {
-                        snapshotElById[se.Id] = se;
+                        snapshotElById[unit.Id] = unit;
                     }
 
-                    string src = SrcPrefix(se.Fingerprint);
+                    string src = SrcPrefix(unit.Fingerprint);
                     if (src.Length > 0 && !snapshotElBySrc.ContainsKey(src))
                     {
-                        snapshotElBySrc[src] = se;
+                        snapshotElBySrc[src] = unit;
                     }
                 }
             }
@@ -174,7 +213,7 @@ namespace LutheRun.ReImport
 
                 if (pairByTheirs.TryGetValue(t, out AlignedChunkPair pair))
                 {
-                    entries.Add(MakePairEntry(pair, oursById, snapshotElById, snapshotElBySrc, optionsChanged));
+                    entries.Add(MakePairEntry(pair, resById, snapshotElById, snapshotElBySrc, optionsChanged));
                 }
                 else
                 {
@@ -189,13 +228,13 @@ namespace LutheRun.ReImport
                     continue;
                 }
 
-                entries.Add(MakeRemovedEntry(b, oursById, snapshotElById, snapshotElBySrc, optionsChanged));
+                entries.Add(MakeRemovedEntry(b, resById, snapshotElById, snapshotElBySrc, optionsChanged));
             }
 
-            // --- USER_OWNED entries (unmarked OURS spans, OURS document order) ---
-            foreach (ParsedSpan span in ours.Spans)
+            // --- USER_OWNED entries (re-anchor user-owned runs, CURRENT document order — §D3 step 2 / §D4) ---
+            foreach (UserOwnedRun run in reanchor.UserOwnedRuns)
             {
-                if (span == null || span.Marked)
+                if (run == null)
                 {
                     continue;
                 }
@@ -204,21 +243,23 @@ namespace LutheRun.ReImport
                 {
                     Marked = false,
                     Classification = ChunkClassification.USER_OWNED,
-                    XenonCode = span.Text ?? "",
-                    LineStart = span.StartLine,
-                    LineEnd = span.EndLine,
+                    XenonCode = run.Text ?? "",
+                    LineStart = run.StartLine,
+                    LineEnd = run.EndLine,
                 };
 
                 // Spec §3.5: USER_OWNED → Diff("", oo, "") → every row AddedCurrent.
-                List<ThreeWayLineRow> ownedLines = ThreeWayLineDiff.Diff("", span.Text ?? "", "");
+                List<ThreeWayLineRow> ownedLines = ThreeWayLineDiff.Diff("", run.Text ?? "", "");
 
                 entries.Add(new ElementDiff
                 {
                     Chunk = owned,
                     Classification = ChunkClassification.USER_OWNED,
                     BaseText = "",
-                    CurrentText = span.Text ?? "",
+                    CurrentText = run.Text ?? "",
                     NewText = "",
+                    CurrentStartLine = run.StartLine,
+                    CurrentEndLine = run.EndLine,
                     ThreeWayLines = ownedLines,
                     ThreeWayHunks = ThreeWayLineDiff.GroupHunks(ownedLines),
                     Decision = ChunkDecision.Default,
@@ -229,10 +270,10 @@ namespace LutheRun.ReImport
             //     name-sorted after the element + USER_OWNED entries. Main-file entries carry the target
             //     file name so the UI can group; aux entries carry their own names (D5). When no aux files
             //     exist anywhere this adds nothing — the single-file report shape is unchanged. ---
-            string mainFile = snapshot?.TargetFile ?? "";
+            // Main-file entries carry the target file name (mainKey — the snapshot's TargetFile).
             foreach (ElementDiff e in entries)
             {
-                e.FileName = mainFile;
+                e.FileName = mainKey;
             }
 
             AddAuxFileEntries(r, snapshot, entries, optionsChanged);
@@ -270,6 +311,12 @@ namespace LutheRun.ReImport
         /// <c>Filter.*</c> changes are known to add/remove elements (plan §10.3 pre-warn uses
         /// the in-memory <see cref="OptionsHasher.Diff"/> shape, which the UI can compute with
         /// full option data before the run). Nulls are treated as empty.
+        /// <para>
+        /// Stale-key rule (element-tracking-v2.plan.md §D6): a snapshot setting key that no longer
+        /// exists on the current <see cref="LSBImportOptions"/> type is ignored — treated as
+        /// unchanged. The current names are reflected off the live type, so this stays correct as
+        /// settings come and go (e.g. <c>EmitProvenance</c>, removed with v2).
+        /// </para>
         /// </summary>
         public static OptionsDelta ComputeOptionsDelta(SnapshotOptions baseOptions, OptionsSnapshot newOptions)
         {
@@ -279,6 +326,14 @@ namespace LutheRun.ReImport
 
             Dictionary<string, bool> bSettings = b.Settings ?? new Dictionary<string, bool>();
             Dictionary<string, bool> cSettings = c.Settings ?? new Dictionary<string, bool>();
+
+            // Stale-key rule (element-tracking-v2.plan.md §D6): the current setting names, reflected
+            // off the live type — a snapshot key not in this set no longer exists and is ignored.
+            var currentSettingNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string name in OptionsHasher.CaptureBoolSettings(typeof(LSBImportOptions), new LSBImportOptions()).Keys)
+            {
+                currentSettingNames.Add(name);
+            }
 
             var keys = new SortedSet<string>(StringComparer.Ordinal);
             foreach (string key in bSettings.Keys)
@@ -299,6 +354,11 @@ namespace LutheRun.ReImport
                 if (bHas && cHas && bValue == cValue)
                 {
                     continue;
+                }
+
+                if (!currentSettingNames.Contains(key))
+                {
+                    continue; // stale key — the setting no longer exists on the current type (§D6)
                 }
 
                 anySettingChange = true;
@@ -330,28 +390,48 @@ namespace LutheRun.ReImport
             return delta;
         }
 
+        /// <summary>
+        /// Normalizes a chunk body for the three-way matrix: strips trailing line terminators. All
+        /// three sides are exact verbatim slices (element-tracking-v2.plan.md §D1/§D4 — BASE from the
+        /// snapshot index, OURS from the re-anchor's current region, NEW from the emission list), and
+        /// a slice includes its final line's terminator when present. Comparing normalized bodies keeps
+        /// the classification matrix exact across that asymmetry: equal sides stay equal under this
+        /// normalization even when one side's final line lacks its terminator (a body at EOF). Never throws.
+        /// </summary>
+        static string NormalizeBody(string body)
+        {
+            return (body ?? "").TrimEnd('\r', '\n');
+        }
+
         static ElementDiff MakePairEntry(
             AlignedChunkPair pair,
-            Dictionary<string, ImportChunk> oursById,
-            Dictionary<string, SnapshotElement> snapshotElById,
-            Dictionary<string, SnapshotElement> snapshotElBySrc,
+            Dictionary<string, UnitResolution> resById,
+            Dictionary<string, TrackedUnit> snapshotElById,
+            Dictionary<string, TrackedUnit> snapshotElBySrc,
             bool optionsChanged)
         {
             ImportChunk b = pair.Base;
             ImportChunk t = pair.Theirs;
-            string bo = b?.XenonCode ?? "";
-            string to = t?.XenonCode ?? "";
+            string bo = NormalizeBody(b?.XenonCode);
+            string to = NormalizeBody(t?.XenonCode);
 
-            bool hasOurs = TryGetOurs(oursById, b?.Id, t?.Id, out ImportChunk o);
-            string oo = hasOurs ? o.XenonCode ?? "" : null;
+            // OURS side from the re-anchor resolution (element-tracking-v2.plan.md §D4): BASE id first —
+            // the snapshot was written under the BASE text's ids, so it still resolves when the
+            // fingerprint changed between runs — then the THEIRS id. A found-but-absent resolution is
+            // "no OURS copy" (the user deleted the chunk) → deleted-chunk rules.
+            UnitResolution res;
+            bool found = TryGetOurs(resById, b?.Id, t?.Id, out res);
+            bool hasOurs = found && res.Status != UnitStatus.Absent;
+            string oo = hasOurs ? NormalizeBody(res.Body) : null;
 
             // The element's snapshot entry, resolved against the BASE chunk — this is what finds
             // it on a fingerprint change (a hymn number change): the BASE chunk still carries
             // the fingerprint the snapshot was written under, while the entry's own chunk (the
             // THEIRS copy) does not.
-            SnapshotElement baseSe = LookupSnapshotElement(b, snapshotElById, snapshotElBySrc);
+            TrackedUnit baseSe = LookupSnapshotElement(b, snapshotElById, snapshotElBySrc);
 
-            // Plan §D5 over (B, O, T); O absent = the user deleted the chunk (class doc).
+            // Plan §D5 over (B, O, T); O absent = the user deleted the chunk (class doc). Relocated
+            // units classify by text exactly like any other (§D4) — a pure move with T==B is UNCHANGED.
             ChunkClassification cls;
             if (hasOurs)
             {
@@ -379,12 +459,16 @@ namespace LutheRun.ReImport
                 decision = ChunkDecision.KeepCurrent; // never auto-merge malformed (plan §6.1 / §7 R2)
             }
 
+            // §D8 safety rail: a relocated or tracking-degraded unit is never auto-adopted on the guess —
+            // force KeepCurrent whenever the default would adopt new or delete (UNCHANGED/USER_OWNED keep Default).
+            if (found && (res.Status == UnitStatus.Relocated || res.TrackingDegraded)
+                && decision != ChunkDecision.Default && decision != ChunkDecision.KeepCurrent)
+            {
+                decision = ChunkDecision.KeepCurrent;
+            }
+
             b.Classification = cls;
             t.Classification = cls;
-            if (hasOurs)
-            {
-                o.Classification = cls;
-            }
 
             // Spec §3.5: the three-way rows are filled for EVERY pair entry (not just
             // CONFLICT/GENERATED_UPDATED) — the display needs USER_EDITED / REMOVED-style rows too.
@@ -398,6 +482,17 @@ namespace LutheRun.ReImport
                 BaseText = bo,
                 CurrentText = hasOurs ? oo : "",
                 NewText = to,
+                // Per-side line ranges (§D4): BASE from the base-chunk geometry (the unit's index range),
+                // CURRENT from the re-anchor region, NEW from the chunk-list geometry.
+                BaseStartLine = b?.LineStart ?? 0,
+                BaseEndLine = b?.LineEnd ?? 0,
+                CurrentStartLine = hasOurs ? res.StartLine : 0,
+                CurrentEndLine = hasOurs ? res.EndLine : 0,
+                NewStartLine = t?.LineStart ?? 0,
+                NewEndLine = t?.LineEnd ?? 0,
+                // Re-anchor status flags (§D4/§D7): the UI's "moved" / tracking-degraded badges.
+                Relocated = found && res.Status == UnitStatus.Relocated,
+                TrackingDegraded = found && res.TrackingDegraded,
                 BaseSourceHtml = StoredBaseHtml(baseSe),
                 Hunks = (cls == ChunkClassification.CONFLICT || cls == ChunkClassification.GENERATED_UPDATED)
                     ? LineDiff.Diff(hasOurs ? oo : "", to)
@@ -421,8 +516,10 @@ namespace LutheRun.ReImport
 
             t.Classification = ChunkClassification.ADDED;
 
+            string to = NormalizeBody(t.XenonCode);
+
             // Spec §3.5: ADDED → Diff("", "", to) → every row AddedNew.
-            List<ThreeWayLineRow> threeWayLines = ThreeWayLineDiff.Diff("", "", t.XenonCode ?? "");
+            List<ThreeWayLineRow> threeWayLines = ThreeWayLineDiff.Diff("", "", to);
 
             return new ElementDiff
             {
@@ -430,7 +527,10 @@ namespace LutheRun.ReImport
                 Classification = ChunkClassification.ADDED,
                 BaseText = "",
                 CurrentText = "",
-                NewText = t.XenonCode ?? "",
+                NewText = to,
+                // Per-side line ranges (§D4): only the NEW side exists — from the chunk-list geometry.
+                NewStartLine = t.LineStart,
+                NewEndLine = t.LineEnd,
                 ThreeWayLines = threeWayLines,
                 ThreeWayHunks = ThreeWayLineDiff.GroupHunks(threeWayLines),
                 // No BASE counterpart — no stored base markup (BaseSourceHtml stays empty).
@@ -441,48 +541,66 @@ namespace LutheRun.ReImport
 
         static ElementDiff MakeRemovedEntry(
             ImportChunk b,
-            Dictionary<string, ImportChunk> oursById,
-            Dictionary<string, SnapshotElement> snapshotElById,
-            Dictionary<string, SnapshotElement> snapshotElBySrc,
+            Dictionary<string, UnitResolution> resById,
+            Dictionary<string, TrackedUnit> snapshotElById,
+            Dictionary<string, TrackedUnit> snapshotElBySrc,
             bool optionsChanged)
         {
-            bool hasOurs = TryGetOurs(oursById, b.Id, null, out ImportChunk o);
+            // OURS side from the re-anchor resolution (§D4): a found-but-absent resolution is "no
+            // OURS copy" — the deleted-chunk rules below apply identically to today's marker-less case.
+            UnitResolution res;
+            bool found = TryGetOurs(resById, b.Id, null, out res);
+            bool hasOurs = found && res.Status != UnitStatus.Absent;
             // R2-6: a removed element the user had edited (their copy differs from the base)
             // is a CONFLICT — the user decides keep/remove. A removed element the user did not
             // edit (original generated/source content, or already absent from the project)
-            // defaults to REMOVE (Delete).
-            bool userEdited = hasOurs && (o.XenonCode ?? "") != (b.XenonCode ?? "");
+            // defaults to REMOVE (Delete). Bodies are normalized before comparing (see NormalizeBody).
+            string bo = NormalizeBody(b.XenonCode);
+            string oo = hasOurs ? NormalizeBody(res.Body) : "";
+            bool userEdited = hasOurs && oo != bo;
             ChunkClassification cls = userEdited
                 ? ChunkClassification.CONFLICT
                 : ChunkClassification.REMOVED;
             b.Classification = cls;
-            if (hasOurs)
-            {
-                o.Classification = cls;
-            }
 
             // The entry's chunk IS the BASE chunk — its fingerprint is the one the snapshot was
             // written under, so the stored base markup resolves here (the UI's BASE preview for
             // a removed element is this element's own full markup).
-            SnapshotElement baseSe = LookupSnapshotElement(b, snapshotElById, snapshotElBySrc);
+            TrackedUnit baseSe = LookupSnapshotElement(b, snapshotElById, snapshotElBySrc);
 
-            // Spec §3.5: REMOVED → Diff(bo, oo ?? "", "") → unedited rows RemovedNew,
+            ChunkDecision decision = DefaultDecision(cls);
+            // §D8 safety rail: a relocated or tracking-degraded unit is never auto-removed on the guess.
+            if (found && (res.Status == UnitStatus.Relocated || res.TrackingDegraded)
+                && decision != ChunkDecision.Default && decision != ChunkDecision.KeepCurrent)
+            {
+                decision = ChunkDecision.KeepCurrent;
+            }
+
+            // Spec §3.5: REMOVED → Diff(bo, oo, "") → unedited rows RemovedNew,
             // user-edited rows Conflict (the R2-6 classification above).
-            List<ThreeWayLineRow> threeWayLines = ThreeWayLineDiff.Diff(
-                b.XenonCode ?? "", hasOurs ? o.XenonCode ?? "" : "", "");
+            List<ThreeWayLineRow> threeWayLines = ThreeWayLineDiff.Diff(bo, oo, "");
 
             return new ElementDiff
             {
                 Chunk = b,
                 Classification = cls,
-                BaseText = b.XenonCode ?? "",
-                CurrentText = hasOurs ? o.XenonCode ?? "" : "",
+                BaseText = bo,
+                CurrentText = oo,
                 NewText = "",
+                // Per-side line ranges (§D4): BASE from the base-chunk geometry; CURRENT from the
+                // re-anchor region when the user kept a copy (a relocated unit's new position).
+                BaseStartLine = b.LineStart,
+                BaseEndLine = b.LineEnd,
+                CurrentStartLine = hasOurs ? res.StartLine : 0,
+                CurrentEndLine = hasOurs ? res.EndLine : 0,
+                // Re-anchor status flags (§D4/§D7): the UI's "moved" / tracking-degraded badges.
+                Relocated = found && res.Status == UnitStatus.Relocated,
+                TrackingDegraded = found && res.TrackingDegraded,
                 ThreeWayLines = threeWayLines,
                 ThreeWayHunks = ThreeWayLineDiff.GroupHunks(threeWayLines),
                 BaseSourceHtml = StoredBaseHtml(baseSe),
                 ChangeReason = ComputeReason(cls, b, null, baseSe, optionsChanged),
-                Decision = DefaultDecision(cls),
+                Decision = decision,
             };
         }
 
@@ -651,7 +769,7 @@ namespace LutheRun.ReImport
             {
                 Id = "aux:" + name,
                 Type = "auxfile",
-                Marked = false, // not a marker-delimited region of any file — the whole file is the unit (Q1)
+                Marked = false, // not a tracked unit of any file — the whole file is the unit (Q1)
                 XenonCode = primary ?? "",
                 LineStart = 1,
                 LineEnd = CountLines(primary ?? ""),
@@ -669,6 +787,16 @@ namespace LutheRun.ReImport
                 BaseText = b ?? "",
                 CurrentText = o ?? "",
                 NewText = t ?? "",
+                // Per-side line ranges (§D4): whole-file geometry — a present side is 1..lineCount
+                // (inverted when empty), an absent side is 0/0. For names with a tracked aux unit this
+                // matches the index/resolution geometry exactly (aux units are always 1..lineCount of
+                // their file); it is also the fallback for names not in the snapshot's index.
+                BaseStartLine = b != null ? 1 : 0,
+                BaseEndLine = b != null ? LineGeometry.CountLines(b) : 0,
+                CurrentStartLine = o != null ? 1 : 0,
+                CurrentEndLine = o != null ? LineGeometry.CountLines(o) : 0,
+                NewStartLine = t != null ? 1 : 0,
+                NewEndLine = t != null ? LineGeometry.CountLines(t) : 0,
                 Hunks = (cls == ChunkClassification.CONFLICT || cls == ChunkClassification.GENERATED_UPDATED)
                     ? LineDiff.Diff(o ?? "", t ?? "")
                     : new List<Hunk>(),
@@ -765,7 +893,7 @@ namespace LutheRun.ReImport
             ChunkClassification cls,
             ImportChunk baseChunk,
             ImportChunk theirsChunk,
-            SnapshotElement baseSe,
+            TrackedUnit baseSe,
             bool optionsChanged)
         {
             if (cls == ChunkClassification.UNCHANGED)
@@ -815,12 +943,12 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// The element's stored FULL source markup — <see cref="SnapshotElementSourceHtml.FullHtml"/>
+        /// The element unit's stored FULL source markup — <see cref="SnapshotElementSourceHtml.FullHtml"/>
         /// with the 4 KB <c>PreviewHtml</c> as fallback (snapshots written before the full-markup
         /// field decode to an empty <c>FullHtml</c>). Empty string when the element is absent or
         /// carries no stored markup.
         /// </summary>
-        static string StoredBaseHtml(SnapshotElement se)
+        static string StoredBaseHtml(TrackedUnit se)
         {
             if (se?.SourceHtml == null)
             {
@@ -841,38 +969,40 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// Locates the OURS-side copy of a chunk. Tries the BASE id first — the markers in the
-        /// current project text were written by the last applied import, so they carry the BASE
-        /// text's ids — then the THEIRS id (identical when the fingerprint did not change).
+        /// Locates the re-anchor resolution of a chunk (element-tracking-v2.plan.md §D4). Tries the
+        /// BASE id first — the snapshot was written under the BASE text's ids, so it still resolves
+        /// when the fingerprint changed between runs — then the THEIRS id (identical when the
+        /// fingerprint did not change). A found resolution with status Absent is returned as found:
+        /// the caller treats it as "no OURS copy" (deleted-chunk rules).
         /// </summary>
-        static bool TryGetOurs(Dictionary<string, ImportChunk> oursById, string baseId, string theirsId, out ImportChunk chunk)
+        static bool TryGetOurs(Dictionary<string, UnitResolution> resById, string baseId, string theirsId, out UnitResolution res)
         {
-            chunk = null;
-            if (baseId != null && oursById.TryGetValue(baseId, out chunk))
+            res = null;
+            if (baseId != null && resById.TryGetValue(baseId, out res))
             {
                 return true;
             }
 
-            if (theirsId != null && theirsId != baseId && oursById.TryGetValue(theirsId, out chunk))
+            if (theirsId != null && theirsId != baseId && resById.TryGetValue(theirsId, out res))
             {
                 return true;
             }
 
-            chunk = null;
+            res = null;
             return false;
         }
 
-        static SnapshotElement LookupSnapshotElement(
+        static TrackedUnit LookupSnapshotElement(
             ImportChunk chunk,
-            Dictionary<string, SnapshotElement> byId,
-            Dictionary<string, SnapshotElement> bySrc)
+            Dictionary<string, TrackedUnit> byId,
+            Dictionary<string, TrackedUnit> bySrc)
         {
             if (chunk == null)
             {
                 return null;
             }
 
-            if (!string.IsNullOrEmpty(chunk.Id) && byId.TryGetValue(chunk.Id, out SnapshotElement byIdHit))
+            if (!string.IsNullOrEmpty(chunk.Id) && byId.TryGetValue(chunk.Id, out TrackedUnit byIdHit))
             {
                 return byIdHit;
             }
@@ -883,7 +1013,7 @@ namespace LutheRun.ReImport
                 src = SrcPrefix(chunk.SourceFingerprint);
             }
 
-            if (src.Length > 0 && bySrc.TryGetValue(src, out SnapshotElement bySrcHit))
+            if (src.Length > 0 && bySrc.TryGetValue(src, out TrackedUnit bySrcHit))
             {
                 return bySrcHit;
             }
@@ -891,7 +1021,7 @@ namespace LutheRun.ReImport
             return null;
         }
 
-        /// <summary>The marker <c>src</c> attribute — first 16 chars of the fingerprint ("" when absent/short).</summary>
+        /// <summary>The unit's <c>src</c> identity — first 16 chars of the fingerprint ("" when absent/short).</summary>
         static string SrcPrefix(string fingerprint)
         {
             if (string.IsNullOrEmpty(fingerprint))

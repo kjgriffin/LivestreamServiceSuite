@@ -30,7 +30,7 @@ namespace LutheRun.ReImport
     /// Writer/reader for the import snapshot's reserved <c>xtra/*</c> entries (feature-implementation-plan
     /// §D3, §6.2; W2.3). The snapshot rides inside the <c>.trusty.zip</c> via
     /// <see cref="Project.ExtraMetadata"/> (mechanism A), which <c>TrustySave</c> round-trips explicitly:
-    /// <see cref="ImportSnapshot.ExtraMetadataKeyJson"/> (the JSON index, schema v1) and
+    /// <see cref="ImportSnapshot.ExtraMetadataKeyJson"/> (the JSON index, schema v2) and
     /// <see cref="ImportSnapshot.ExtraMetadataKeyBase"/> (the BASE-side text, verbatim).
     /// <para>
     /// Multi-file projects add one companion entry per aux file under
@@ -54,14 +54,14 @@ namespace LutheRun.ReImport
         /// <summary>
         /// JSON name of the version gate property. Checked explicitly (not just via the POCO default) so
         /// a truncated/corrupted snapshot that deserializes to partial defaults can never masquerade as
-        /// an empty v1 base — a missing or non-numeric <c>formatVersion</c> is refused (plan §6.2).
+        /// an empty base — a missing or non-numeric <c>formatVersion</c> is refused (plan §6.2).
         /// </summary>
         const string FormatVersionJsonName = "formatVersion";
 
         /// <summary>
         /// Shared serializer settings: camelCase (matching the plan §D3 JSON shape), nulls omitted on
         /// write (a valid snapshot never contains nulls), indented for inspection inside the zip.
-        /// Unknown JSON properties are ignored on read (forward compatibility with future v1.x fields).
+        /// Unknown JSON properties are ignored on read (forward compatibility with future v2.x fields).
         /// </summary>
         static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
@@ -72,7 +72,7 @@ namespace LutheRun.ReImport
 
         #region JSON
 
-        /// <summary>Serializes <paramref name="snapshot"/> to the v1 JSON index (the <c>xtra/lsbimport.json</c> content, pre-base64).</summary>
+        /// <summary>Serializes <paramref name="snapshot"/> to the v2 JSON index (the <c>xtra/lsbimport.json</c> content, pre-base64).</summary>
         public static string Serialize(ImportSnapshot snapshot)
         {
             if (snapshot == null) throw new ArgumentNullException(nameof(snapshot));
@@ -80,9 +80,10 @@ namespace LutheRun.ReImport
         }
 
         /// <summary>
-        /// Deserializes a v1 JSON index and gates on <c>formatVersion</c> (plan §6.2). Refuses — with a
+        /// Deserializes a v2 JSON index and gates on <c>formatVersion</c> (plan §6.2). Refuses — with a
         /// clear, user-facing message — malformed JSON, a missing/non-numeric version, and any version
-        /// other than <see cref="ImportSnapshot.CurrentFormatVersion"/>.
+        /// other than <see cref="ImportSnapshot.CurrentFormatVersion"/> (v1 snapshots are refused: the
+        /// format was never released, so there is no migration path — element-tracking-v2.plan.md Q3/Q4).
         /// </summary>
         public static ImportSnapshot Deserialize(string json)
         {
@@ -140,7 +141,7 @@ namespace LutheRun.ReImport
                 }
                 catch (JsonException ex)
                 {
-                    throw new ImportSnapshotFormatException("Import snapshot (xtra/lsbimport.json) does not map to the v1 schema: " + ex.Message, ex);
+                    throw new ImportSnapshotFormatException("Import snapshot (xtra/lsbimport.json) does not map to the v2 schema: " + ex.Message, ex);
                 }
             }
         }
@@ -256,7 +257,106 @@ namespace LutheRun.ReImport
                 }
             }
 
+            // Read-time integrity check (element-tracking-v2.plan.md §D1): every tracked unit is
+            // verified against its BASE file before the snapshot is handed out — a failure means the
+            // index no longer describes its stored texts (corruption or a partial write), so the
+            // snapshot is invalid and re-import is blocked until a new import stores one (§10.5).
+            VerifyIntegrity(snapshot);
+
             return snapshot;
+        }
+
+        /// <summary>
+        /// The read-time integrity check (element-tracking-v2.plan.md §D1): every tracked unit is
+        /// verified against its BASE file — the sha256 of the exact slice its range covers, in-order
+        /// non-overlapping ranges within each main-target file, and an existing companion entry for
+        /// every aux-file unit. Throws <see cref="ImportSnapshotFormatException"/> on the first
+        /// failure (the guard forms surface it as re-import-blocked). Never throws on a consistent
+        /// snapshot; null/empty indexes pass vacuously.
+        /// </summary>
+        static void VerifyIntegrity(ImportSnapshot snapshot)
+        {
+            if (snapshot == null || snapshot.TrackedUnits == null || snapshot.TrackedUnits.Count == 0)
+            {
+                return; // nothing recorded — nothing to verify
+            }
+
+            string baseText = snapshot.BaseText ?? "";
+            var prevEndLineByFile = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            foreach (TrackedUnit unit in snapshot.TrackedUnits)
+            {
+                if (unit == null || string.IsNullOrEmpty(unit.Id))
+                {
+                    continue; // defensive — a malformed entry without an id cannot be reported meaningfully
+                }
+
+                if (unit.Kind == TrackedUnit.KindAuxFile)
+                {
+                    string auxText;
+                    if (snapshot.AuxFileContents == null || !snapshot.AuxFileContents.TryGetValue(unit.File ?? "", out auxText))
+                    {
+                        throw new ImportSnapshotFormatException(
+                            "Import snapshot integrity check failed: the aux-file unit " + unit.Id +
+                            " has no companion BASE text entry — the snapshot is incomplete and cannot be used for a 3-way merge; " +
+                            "re-import is unavailable until the service is imported again.");
+                    }
+
+                    if (!string.Equals(unit.Sha256 ?? "", OptionsHasher.Sha256Hex(auxText), StringComparison.Ordinal))
+                    {
+                        throw new ImportSnapshotFormatException(
+                            "Import snapshot integrity check failed: the aux-file unit " + unit.Id +
+                            " does not match its stored BASE text (sha256 mismatch) — the snapshot is corrupt; " +
+                            "re-import is unavailable until the service is imported again.");
+                    }
+
+                    continue;
+                }
+
+                // Main-target element/region units: in-order non-overlap, range sanity, slice hash.
+                string file = unit.File ?? "";
+                int prevEndLine;
+                prevEndLineByFile.TryGetValue(file, out prevEndLine);
+                if (unit.StartLine <= prevEndLine)
+                {
+                    throw new ImportSnapshotFormatException(
+                        "Import snapshot integrity check failed: the unit " + unit.Id + " (" + file + ") is not in document order or overlaps an earlier unit — " +
+                        "the index is corrupt; re-import is unavailable until the service is imported again.");
+                }
+
+                bool hasRange = unit.StartLine >= 1 && unit.EndLine >= unit.StartLine;
+                if (unit.LineCount > 0)
+                {
+                    if (!hasRange || unit.EndLine - unit.StartLine + 1 != unit.LineCount)
+                    {
+                        throw new ImportSnapshotFormatException(
+                            "Import snapshot integrity check failed: the unit " + unit.Id + " (" + file + ") records a line range inconsistent with its line count — " +
+                            "the index is corrupt; re-import is unavailable until the service is imported again.");
+                    }
+
+                    string slice = LineGeometry.Slice(baseText, unit.StartLine, unit.EndLine);
+                    if (!string.Equals(unit.Sha256 ?? "", OptionsHasher.Sha256Hex(slice), StringComparison.Ordinal))
+                    {
+                        throw new ImportSnapshotFormatException(
+                            "Import snapshot integrity check failed: the unit " + unit.Id + " (lines " + unit.StartLine + "–" + unit.EndLine + " of " + file + ") does not match its BASE text (sha256 mismatch) — " +
+                            "the snapshot is corrupt; re-import is unavailable until the service is imported again.");
+                    }
+                }
+                else if (hasRange)
+                {
+                    throw new ImportSnapshotFormatException(
+                        "Import snapshot integrity check failed: the unit " + unit.Id + " (" + file + ") records zero lines but a non-empty line range — " +
+                        "the index is corrupt; re-import is unavailable until the service is imported again.");
+                }
+                else if (!string.Equals(unit.Sha256 ?? "", OptionsHasher.Sha256Hex(""), StringComparison.Ordinal))
+                {
+                    throw new ImportSnapshotFormatException(
+                        "Import snapshot integrity check failed: the empty unit " + unit.Id + " (" + file + ") carries a non-empty sha256 — " +
+                        "the index is corrupt; re-import is unavailable until the service is imported again.");
+                }
+
+                prevEndLineByFile[file] = unit.EndLine;
+            }
         }
 
         /// <summary>
