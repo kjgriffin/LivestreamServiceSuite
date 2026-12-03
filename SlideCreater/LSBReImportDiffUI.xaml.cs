@@ -131,6 +131,12 @@ namespace SlideCreater
         // reference changes so the classification notes below it keep their position.
         private FrameworkElement _paneGrid;
 
+        // The toolbar's [Reset] / [Whole file] context controls — rebuilt in place by
+        // RefreshContextControls on RerenderViewer paths (per-stretch ±10 stepping changes
+        // StretchRevealed without a full BuildDetail, so the buttons' enabled state would
+        // otherwise stay stale).
+        private StackPanel _contextControls;
+
         // Round 5 Phase D (Q1 Variant A): the body row of panesHost — [3-pane viewer * | drag
         // handle auto | MERGE RESULT fixed width]. Persistent across re-renders (the viewer is
         // swapped in place inside it); rebuilt when RebuildPanesZone / BuildDetail clear
@@ -1651,7 +1657,8 @@ namespace SlideCreater
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(14, 0, 0, 0),
             });
-            headerRow.Children.Add(MakeContextControls());
+            _contextControls = MakeContextControls();
+            headerRow.Children.Add(_contextControls);
 
             // Round 6 F5: flat chrome (the template picks up the button's own Padding).
             var charBtn = new Button
@@ -2294,6 +2301,32 @@ namespace SlideCreater
             host.Children.Add(wholeBtn);
 
             return host;
+        }
+
+        /// <summary>
+        /// Rebuilds the toolbar's [Reset] / [Whole file] controls in place with fresh enabled state.
+        /// RerenderViewer paths — per-stretch ±10 stepping, splits — change StretchRevealed without
+        /// a full BuildDetail, so the buttons' IsEnabled (computed at build time) would otherwise stay
+        /// stale: after revealing lines from the default window, [Reset] must become clickable.
+        /// </summary>
+        private void RefreshContextControls()
+        {
+            if (_contextControls == null || _contextControls.Parent == null)
+            {
+                return;
+            }
+
+            Panel parent = _contextControls.Parent as Panel;
+            if (parent == null)
+            {
+                return;
+            }
+
+            int idx = parent.Children.IndexOf(_contextControls);
+            var fresh = MakeContextControls();
+            parent.Children.RemoveAt(idx);
+            parent.Children.Insert(idx, fresh);
+            _contextControls = fresh;
         }
 
         /// <summary>

@@ -360,6 +360,7 @@ namespace SlideCreater
             var root = new Grid();
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // pane headers
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // body
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // pinned horizontal bar
 
             // Pane headers: one per side — the REF badge on the selected reference, then the
             // side's line count (that side's chunk text). Static star columns — no scrolling: each
@@ -435,35 +436,77 @@ namespace SlideCreater
             var paneSvs = new List<PaneScroll>();
             RenderItems(entry, s, rows, ctxBefore, ctxAfter, body, rowH, paneSvs);
 
-            // F2 (round 6, revised): ONE set of horizontal scrollbars + linked panes. The line block
-            // with the widest content (across all three panes) keeps Auto bars in every pane; every
-            // other per-pane ScrollViewer is Hidden but still programmatically scrollable. All of
-            // them are LINKED — dragging any visible bar moves every pane to the same character
-            // range, each clamped to its own max, so a shorter line never loses content (scrolling
-            // back to 0 always shows the whole line). The guard stops a programmatic set from
-            // re-entering the other handlers.
+            // F2 (round 6, revised): ONE pinned horizontal scrollbar PER PANE in its own row BELOW
+            // the shared vertical viewer — like a regular text editor's bottom bars: always
+            // reachable without scrolling and never stranded between hunks. Each bar sits under
+            // its own pane with that pane's OWN range (content vs viewport), so each thumb shows
+            // how far ITS pane can scroll instead of one monster line in any pane shrinking a
+            // shared track. Every per-pane ScrollViewer keeps its own bar Hidden but stays
+            // programmatically scrollable; the three bars are LINKED — dragging any one moves every
+            // pane to the same character range, each clamped to its own max (a shorter line never
+            // loses content — scrolling back to 0 always shows the whole line), and the other two
+            // bars mirror their panes' clamped positions. A trackpad pan over any pane propagates
+            // through the same link. The guard stops a programmatic set from re-entering the other
+            // handlers.
+            var hbars = new ScrollBar[3];
+            for (int p = 0; p < 3; p++)
+            {
+                hbars[p] = new ScrollBar
+                {
+                    Orientation = Orientation.Horizontal,
+                    Minimum = 0,
+                    Maximum = 0,
+                    Visibility = Visibility.Collapsed,
+                    Margin = new Thickness(1, 0, 1, 0), // a hairline gap between the three bars
+                };
+            }
+
             if (paneSvs.Count > 0)
             {
-                int master = -1;
-                double best = -1;
-                for (int b = 0; b * 3 < paneSvs.Count; b++)
+                bool[] syncing = new bool[1]; // re-entrancy guard for the bidirectional link
+                double[] paneMax = new double[3]; // per-pane max scroll distance (refreshBar fills it)
+
+                // One shared character offset across all three panes — each pane clamps to its own
+                // max, and every bar mirrors its pane's resulting position.
+                Action<double> applyX = delegate(double x)
                 {
-                    double span = Math.Max(paneSvs[b * 3].MaxWidth,
-                        Math.Max(paneSvs[b * 3 + 1].MaxWidth, paneSvs[b * 3 + 2].MaxWidth));
-                    if (span > best)
+                    syncing[0] = true;
+                    foreach (PaneScroll ps in paneSvs)
                     {
-                        best = span;
-                        master = b;
+                        if (Math.Abs(ps.Sv.HorizontalOffset - x) > 0.5)
+                        {
+                            ps.Sv.ScrollToHorizontalOffset(x); // clamps to this pane's own max
+                        }
                     }
+
+                    for (int p = 0; p < 3; p++)
+                    {
+                        double v = Math.Min(x, paneMax[p]);
+                        if (Math.Abs(hbars[p].Value - v) > 0.5)
+                        {
+                            hbars[p].Value = v;
+                        }
+                    }
+                    syncing[0] = false;
+                };
+
+                for (int p = 0; p < 3; p++)
+                {
+                    int barIdx = p;
+                    hbars[p].ValueChanged += delegate(object o, RoutedPropertyChangedEventArgs<double> e)
+                    {
+                        if (syncing[0])
+                        {
+                            return; // a programmatic set from the link — don't re-propagate
+                        }
+
+                        applyX(hbars[barIdx].Value);
+                    };
                 }
 
-                bool[] syncing = new bool[1]; // re-entrancy guard for the bidirectional link
                 for (int i = 0; i < paneSvs.Count; i++)
                 {
                     PaneScroll ps = paneSvs[i];
-                    ps.Sv.HorizontalScrollBarVisibility = (i / 3) == master ? ScrollBarVisibility.Auto : ScrollBarVisibility.Hidden;
-
-                    int idx = i;
                     ps.Sv.ScrollChanged += delegate(object o, ScrollChangedEventArgs e)
                     {
                         if (syncing[0])
@@ -471,24 +514,40 @@ namespace SlideCreater
                             return; // a programmatic set from the link — don't re-propagate
                         }
 
-                        syncing[0] = true;
-                        double x = ((ScrollViewer)o).HorizontalOffset;
-                        for (int j = 0; j < paneSvs.Count; j++)
-                        {
-                            if (j == idx)
-                            {
-                                continue;
-                            }
-
-                            ScrollViewer other = paneSvs[j].Sv;
-                            if (Math.Abs(other.HorizontalOffset - x) > 0.5)
-                            {
-                                other.ScrollToHorizontalOffset(x); // clamps to this pane's own max
-                            }
-                        }
-                        syncing[0] = false;
+                        applyX(((ScrollViewer)o).HorizontalOffset); // trackpad pan over this pane
                     };
                 }
+
+                // The bars' ranges are each pane's own max offset — only known once layout has run
+                // (content vs viewport), so refresh them on first load and every resize.
+                Action refreshBar = delegate
+                {
+                    for (int p = 0; p < 3; p++)
+                    {
+                        double m = 0;
+                        for (int b = 0; b * 3 + p < paneSvs.Count; b++)
+                        {
+                            // The pane's own max scroll distance — content width minus its viewport.
+                            ScrollViewer psv = paneSvs[b * 3 + p].Sv;
+                            double span = Math.Max(0, psv.ExtentWidth - psv.ViewportWidth);
+                            if (span > m)
+                            {
+                                m = span;
+                            }
+                        }
+
+                        if (hbars[p].Value > m)
+                        {
+                            hbars[p].Value = m; // setting Maximum below Value would throw
+                        }
+
+                        paneMax[p] = m;
+                        hbars[p].Maximum = m;
+                        hbars[p].Visibility = m > 0 ? Visibility.Visible : Visibility.Collapsed;
+                    }
+                };
+                root.Loaded += delegate { refreshBar(); };
+                root.SizeChanged += delegate { refreshBar(); };
             }
 
             var sv = new ScrollViewer
@@ -520,6 +579,29 @@ namespace SlideCreater
 
             Grid.SetRow(sv, 1);
             root.Children.Add(sv);
+
+            // The pinned horizontal bars — their own Auto row under the body (row 2), one bar per
+            // pane in matching star columns. Each is collapsed while its pane doesn't overflow.
+            if (paneSvs.Count > 0)
+            {
+                var hbarGrid = new Grid();
+                for (int p = 0; p < 3; p++)
+                {
+                    hbarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    Grid.SetColumn(hbars[p], p);
+                    hbarGrid.Children.Add(hbars[p]);
+                }
+
+                var hbarHost = new Border
+                {
+                    Background = new SolidColorBrush(PaneHeaderBg),
+                    Padding = new Thickness(0, 2, 0, 3),
+                    Child = hbarGrid,
+                };
+                Grid.SetRow(hbarHost, 2);
+                root.Children.Add(hbarHost);
+            }
+
             return root;
         }
 
@@ -529,48 +611,6 @@ namespace SlideCreater
             var ft = new FormattedText("M", CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
                 PaneMeasureTypeface, 11.0, Brushes.Black, 1.0);
             return ft.Height;
-        }
-
-        /// <summary>The cell's state prefix as rendered by <see cref="MakeCell"/> ("⚡ " is the same two-char width).</summary>
-        private static string PanePrefix(TwCellState st)
-        {
-            switch (st)
-            {
-                case TwCellState.Add: return "+ ";
-                case TwCellState.Del: return "- ";
-                case TwCellState.Mod: return "~ ";
-                default: return ""; // Ctx / Gap render no prefix
-            }
-        }
-
-        /// <summary>The cell's display text — the char tokens' concatenation when marks are on, else the plain line.</summary>
-        private static string PaneDisplayText(CellSpec c)
-        {
-            if (c.Tokens != null)
-            {
-                var sb = new StringBuilder();
-                foreach (CharToken t in c.Tokens)
-                {
-                    sb.Append(t.Text);
-                }
-
-                return sb.ToString();
-            }
-
-            return c.Text ?? "";
-        }
-
-        /// <summary>One display string's width in DIU at Consolas 11 — used to pick the master line block.</summary>
-        private static double MeasurePaneText(string s)
-        {
-            if (s == null || s.Length == 0)
-            {
-                return 0;
-            }
-
-            var ft = new FormattedText(s, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
-                PaneMeasureTypeface, 11.0, Brushes.Black, 1.0);
-            return ft.Width;
         }
 
         /// <summary>
@@ -667,7 +707,6 @@ namespace SlideCreater
             // straight into the shared flow at full width, so they always span all three panes and
             // flush any pending run first.
             var run = new List<FrameworkElement>[3];
-            var runW = new double[3]; // per-pane max display width of the pending run (master-block pick)
             for (int p = 0; p < 3; p++)
             {
                 run[p] = new List<FrameworkElement>();
@@ -680,25 +719,19 @@ namespace SlideCreater
                     return;
                 }
 
-                body.Children.Add(MakeLineBlock(run, runW, paneSvs));
+                body.Children.Add(MakeLineBlock(run, paneSvs));
                 for (int p = 0; p < 3; p++)
                 {
                     run[p].Clear();
-                    runW[p] = 0;
                 }
             };
 
             Action<string> addFileCtx = delegate (string text)
             {
                 // The same neutral line in every pane — D13: no element number on file-context rows.
-                double w = MeasurePaneText(text);
                 for (int p = 0; p < 3; p++)
                 {
                     run[p].Add(MakeFileCtxCell(text, rowH));
-                    if (w > runW[p])
-                    {
-                        runW[p] = w;
-                    }
                 }
             };
 
@@ -708,13 +741,6 @@ namespace SlideCreater
                 for (int p = 0; p < 3; p++)
                 {
                     CellSpec c = MakeCellSpec(row, p);
-
-                    // Display width of this cell's text — feeds the master-block pick below.
-                    double w = MeasurePaneText(PanePrefix(c.State) + PaneDisplayText(c));
-                    if (w > runW[p])
-                    {
-                        runW[p] = w;
-                    }
 
                     // D13: every cell that has a line shows the canonical aligned-row number; gap
                     // cells show "·". The numbers are static row-model values — independent of which
@@ -902,11 +928,10 @@ namespace SlideCreater
             flushRun(); // trailing run after the "element ends" separator / file context
         }
 
-        /// <summary>F2 (round 6, revised): one pane's horizontal ScrollViewer for a line block + that block's widest content in this pane.</summary>
+        /// <summary>F2 (round 6, revised): one pane's horizontal ScrollViewer for a line block.</summary>
         private sealed class PaneScroll
         {
             public ScrollViewer Sv;
-            public double MaxWidth;
         }
 
         /// <summary>
@@ -914,12 +939,11 @@ namespace SlideCreater
         /// that pane's own horizontal ScrollViewer over its cell stack, so long lines scroll inside
         /// their pane while the sibling panes stay put. Every cell carries MinWidth = this pane's
         /// viewport width (bound to its own ScrollViewer), so short lines still fill the full band —
-        /// the familiar uniform look — and longer ones extend into the scrollable area. Each pane's
-        /// viewer is registered in <paramref name="sink"/> with the block's widest content for that
-        /// pane, so the caller can pick the master block (the one set of visible scrollbars) and
-        /// link all viewers together.
+        /// the familiar uniform look — and longer ones extend into the scrollable area. The bar is
+        /// always Hidden: the pinned bottom scrollbar in MakeThreeWayViewer drives every viewer,
+        /// which are linked together there. Each pane's viewer is registered in <paramref name="sink"/>.
         /// </summary>
-        private FrameworkElement MakeLineBlock(List<FrameworkElement>[] cells, double[] maxW, List<PaneScroll> sink)
+        private FrameworkElement MakeLineBlock(List<FrameworkElement>[] cells, List<PaneScroll> sink)
         {
             var grid = new Grid();
             for (int i = 0; i < 3; i++)
@@ -944,13 +968,13 @@ namespace SlideCreater
 
                 var sv = new ScrollViewer
                 {
-                    HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, // master / non-master set by the caller
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, // the pinned bottom bar drives all panes
                     VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
                     Content = stack,
                 };
                 Grid.SetColumn(sv, p);
                 grid.Children.Add(sv);
-                sink.Add(new PaneScroll { Sv = sv, MaxWidth = maxW[p] });
+                sink.Add(new PaneScroll { Sv = sv });
             }
 
             return grid;
@@ -1904,6 +1928,11 @@ namespace SlideCreater
             }
 
             RebuildPaneGrid(entry);
+
+            // Per-stretch ±10 stepping changes StretchRevealed without a full BuildDetail — refresh
+            // the toolbar's [Reset] / [Whole file] enabled state so [Reset] becomes clickable as soon
+            // as anything is revealed (it was built disabled at the default window with no reveals).
+            RefreshContextControls();
 
             // Round 6 F4: splits and collapse toggles change dirty state without going through
             // UpdateDecisionLabel — refresh the ↺ Reset button's visibility here too.

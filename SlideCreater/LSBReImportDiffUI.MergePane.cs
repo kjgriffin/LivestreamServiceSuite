@@ -33,13 +33,13 @@ namespace SlideCreater
         private StackPanel _mergeLinesHost; // one row per aligned row of the complete product
         private List<MergeLineUi> _mergeLines = new List<MergeLineUi>();
 
-        /// <summary>One merge-pane line: its styled cell, origin tag and — for decidable classes — the live edit box.</summary>
+        /// <summary>One merge-pane line: its styled cell, origin tag and the live edit box (D12 — every class).</summary>
         private sealed class MergeLineUi
         {
             public int Row; // aligned-row index (the list is 1:1 with the row model)
             public Border Cell;
             public TextBlock Tag;
-            public TextBox Box; // null when the class is not editable (non-decidable)
+            public TextBox Box;
         }
 
         /// <summary>The merge-pane badge tone (the mockup's .mbadge.bad/.ok/.warn).</summary>
@@ -96,7 +96,10 @@ namespace SlideCreater
 
             ElementUiState s = StateFor(entry);
             List<MergeLine> lines = BuildMergeLines(entry, s);
-            bool editable = MergeProductComposer.IsDecidable(entry.Classification);
+
+            // D12 for ALL classes: every element type gets live line editing (added / removed /
+            // user-edited / owned / unchanged alike) — the per-class display rules in
+            // BuildMergeLines apply the stored edits on top of their base derivation.
 
             _mergeHost.Child = null;
             _mergeLines.Clear();
@@ -121,9 +124,7 @@ namespace SlideCreater
             });
             titleCol.Children.Add(new TextBlock
             {
-                Text = editable
-                    ? "click a line to edit it · Enter adds a line within the edit · right-click for revert/copy"
-                    : "read-only preview of what applying will produce",
+                Text = "click a line to edit it · Enter adds a line within the edit · right-click for revert/copy",
                 FontSize = 9.5,
                 Foreground = new SolidColorBrush(Color.FromRgb(0x9C, 0xA3, 0xAF)),
                 TextWrapping = TextWrapping.Wrap,
@@ -172,7 +173,7 @@ namespace SlideCreater
                     num++; // the next product line number
                 }
 
-                AppendMergeLine(_mergeLinesHost, entry, s, ml, ml.Kind == MergeLineKind.Dropped ? -1 : num, editable);
+                AppendMergeLine(_mergeLinesHost, entry, s, ml, ml.Kind == MergeLineKind.Dropped ? -1 : num);
             }
 
             var sv = new ScrollViewer
@@ -245,11 +246,11 @@ namespace SlideCreater
         }
 
         /// <summary>
-        /// One merge-pane line: [product number | origin tag | text]. Decidable classes get a live
-        /// multi-line TextBox (D12) on every row; the other classes render read-only. Dropped lines
-        /// are struck-through ghosts with no product number ("·").
+        /// One merge-pane line: [product number | origin tag | text]. Every class gets a live
+        /// multi-line TextBox (D12 for all element types). Dropped lines are struck-through ghosts
+        /// with no product number ("·").
         /// </summary>
-        private void AppendMergeLine(StackPanel host, ElementDiff entry, ElementUiState s, MergeLine ml, int num, bool editable)
+        private void AppendMergeLine(StackPanel host, ElementDiff entry, ElementUiState s, MergeLine ml, int num)
         {
             Color bg;
             string tagText;
@@ -328,72 +329,42 @@ namespace SlideCreater
             Grid.SetColumn(tag, 1);
             rowGrid.Children.Add(tag);
 
-            FrameworkElement content;
-            TextBox box = null;
-            if (editable)
+            // D12 (all classes): a live multi-line edit — Enter inserts a line WITHIN the edit (the
+            // stored text keeps its newlines); committing restyles this line in place, so the caret
+            // stays.
+            var box = new TextBox
             {
-                // D12: a live multi-line edit — Enter inserts a line WITHIN the edit (the stored text
-                // keeps its newlines); committing restyles this line in place, so the caret stays.
-                box = new TextBox
-                {
-                    AcceptsReturn = true,
-                    Text = display, // no final terminator — it would render as a phantom empty line
-                    FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                    FontSize = 11, // the diff pane's Consolas 11 (ThreeWay.cs MakeCell)
-                    Foreground = new SolidColorBrush(struck ? MergeDroppedFg : MergeTextFg),
-                    Background = Brushes.Transparent,
-                    BorderThickness = new Thickness(0),
-                    Padding = new Thickness(2, 0, 8, 0),
-                    TextWrapping = TextWrapping.Wrap,
-                    VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
-                };
-                if (struck)
-                {
-                    box.FontStyle = FontStyles.Italic; // the ghost of a dropped line
-                }
-
-                box.TextChanged += delegate(object o, TextChangedEventArgs e) { CommitMergeLineEdit(entry, s, ml.Row); };
-
-                var menu = new ContextMenu();
-                var revertItem = new MenuItem { Header = "Revert this line" };
-                revertItem.Click += delegate { RevertMergeLine(entry, s, ml.Row); };
-                // The mockup's mergeMenu: revert is only actionable when the line carries an edit.
-                menu.Opened += delegate(object o, RoutedEventArgs e) { revertItem.IsEnabled = s.HunkLineEdits.ContainsKey(ml.Row); };
-                var copyItem = new MenuItem { Header = "Copy line text" };
-                copyItem.Click += delegate { CopyMergeLineText(box); };
-                menu.Items.Add(revertItem);
-                menu.Items.Add(copyItem);
-                box.ContextMenu = menu;
-
-                content = box;
-            }
-            else
+                AcceptsReturn = true,
+                Text = display, // no final terminator — it would render as a phantom empty line
+                FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                FontSize = 11, // the diff pane's Consolas 11 (ThreeWay.cs MakeCell)
+                Foreground = new SolidColorBrush(struck ? MergeDroppedFg : MergeTextFg),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(2, 0, 8, 0),
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            };
+            if (struck)
             {
-                var txt = new TextBlock
-                {
-                    Text = display, // no final terminator — it would render as a phantom empty line
-                    FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-                    FontSize = 11, // the diff pane's Consolas 11 (ThreeWay.cs MakeCell)
-                    Foreground = new SolidColorBrush(struck ? MergeDroppedFg : MergeTextFg),
-                    TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(2, 0, 8, 0),
-                };
-                if (struck)
-                {
-                    txt.FontStyle = FontStyles.Italic;
-                    txt.TextDecorations = TextDecorations.Strikethrough; // house style (ThreeWay.cs)
-                    txt.ToolTip = "Dropped — not present in the result";
-                }
-                else if (ml.Kind == MergeLineKind.Unresolved)
-                {
-                    txt.ToolTip = "Unresolved — pick a version for this hunk, or edit this line directly";
-                }
-
-                content = txt;
+                box.FontStyle = FontStyles.Italic; // the ghost of a dropped line
             }
 
-            Grid.SetColumn(content, 2);
-            rowGrid.Children.Add(content);
+            box.TextChanged += delegate(object o, TextChangedEventArgs e) { CommitMergeLineEdit(entry, s, ml.Row); };
+
+            var menu = new ContextMenu();
+            var revertItem = new MenuItem { Header = "Revert this line" };
+            revertItem.Click += delegate { RevertMergeLine(entry, s, ml.Row); };
+            // The mockup's mergeMenu: revert is only actionable when the line carries an edit.
+            menu.Opened += delegate(object o, RoutedEventArgs e) { revertItem.IsEnabled = s.HunkLineEdits.ContainsKey(ml.Row); };
+            var copyItem = new MenuItem { Header = "Copy line text" };
+            copyItem.Click += delegate { CopyMergeLineText(box); };
+            menu.Items.Add(revertItem);
+            menu.Items.Add(copyItem);
+            box.ContextMenu = menu;
+
+            Grid.SetColumn(box, 2);
+            rowGrid.Children.Add(box);
             cell.Child = rowGrid;
             host.Children.Add(cell);
 
@@ -410,7 +381,10 @@ namespace SlideCreater
         /// other class applies its per-class display rule (the mockup's mergeLines): ADDED shows
         /// NEW's content (struck when excluded); REMOVED shows CURRENT's (amber when kept, struck
         /// otherwise); USER_EDITED keeps the CURRENT edit by default — changed lines amber — and
-        /// [Adopt NEW] would drop it; USER_OWNED / UNCHANGED are neutral copies.
+        /// [Adopt NEW] would drop it; USER_OWNED / UNCHANGED are neutral copies. D12 for all
+        /// classes: a stored user line edit then wins over the class's rule (gold ✎) — except on a
+        /// dropped ghost, which stays struck while the element is out of the result (the same as
+        /// CONFLICT "Remove from project"); the stored edit reappears if the decision flips back in.
         /// </summary>
         private List<MergeLine> BuildMergeLines(ElementDiff entry, ElementUiState s)
         {
@@ -494,6 +468,18 @@ namespace SlideCreater
                         out_.Add(new MergeLine { Row = r, Kind = MergeLineKind.Ctx, Text = MergeProductComposer.FirstPresent(rows[r]), Origin = null });
                     }
                     break;
+            }
+
+            // D12 for all classes: a stored user line edit wins over the class's display rule — but
+            // a dropped ghost stays struck while the element is out of the result (mirroring CONFLICT
+            // "Remove from project"); the edit is kept and reappears if the decision flips back in.
+            for (int r = 0; r < rows.Count; r++)
+            {
+                string edit;
+                if (s.HunkLineEdits.TryGetValue(r, out edit) && out_[r].Kind != MergeLineKind.Dropped)
+                {
+                    out_[r] = new MergeLine { Row = r, Kind = MergeLineKind.User, Text = edit ?? "", Origin = null };
+                }
             }
 
             return out_;
