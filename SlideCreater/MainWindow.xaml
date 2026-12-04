@@ -188,6 +188,9 @@
                 <MenuItem Foreground="Black" Click="Click_BibleClassWizzard" Header="Bible Class Wizzard"></MenuItem>
                 <MenuItem Foreground="Black" Click="Click_DeepSix" Header="Funeral Wizard (Deep Six)"></MenuItem>
             </MenuItem>
+            <MenuItem Header="Debug">
+                <MenuItem Foreground="Black" Click="ClickViewNormalizationReport" Header="View Import Normalization Report"></MenuItem>
+            </MenuItem>
             <MenuItem Header="Help">
                 <MenuItem  Foreground="Black" Header="Commands" Click="ClickHelpCommands">
                     <MenuItem.Icon>

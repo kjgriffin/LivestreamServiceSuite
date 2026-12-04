@@ -183,6 +183,10 @@ namespace LutheRun.Elements.LSB
                     }
                     var img = picture.Children.FirstOrDefault(c => c.LocalName == "img");
                     imageline.LocalPath = img?.Attributes["src"].Value;
+                    int.TryParse(img?.Attributes["width"]?.Value, out int nw);
+                    int.TryParse(img?.Attributes["height"]?.Value, out int nh);
+                    imageline.NominalWidth = nw;
+                    imageline.NominalHeight = nh;
                     imageline.InferedName = $"Hymn_{res.Caption.Replace(",", "")}_{res.imageIndex++}_{LSBParser.elementID}";
                     res.ImageUrls.Add(imageline);
                 }
@@ -513,6 +517,18 @@ namespace LutheRun.Elements.LSB
             public Bitmap Bitmap { get; set; }
             public bool Loaded { get; private set; } = false;
 
+            /// <summary>Nominal (screen-variant) width LSB wrote on the &lt;img&gt; tag. 0 = absent.</summary>
+            public int NominalWidth { get; set; } = 0;
+
+            /// <summary>Nominal (screen-variant) height LSB wrote on the &lt;img&gt; tag. 0 = absent.</summary>
+            public int NominalHeight { get; set; } = 0;
+
+            /// <summary>Provenance of the loaded bytes — "local:&lt;path&gt;" or "web:&lt;url&gt;" (normalization report audit).</summary>
+            public string LoadedFrom { get; set; } = "";
+
+            /// <summary>The largest available web variant for this line (print &gt; retina &gt; screen) — the best-quality source.</summary>
+            internal string LargestWebUrl => PrintURL.Length > 0 ? PrintURL : RetinaScreenURL.Length > 0 ? RetinaScreenURL : ScreenURL;
+
             public IEnumerable<HymnImageLine> Images => throw new NotImplementedException();
 
             public static HymnImageLine Parse(IElement element, string name)
@@ -546,6 +562,11 @@ namespace LutheRun.Elements.LSB
                         }
                     }
                 }
+                var img = picture.Children.FirstOrDefault(c => c.LocalName == "img");
+                int.TryParse(img?.Attributes["width"]?.Value, out int nw);
+                int.TryParse(img?.Attributes["height"]?.Value, out int nh);
+                imageline.NominalWidth = nw;
+                imageline.NominalHeight = nh;
                 imageline.InferedName = name;
                 return imageline;
             }
@@ -576,19 +597,25 @@ namespace LutheRun.Elements.LSB
                                if (!foundlocal)
                                {
                                    Debug.WriteLine($"Failed to load local file {LocalPath} since it does not exist next to the HTML file. Falling back to web.");
-                                   // use screenurls
-                                   try
+                                   // No usable local file - fall back to the LARGEST size available for best quality
+                                   // (print > retina > screen); normalization downscales it to the element's consistent width.
+                                   string url = LargestWebUrl;
+                                   if (!string.IsNullOrEmpty(url))
                                    {
-                                       Debug.WriteLine($"Fetching image {ScreenURL} from web.");
-
-                                       using (Stream rstream = await WebHelpers.httpClient.GetStreamAsync(ScreenURL))
+                                       try
                                        {
-                                           b = new Bitmap(rstream);
+                                           Debug.WriteLine($"Fetching image {url} from web.");
+
+                                           using (Stream rstream = await WebHelpers.httpClient.GetStreamAsync(url))
+                                           {
+                                               b = new Bitmap(rstream);
+                                               LoadedFrom = "web:" + url;
+                                           }
                                        }
-                                   }
-                                   catch (Exception ex)
-                                   {
-                                       Debug.WriteLine($"Failed trying to download: {ScreenURL}\r\n{ex}");
+                                       catch (Exception ex)
+                                       {
+                                           Debug.WriteLine($"Failed trying to download: {url}\r\n{ex}");
+                                       }
                                    }
                                }
                                try
@@ -605,6 +632,33 @@ namespace LutheRun.Elements.LSB
                                }
                            });
 
+            }
+
+            /// <summary>
+            /// Downloads the largest available web variant of this line (print > retina > screen) -
+            /// the best-quality source for normalization when a loaded bitmap is smaller than the
+            /// target width and must be re-sourced instead of upscaled. Returns null on failure
+            /// (never throws).
+            /// </summary>
+            public async Task<Bitmap> DownloadLargestVariantAsync()
+            {
+                string url = LargestWebUrl;
+                if (string.IsNullOrEmpty(url))
+                {
+                    return null;
+                }
+                try
+                {
+                    using (Stream rstream = await WebHelpers.httpClient.GetStreamAsync(url))
+                    {
+                        return new Bitmap(rstream);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"Failed trying to download largest variant: {url}\r\n{ex}");
+                    return null;
+                }
             }
         }
 

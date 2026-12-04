@@ -69,6 +69,10 @@ namespace LutheRun.Elements.LSB
                     }
                     var img = picture.Children.FirstOrDefault(c => c.LocalName == "img");
                     imageline.LocalPath = img?.Attributes["src"].Value;
+                    int.TryParse(img?.Attributes["width"]?.Value, out int nw);
+                    int.TryParse(img?.Attributes["height"]?.Value, out int nh);
+                    imageline.NominalWidth = nw;
+                    imageline.NominalHeight = nh;
                     // guid for uniqueness was a bad idea since we don't seem to be able to recreate them...
                     // for now use the parser's unique id generation (though not ideal code style)
                     imageline.InferedName = $"LiturgySung_{LSBParser.elementID}-{localid++}";
@@ -94,6 +98,7 @@ namespace LutheRun.Elements.LSB
                 {
                     Debug.WriteLine($"Loading image from local file {file}.");
                     Image.Bitmap = new Bitmap(file);
+                    Image.LoadedFrom = "local:" + file;
                     return;
                 }
                 catch (Exception ex)
@@ -101,19 +106,25 @@ namespace LutheRun.Elements.LSB
                     Debug.WriteLine($"Failed to load local file {file} because {ex}. Falling back to web.");
                 }
             }
-            // use screenurls
-            try
+            // No usable local file - fall back to the LARGEST size available for best quality
+            // (print > retina > screen); normalization downscales it to the element's consistent width.
+            string url = Image.LargestWebUrl;
+            if (!string.IsNullOrEmpty(url))
             {
-                Debug.WriteLine($"Fetching image {Image.ScreenURL} from web.");
-
-                using (Stream rstream = await Xenon.Helpers.WebHelpers.httpClient.GetStreamAsync(Image.ScreenURL))
+                try
                 {
-                    Image.Bitmap = new Bitmap(rstream);
+                    Debug.WriteLine($"Fetching image {url} from web.");
+
+                    using (Stream rstream = await Xenon.Helpers.WebHelpers.httpClient.GetStreamAsync(url))
+                    {
+                        Image.Bitmap = new Bitmap(rstream);
+                        Image.LoadedFrom = "web:" + url;
+                    }
                 }
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"Failed trying to download: {Image.ScreenURL}\r\n{ex}");
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"Failed trying to download: {url}\r\n{ex}");
+                }
             }
         }
 

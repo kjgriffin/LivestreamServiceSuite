@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 
+using LutheRun.Elements.LSB;
+
 namespace LutheRun.ReImport
 {
     /// <summary>
@@ -54,6 +56,12 @@ namespace LutheRun.ReImport
         /// no project mutation until the explicit Apply step.
         /// </summary>
         public Dictionary<string, StagedAsset> StagedAssets { get; set; } = new Dictionary<string, StagedAsset>();
+
+        /// <summary>
+        /// The image-normalization audit of this run (fix-import-image-sizes.plan.md FIX-5) — built by the
+        /// shared asset-load pathway inside the pipeline. Null when the run failed before asset loading ran.
+        /// </summary>
+        public LsbNormalizationReport NormalizationReport { get; set; }
 
         /// <summary>Options captured for this run (immutable copy, plan §D4.2).</summary>
         public OptionsSnapshot OptionsSnapshot { get; set; }

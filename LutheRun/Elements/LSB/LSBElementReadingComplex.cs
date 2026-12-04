@@ -662,6 +662,10 @@ namespace LutheRun.Elements.LSB
                         }
                         var img = picture.Children.FirstOrDefault(c => c.LocalName == "img");
                         imageline.LocalPath = img?.Attributes["src"].Value;
+                        int.TryParse(img?.Attributes["width"]?.Value, out int nw);
+                        int.TryParse(img?.Attributes["height"]?.Value, out int nh);
+                        imageline.NominalWidth = nw;
+                        imageline.NominalHeight = nh;
                         // guid for uniqueness was a bad idea since we don't seem to be able to recreate them...
                         // for now use the parser's unique id generation (though not ideal code style)
                         imageline.InferedName = $"LiturgySung_{LSBParser.elementID}-{localid++}";

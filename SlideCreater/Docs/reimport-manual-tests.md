@@ -1613,6 +1613,26 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 **Note:** WPF + engine (read-time integrity check in `ImportSnapshotCodec` — sha256/range/order/companion checks; the guard form surfaces the message via `TryReadFromProject` → §10.5 block in `MainWindow.ClickReImportLSBService`). Engine half unit-tested: schema v2 integrity tests + `ElementTrackerTests.DegradedMapping_AllUnitsTrackingDegraded_NoOwnedRuns` (cap degradation) — the absent-unit rows are pinned by the differ's deleted-chunk matrix tests (`UserEdited_WhenUserDeletedChunkAndTheirsEqualsBase`, `Conflict_WhenUserDeletedChunkAndTheirsDiffers`).
 
+### R70 — Image normalization: consistent hymn-image widths + stored audit report (fix-import-image-sizes)
+
+> Needs a **real LSB service save with multi-line image hymns** (the bundled fixtures are text-only). Verifies the shared import/re-import normalization pathway: local-first loading, largest-variant web fallback, downscale-only normalization to each element's consistent width, non-blocking issue surfacing, and the audit report stored on the project.
+
+**Steps:**
+1. **Import.** `Import → Import from LSB Service` → a real service HTML with multi-line image hymns (ideally whose `<img>` tags carry matching `width` attributes).
+   - If any line could not be reconciled to its element's target width, a warning dialog appears: title **`Import LSB Service — Image Normalization Issues`**, body starting `Image normalization finished with N issue(s).` and pointing at the stored audit. The import completes regardless (never blocked).
+2. **Verify the assets.** In the asset panel / rendered slides, every image line of each hymn now shares one consistent width (downscale only — no upscaled lines); undersized lines were re-fetched from their largest web variant and downscaled.
+3. **Open the report.** `Debug → View Import Normalization Report` → the user's default text editor opens `%TEMP%\lsbimport-normalization-report.txt` showing: the header (`LSB Import — Image Normalization Report`, UTC timestamp, source HTML name), per-element sections (target width + reason — nominal consensus / most common loaded width / largest available), one line per asset (provenance `local:<path>` or `web:<url>`, original → final size, action: kept / downscaled / re-downloaded… / DEGRADED…), and either the issues list (`Issues (the import/re-import proceeded anyway):`) or `Issues: none`.
+4. **Save + reopen.** `File → Save` (Trusty save) → close the app → reopen the project → `Debug → View Import Normalization Report` again — the same report comes back (it is stored on the project as a file inside the `.trusty.zip`).
+5. **Re-import.** `Import → Re-Import LSB Service…` → the same HTML → if this run has issues, the warning dialog appears **before** the diff window; complete the apply (`Apply defaults…` → Yes → Yes) → the report now reflects this run's audit (verify via the Debug menu).
+6. **Old project (optional).** Open a project saved by an older build (no stored report): `Debug → View Import Normalization Report` shows the informational dialog `No normalization report is stored on this project yet.` — no crash.
+
+**Expect:**
+- Every element's image lines share one consistent width; undersized lines were re-sourced from their largest web variant and downscaled (never upscaled); irreconcilable lines keep their original bitmap, appear in the issues list, and never block import/re-import.
+- The report is stored on the project (`xtra/lsbimport-normalization-report.txt` inside the `.trusty.zip`) and viewable from the Debug menu in the user's preferred text editor — right after an import, after a Trusty save + reopen, and refreshed by each successful re-import apply.
+- Gates: build **0 errors / 339 warnings**; engine tests **554/554** (the pre-existing 545 plus the nine new `ImageNormalizationTests`).
+
+**Fallback (authoritative coverage):** `LutheRunTests.ImageNormalizationTests` — nominal-consensus target, mode-of-actuals target, no-consensus re-download via a local HttpListener serving the largest variant, degrade-without-web, single-line no-op, screen-first sourceurl chain through the shared pathway, largest-variant loader fallback, disposed-bitmap never-throws + rescale guards (downscale only), and the report `ToText` audit.
+
 ---
 
 ## 4. Deferred items visible in this matrix (for the log, not failures)
@@ -1702,5 +1722,6 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R67 aux-file edits far apart → one whole-file entry, separate hunks (R55 behavior via unified tracking) | | | WPF + engine (Phases A/C); gates: build 0/339, engine tests 576/576 |
 | R68 idempotence: second run shows zero changed units, zero user-owned deltas (G6 via v2) | | | WPF + engine (Phase C); gates: build 0/339, engine tests 576/576 |
 | R69 degradation rails: sabotaged element keeps user content; corrupt snapshot zip blocks re-import with a clear message (§D8) | | | WPF + engine (Phases A/D); gates: build 0/339, engine tests 576/576 |
+| R70 image normalization: consistent hymn-image widths + stored audit report (fix-import-image-sizes) | | | WPF + engine; gates: build 0/339, engine tests 554/554 (pre-existing 545 + nine new `ImageNormalizationTests`); engine half unit-tested: `LutheRunTests.ImageNormalizationTests` 9/9 |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

@@ -140,6 +140,9 @@ namespace LutheRun.ReImport
 
                     progress?.Report("LoadingAssets");
                     await parser.LoadWebAssets(staging);
+
+                    // FIX-5: carry the normalization audit out of the pipeline (the UI stores it on apply).
+                    result.NormalizationReport = parser.NormalizationReport;
                 }
                 finally
                 {

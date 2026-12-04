@@ -50,6 +50,13 @@ namespace LutheRun.Parsers
 
         public Dictionary<string, string> ExtraFileContents { get; private set; } = new Dictionary<string, string>();
 
+        /// <summary>
+        /// The image-normalization audit of the last asset load (fix-import-image-sizes.plan.md FIX-5) —
+        /// built by <see cref="LoadWebAssets"/> / <see cref="LoadAssetsForElement"/> and stored on the
+        /// project at save time. Null until one of them has run.
+        /// </summary>
+        public LsbNormalizationReport NormalizationReport { get; private set; }
+
         private string ServiceFileName;
 
         private static int m_elementID = 0;
@@ -63,6 +70,7 @@ namespace LutheRun.Parsers
             stringBuilder.Clear();
             ServiceElements.Clear();
             EmissionChunks = new List<EmissionChunk>();
+            NormalizationReport = null;
         }
 
         public void Serviceify(LSBImportOptions options)
@@ -667,46 +675,79 @@ namespace LutheRun.Parsers
             XenonText = sb.ToString();
         }
 
-        public Task LoadWebAssets(Action<Bitmap, string, string, string> addImageAsAsset)
+        public async Task LoadWebAssets(Action<Bitmap, string, string, string> addImageAsAsset)
         {
-            IEnumerable<IDownloadWebResource> resources = ServiceElements.Select(s => s?.LSBElement as IDownloadWebResource).Where(s => s != null);
-            IEnumerable<Task> tasks = resources.Select(async s =>
-            {
-                await s.GetResourcesFromLocalOrWeb(Path.GetDirectoryName(ServiceFileName));
-                foreach (var image in s.Images)
-                {
-                    // Deliver every image line — null-bitmap lines included (the
-                    // re-import staging contract records them as name-only soft-fails).
-                    // But the source url must be non-empty: CreateImageAsset derives
-                    // the asset file name from it (sourceurl.Split("/").Last()).
-                    string sourceurl = image.RetinaScreenURL.Length > 0 ? image.RetinaScreenURL
-                                       : image.ScreenURL.Length > 0 ? image.ScreenURL
-                                       : image.LocalPath;
-                    addImageAsAsset(image.Bitmap, sourceurl, image.InferedName, "LSB");
-                }
-            });
-            return Task.WhenAll(tasks);
+            var resources = ServiceElements.Select(s => s?.LSBElement as IDownloadWebResource).Where(s => s != null).ToList();
+            NormalizationReport = await LoadAndNormalizeAsync(resources, addImageAsAsset);
         }
 
-        public Task LoadAssetsForElement(Action<Bitmap, string, string, string> addImageAsAsset, IEnumerable<ILSBElement> elements)
+        public async Task LoadAssetsForElement(Action<Bitmap, string, string, string> addImageAsAsset, IEnumerable<ILSBElement> elements)
         {
-            IEnumerable<IDownloadWebResource> resources = elements.Select(s => s as IDownloadWebResource).Where(s => s != null);
-            IEnumerable<Task> tasks = resources.Select(async s =>
+            var resources = (elements ?? Enumerable.Empty<ILSBElement>())
+                            .Select(s => s as IDownloadWebResource).Where(s => s != null).ToList();
+            NormalizationReport = await LoadAndNormalizeAsync(resources, addImageAsAsset);
+        }
+
+        /// <summary>
+        /// The shared asset-load + normalization pathway (fix-import-image-sizes.plan.md FIX-3): loads each
+        /// element's image lines, normalizes them to the element's consistent width (downscale only), delivers
+        /// the resulting bitmaps through <paramref name="addImageAsAsset"/>, and returns the per-element audit
+        /// report in document order. Regular import and re-import both flow through here - one pathway for all.
+        /// </summary>
+        private async Task<LsbNormalizationReport> LoadAndNormalizeAsync(List<IDownloadWebResource> resources, Action<Bitmap, string, string, string> addImageAsAsset)
+        {
+            var tasks = new List<Task<LsbNormalizationElementReport>>();
+            foreach (var resource in resources)
             {
-                await s.GetResourcesFromLocalOrWeb(Path.GetDirectoryName(ServiceFileName));
-                foreach (var image in s.Images)
+                // Task.WhenAll returns results in input order - document order is preserved.
+                tasks.Add(LoadAndNormalizeElementAsync(resource, ElementDisplayName(resource), addImageAsAsset));
+            }
+
+            LsbNormalizationReport report = new LsbNormalizationReport
+            {
+                SourceHtmlName = Path.GetFileName(ServiceFileName ?? ""),
+            };
+            if (tasks.Count > 0)
+            {
+                foreach (var entry in await Task.WhenAll(tasks))
                 {
-                    // Deliver every image line — null-bitmap lines included (the
-                    // re-import staging contract records them as name-only soft-fails).
-                    // But the source url must be non-empty: CreateImageAsset derives
-                    // the asset file name from it (sourceurl.Split("/").Last()).
-                    string sourceurl = image.RetinaScreenURL.Length > 0 ? image.RetinaScreenURL
-                                       : image.ScreenURL.Length > 0 ? image.ScreenURL
-                                       : image.LocalPath;
-                    addImageAsAsset(image.Bitmap, sourceurl, image.InferedName, "LSB");
+                    report.Elements.Add(entry);
                 }
-            });
-            return Task.WhenAll(tasks);
+            }
+            return report;
+        }
+
+        private async Task<LsbNormalizationElementReport> LoadAndNormalizeElementAsync(IDownloadWebResource resource, string elementName, Action<Bitmap, string, string, string> addImageAsAsset)
+        {
+            await resource.GetResourcesFromLocalOrWeb(Path.GetDirectoryName(ServiceFileName));
+
+            // Normalize BEFORE delivery: the bitmaps handed to the asset callback are exactly what
+            // normalization produced (kept / downscaled / re-downloaded-and-downscaled).
+            LsbNormalizationElementReport entry = await LsbImageLineNormalizer.NormalizeAsync(elementName, resource.Images);
+
+            foreach (var image in resource.Images)
+            {
+                // Deliver every image line - null-bitmap lines included (the
+                // re-import staging contract records them as name-only soft-fails).
+                // But the source url must be non-empty: CreateImageAsset derives
+                // the asset file name from it (sourceurl.Split("/").Last()).
+                string sourceurl = image.ScreenURL.Length > 0 ? image.ScreenURL
+                                    : image.RetinaScreenURL.Length > 0 ? image.RetinaScreenURL
+                                    : image.LocalPath;
+                addImageAsAsset(image.Bitmap, sourceurl, image.InferedName, "LSB");
+            }
+
+            return entry;
+        }
+
+        /// <summary>Display name for the normalization report: the element's caption when it has one, else its type name.</summary>
+        private static string ElementDisplayName(IDownloadWebResource resource)
+        {
+            if (resource is ICaptionElement caption && !string.IsNullOrWhiteSpace(caption.Caption))
+            {
+                return caption.Caption;
+            }
+            return resource.GetType().Name;
         }
 
         public List<ParsedLSBElement> ExtractOnlyHymns()

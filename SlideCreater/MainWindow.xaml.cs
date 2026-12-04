@@ -11,6 +11,7 @@ using ICSharpCode.AvalonEdit;
 using ICSharpCode.AvalonEdit.CodeCompletion;
 using ICSharpCode.AvalonEdit.Search;
 
+using LutheRun.Elements.LSB;
 using LutheRun.Parsers;
 using LutheRun.ReImport;
 
@@ -1380,6 +1381,19 @@ namespace SlideCreater
                     ActionState = ActionState.Downloading;
                     tbSubActionStatus.Text = ""; // clear the compile sub-label (the state setter doesn't)
                     await parser.LoadWebAssets(_proj.CreateImageAsset);
+
+                    // FIX-5: store the normalization report on the project (always) and surface any issues —
+                    // never blocks: the import is already delivered at this point.
+                    StoreNormalizationReport(parser.NormalizationReport);
+                    if (parser.NormalizationReport != null && parser.NormalizationReport.HasIssues)
+                    {
+                        MessageBox.Show(
+                            "Image normalization finished with " + parser.NormalizationReport.IssueCount + " issue(s).\r\n" +
+                            "The import proceeded anyway — the full audit is stored on the project and can be opened from\r\nDebug → View Import Normalization Report.",
+                            "Import LSB Service — Image Normalization Issues",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -1736,6 +1750,18 @@ namespace SlideCreater
             // byte-identical project. The window also receives the snapshot (BASE-side
             // source-HTML previews, W5.4) and the project's current assets (thumbnails for
             // unchanged/dropped assets, W5.4).
+            // FIX-5: surface this run's normalization issues — never blocks; the apply is still
+            // available in the diff window and the report is stored on the project at apply time.
+            if (report.Result.NormalizationReport != null && report.Result.NormalizationReport.HasIssues)
+            {
+                MessageBox.Show(
+                    "Image normalization finished with " + report.Result.NormalizationReport.IssueCount + " issue(s).\r\n" +
+                    "The re-import can still proceed — the full audit is stored on the project when you apply, and can be opened from\r\nDebug → View Import Normalization Report.",
+                    "Re-Import LSB Service — Image Normalization Issues",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+
             // ui-improvement item 4: the source file's full path — the diff window derives the
             // Chrome-save sidecar folder (<service>_files/*.css) from it for the rendered
             // source-HTML preview (unstyled + raw markup still work without it).
@@ -1812,6 +1838,12 @@ namespace SlideCreater
             }
 
             ReImportApplyBookkeeping(result);
+
+            // FIX-5: store the normalization report on the project only when the apply succeeded.
+            if (result.Succeeded && report.Result != null)
+            {
+                StoreNormalizationReport(report.Result.NormalizationReport);
+            }
 
             // Post-merge report window (non-modal; owner = this window).
             new ReImportResultWindow(result, report, OnUndoReImport) { Owner = this }.Show();
@@ -1984,6 +2016,65 @@ namespace SlideCreater
             {
                 MarkDirty();
                 ShowProjectAssets();
+            }
+        }
+
+        /// <summary>
+        /// FIX-5: stores the import/re-import image-normalization report on the project under its reserved
+        /// xtra/* key — TrustySave writes every ExtraMetadata entry into the .trusty.zip verbatim, so the
+        /// report becomes a new file inside the saved project. Never throws (a storage failure must not
+        /// break an already-delivered import/re-import).
+        /// </summary>
+        private void StoreNormalizationReport(LsbNormalizationReport report)
+        {
+            if (report == null || _proj == null)
+            {
+                return;
+            }
+            try
+            {
+                _proj.ExtraMetadata[LsbNormalizationReport.ExtraMetadataKey] = report.ToText();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("Failed to store the normalization report: " + ex);
+            }
+        }
+
+        /// <summary>
+        /// FIX-5: opens the stored import image-normalization report in the user's preferred text editor.
+        /// When no report is stored (e.g. a project saved by an older build), says so plainly instead of failing.
+        /// </summary>
+        private void ClickViewNormalizationReport(object sender, RoutedEventArgs e)
+        {
+            string text = null;
+            if (_proj?.ExtraMetadata != null && _proj.ExtraMetadata.TryGetValue(LsbNormalizationReport.ExtraMetadataKey, out string stored))
+            {
+                text = stored;
+            }
+            if (string.IsNullOrEmpty(text))
+            {
+                MessageBox.Show(
+                    "No normalization report is stored on this project yet.\r\nRun an import or re-import first — the report is saved with the project.",
+                    "View Import Normalization Report",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                return;
+            }
+
+            try
+            {
+                string path = Path.Combine(Path.GetTempPath(), "lsbimport-normalization-report.txt");
+                File.WriteAllText(path, text);
+                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); // the user's preferred .txt editor
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Could not open the report in your default text editor:\r\n\r\n" + ex,
+                    "View Import Normalization Report",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
             }
         }
 
