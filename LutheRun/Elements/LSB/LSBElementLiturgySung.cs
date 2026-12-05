@@ -89,43 +89,11 @@ namespace LutheRun.Elements.LSB
 
         public async Task GetResourcesFromLocalOrWeb(string localpath = "")
         {
-            // try loading locally
-            string file = ResolveLocalImageFile(localpath, Image.LocalPath);
-            // (path resolution moved into ResolveLocalImageFile, which also matches percent-encoded names)
-            if (file != null)
-            {
-                try
-                {
-                    Debug.WriteLine($"Loading image from local file {file}.");
-                    Image.Bitmap = new Bitmap(file);
-                    Image.LoadedFrom = "local:" + file;
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"Failed to load local file {file} because {ex}. Falling back to web.");
-                }
-            }
-            // No usable local file - fall back to the LARGEST size available for best quality
-            // (print > retina > screen); normalization downscales it to the element's consistent width.
-            string url = Image.LargestWebUrl;
-            if (!string.IsNullOrEmpty(url))
-            {
-                try
-                {
-                    Debug.WriteLine($"Fetching image {url} from web.");
-
-                    using (Stream rstream = await Xenon.Helpers.WebHelpers.httpClient.GetStreamAsync(url))
-                    {
-                        Image.Bitmap = new Bitmap(rstream);
-                        Image.LoadedFrom = "web:" + url;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"Failed trying to download: {url}\r\n{ex}");
-                }
-            }
+            // D1 (fix-import-image-sizes-v2.plan.md RW-1): delegate to the shared line loader so this
+            // single-image liturgy element procures exactly like a hymn line — prefer the larger of local vs
+            // downloaded by area, honoring D2's offline short-circuit. No normalization is applied (single
+            // image, no siblings); it keeps the legacy render path.
+            await Image.GetResourcesFromLocalOrWeb(localpath);
         }
 
         public string XenonAutoGen(LSBImportOptions lSBImportOptions, ref int indentDepth, int indentSpaces, ParsedLSBElement fullInfo, Dictionary<string, string> ExtraFiles)

@@ -2033,7 +2033,10 @@ namespace SlideCreater
             }
             try
             {
-                _proj.ExtraMetadata[LsbNormalizationReport.ExtraMetadataKey] = report.ToText();
+                _proj.ExtraMetadata[LsbNormalizationReport.ExtraMetadataKey] = report.ToText();          // v1, unchanged
+                string metaJson = report.BuildMetadataJson();
+                if (!string.IsNullOrEmpty(metaJson))
+                    _proj.ExtraMetadata[LsbNormalizationReport.MetadataExtraMetadataKey] = metaJson;
             }
             catch (Exception ex)
             {

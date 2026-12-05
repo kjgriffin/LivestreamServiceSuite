@@ -1635,6 +1635,28 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 
 ---
 
+### R71 — Image normalization v2: single-resample render + nominal-width metadata (fix-import-image-sizes-v2)
+
+> Supersedes R70 for projects imported with this build: the import **no longer rescales** assets — high-res bytes are kept on disk, each line's nominal width rides in `xtra/lsbimport-image-normalization.json`, and the renderer does exactly one resample per line at render time. R70 still applies to v1-era projects (the report menu item is unchanged).
+
+**Setup:** the user's actual failing service file — `D:\Main\tmp\lsb reimport demo\CHROME_Second Sunday in Advent - CK _ Lutheran Service Builder.html` (the v1 repro: multi-line image hymns whose lines were rescaled inconsistently under v1). For step 3, a project imported by an older build (v1-era snapshot) if one is at hand.
+
+**Steps:**
+1. **Regular import (online).** `Import → Import from LSB Service` → the user's file. Hymn #343 "Prepare the Royal Highway": every stanza slide shows **uniform line sizes** (the v1 symptom stays fixed). Open any delivered asset PNG in an image viewer: it is the **largest available variant** (web print when reachable and larger than local; local otherwise) — the import no longer rescales, so on-disk bytes are original quality. Rendered slides are crisp (single resample from original quality at render time). Verse structure intact or improved per D8 — spot-check at least one hymn whose music lines were ~50px tall under v1: they should now get proper verse structure via the relative-height classifier; sources that set `minMusicHeight`/`maxWordHeight` keep legacy behavior exactly.
+2. **Offline check.** Disable the network and import again: the import still succeeds — local copies used for every line. Time it: after K=3 consecutive failed download attempts the short-circuit kicks in (D2) and remaining lines use local immediately; rendering still normalizes relative sizes (metadata-driven) with zero successful web traffic.
+3. **Re-import of a v1-era project.** Open a project imported by an older build → `Import → Re-Import LSB Service…` → the same HTML: the asset-delta panel shows the affected assets as **Replaced** (staged high-res bytes vs. v1's downscaled files); after apply, slides render uniform and the project now carries `xtra/lsbimport-image-normalization.json` — verify via an archive tool on the `.trusty.zip`.
+4. **Report + menu.** `Debug → View Import Normalization Report` opens the v2 audit: per-asset provenance (`local:<path>` / `web:<url>` / `local+web: kept larger — local A×B vs web C×D → winner`) and "kept high-res … nominal width recorded" where applicable; the issues dialog wording is unchanged for lines that genuinely couldn't be re-sourced (the import/re-import proceeds anyway).
+
+**Expect:**
+- Every element's image lines share one consistent display width at render time — computed from stored nominal widths, not from on-disk bytes; degraded lines (smaller than nominal) are never upscaled and center in their slot.
+- On-disk assets hold the largest available variant (never rescaled by the import); a second re-import of the same HTML stages byte-identical high-res bytes (G6 idempotence improves — no resampling nondeterminism).
+- The metadata JSON rides on the project (`xtra/lsbimport-image-normalization.json` inside the `.trusty.zip`) and is read at compile time; a missing/corrupt entry degrades to today's behavior (legacy render path) without blocking.
+- Gates: build **0 errors / 339 warnings** (baseline); LutheRunTests **560/560**; `SlideCreaterTests` **38/38** (+20 new: fifteen `StitchedLineClassifierTests` — relative-height classifier, v1 absolute-threshold pin, Compile-time selection precedence; five `StitchedImageRendererNormalizationTests` — single-resample normalized blocks, legacy-path byte-identity, degraded-line centering, identity-resize pixel-exactness, missing-asset skip).
+
+**Fallback (authoritative coverage):** `LutheRunTests.ImageNormalizationTests` (rewritten for the v2 contract — procurement D1/D2 + metadata JSON persistence) · `SlideCreaterTests.StitchedLineClassifierTests` 15/15 (classifier semantics + selection precedence through Compile) · `SlideCreaterTests.StitchedImageRendererNormalizationTests` 5/5 (single-resample render path).
+
+---
+
 ## 4. Deferred items visible in this matrix (for the log, not failures)
 
 - **W5.1 options-delta review panel (plan §10.3, row :482):** still deferred — see R7's v1-rule note. The W5.1 *progress* fragment (status-bar phase labels) **is** in this build (R17).
@@ -1723,5 +1745,6 @@ A pre-merge backup is captured before the merge. Replaced image bytes are saved 
 | R68 idempotence: second run shows zero changed units, zero user-owned deltas (G6 via v2) | | | WPF + engine (Phase C); gates: build 0/339, engine tests 576/576 |
 | R69 degradation rails: sabotaged element keeps user content; corrupt snapshot zip blocks re-import with a clear message (§D8) | | | WPF + engine (Phases A/D); gates: build 0/339, engine tests 576/576 |
 | R70 image normalization: consistent hymn-image widths + stored audit report (fix-import-image-sizes) | | | WPF + engine; gates: build 0/339, engine tests 554/554 (pre-existing 545 + nine new `ImageNormalizationTests`); engine half unit-tested: `LutheRunTests.ImageNormalizationTests` 9/9 |
+| R71 image normalization v2: single-resample render + nominal-width metadata (fix-import-image-sizes-v2) | | | WPF + engine; gates: build 0/339, LutheRunTests 560/560, SlideCreaterTests 38/38 (+20 new); engine half unit-tested: `StitchedLineClassifierTests` 15/15 + `StitchedImageRendererNormalizationTests` 5/5 |
 
 **Sign-off (Phase 4 exit gate):** all of R0–R9 (incl. R1b), R13–R17 PASS, and R10–R12 (incl. R11b/R11c) PASS or SKIP-with-cited-unit-test → **Phase 4 CLOSED**.

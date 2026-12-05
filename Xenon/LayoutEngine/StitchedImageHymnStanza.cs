@@ -138,6 +138,9 @@ namespace Xenon.LayoutEngine
         public string AssetRef { get; private set; }
         public SixLabors.ImageSharp.Size Size { get; private set; }
 
+        /// <summary>Nominal (consistent) width for this line, from import-time normalization metadata. 0 = no normalization recorded.</summary>
+        public int NominalWidth { get; set; } = 0;
+
         public LSBImageResource(string assetref, SixLabors.ImageSharp.Size size)
         {
             AssetRef = assetref;

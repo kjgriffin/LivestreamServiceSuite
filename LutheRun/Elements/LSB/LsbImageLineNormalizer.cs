@@ -1,8 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -34,6 +33,9 @@ namespace LutheRun.Elements.LSB
 
         /// <summary>True when the line could not be reconciled to its element's target width (or never loaded at all).</summary>
         public bool IsIssue { get; set; }
+
+        /// <summary>Nominal (consistent) width for this line. 0 = none recorded.</summary>
+        public int NominalWidth { get; set; }
     }
 
     /// <summary>One element's audit entry in the normalization report.</summary>
@@ -48,6 +50,9 @@ namespace LutheRun.Elements.LSB
         public string TargetReason { get; set; } = "";
 
         public List<LsbNormalizationLineRecord> Lines { get; set; } = new();
+
+        /// <summary>assetName → nominal width for every line of this element; empty when no normalization was computed.</summary>
+        public Dictionary<string, int> NominalWidthByAsset { get; set; } = new();
 
         public bool HasIssues => Lines.Any(l => l.IsIssue);
     }
@@ -65,6 +70,9 @@ namespace LutheRun.Elements.LSB
     {
         /// <summary>The reserved xtra/* key this report is stored under on the project (plan §D3 namespacing).</summary>
         public const string ExtraMetadataKey = "xtra/lsbimport-normalization-report.txt";
+
+        /// <summary>The reserved xtra/* key the machine-readable normalization metadata is stored under.</summary>
+        public const string MetadataExtraMetadataKey = "xtra/lsbimport-image-normalization.json";
 
         public string SourceHtmlName { get; set; } = "";
 
@@ -91,10 +99,11 @@ namespace LutheRun.Elements.LSB
             int totalLines = Elements.Sum(e => e.Lines.Count);
             sb.AppendLine($"Elements audited: {Elements.Count} · Lines audited: {totalLines} · Issues: {IssueCount}");
             sb.AppendLine();
-            sb.AppendLine("Rule: every element's image lines are normalized to one consistent width — downscale only.");
+            sb.AppendLine("Rule: image lines are NOT resized at import. Each element's consistent (nominal) width is chosen and");
+            sb.AppendLine("recorded as per-line metadata; the single resize happens once at render time against that nominal width.");
             sb.AppendLine("Target per element: (1) the nominal screen width LSB wrote on the <img> tags when a clear majority of lines agree,");
             sb.AppendLine("else (2) the most common loaded width with a clear majority, else (3) the largest available width.");
-            sb.AppendLine("Lines smaller than the target are re-downloaded from their largest web variant (never upscaled); if that is");
+            sb.AppendLine("Lines smaller than the target are re-sourced from their largest web variant and kept as-is (never upscaled); if that is");
             sb.AppendLine("impossible they keep their original bitmap and appear in the issues list below.");
             sb.AppendLine();
 
@@ -112,7 +121,8 @@ namespace LutheRun.Elements.LSB
                 foreach (var l in e.Lines)
                 {
                     string size = $"{l.OriginalWidth}x{l.OriginalHeight}" +
-                        ((l.FinalWidth != l.OriginalWidth || l.FinalHeight != l.OriginalHeight) ? $" → {l.FinalWidth}x{l.FinalHeight}" : "");
+                        ((l.FinalWidth != l.OriginalWidth || l.FinalHeight != l.OriginalHeight) ? $" → {l.FinalWidth}x{l.FinalHeight}" : "") +
+                        (l.NominalWidth > 0 ? $", nominal {l.NominalWidth}" : "");
                     sb.AppendLine($"  - {l.AssetName}: {(string.IsNullOrEmpty(l.LoadedFrom) ? "no source" : l.LoadedFrom)} ({size}) — {l.Action}");
                 }
                 sb.AppendLine();
@@ -134,15 +144,51 @@ namespace LutheRun.Elements.LSB
             }
             return sb.ToString();
         }
+
+        /// <summary>
+        /// {"format":1,"assets":{"&lt;assetName&gt;":&lt;nominalWidth&gt;,…}} — union over all elements'
+        /// NominalWidthByAsset. Compact JSON, no base64 (the base64 convention belongs to ImportSnapshotCodec,
+        /// not a global rule). Empty/absent map ⇒ {"format":1,"assets":{}}. Never throws; "" when nothing to record.
+        /// </summary>
+        public string BuildMetadataJson()
+        {
+            try
+            {
+                var assets = new Dictionary<string, int>();
+                foreach (var e in Elements)
+                {
+                    foreach (var kv in e.NominalWidthByAsset)
+                    {
+                        if (!string.IsNullOrEmpty(kv.Key) && kv.Value > 0)
+                        {
+                            assets[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+
+                var payload = new Dictionary<string, object>
+                {
+                    ["format"] = 1,
+                    ["assets"] = assets,
+                };
+                return System.Text.Json.JsonSerializer.Serialize(payload);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("Failed to build normalization metadata JSON: " + ex);
+                return "";
+            }
+        }
     }
 
     /// <summary>
-    /// The shared image-line normalization pathway (fix-import-image-sizes.plan.md FIX-3): brings
-    /// every loaded line of one element to the element's consistent width and records what was done
-    /// in a per-element audit entry. UI-free, never throws — bitmap work inside try/catch; network
-    /// only through <see cref="LSBElementHymn.HymnImageLine.DownloadLargestVariantAsync"/> (the
-    /// existing WebHelpers client). A line that cannot be brought to the target keeps its original
-    /// bitmap (degrade, never drop) and is flagged as an issue.
+    /// The shared image-line normalization pathway (fix-import-image-sizes-v2.plan.md RW-2): PLANS the
+    /// element's consistent width (target selection + per-line nominal-width metadata) rather than performing
+    /// any import-time rescaling — the single resize happens once at render time against the recorded
+    /// nominal width. UI-free, never throws — bitmap work inside try/catch; network only through
+    /// <see cref="LSBElementHymn.HymnImageLine.DownloadLargestVariantAsync"/> (the existing WebHelpers client).
+    /// A line that cannot be re-sourced to at least the target keeps its original bitmap (degrade, never drop)
+    /// and is flagged as an issue.
     /// </summary>
     internal static class LsbImageLineNormalizer
     {
@@ -151,10 +197,11 @@ namespace LutheRun.Elements.LSB
         public const string ReasonLargest = "no clear size — largest available";
 
         /// <summary>
-        /// Normalizes every loaded line in <paramref name="lines"/> to the element's consistent
-        /// width and returns the per-element audit entry. Downscale only: lines wider than the
-        /// target are resampled down; lines narrower than the target are re-sourced from their
-        /// largest available web variant (never upscaled) and then downscaled. Never throws.
+        /// Plans sizing for every loaded line in <paramref name="lines"/> and returns the per-element audit
+        /// entry. No import-time rescaling is performed: lines wider than the target keep their high-res bytes;
+        /// lines narrower than the target are re-sourced from their largest available web variant (never upscaled)
+        /// and kept as-is. The element's consistent width is recorded as per-line nominal-width metadata for a
+        /// single render-time resize. Never throws.
         /// </summary>
         public static async Task<LsbNormalizationElementReport> NormalizeAsync(string elementName, IEnumerable<LSBElementHymn.HymnImageLine> lines)
         {
@@ -219,67 +266,49 @@ namespace LutheRun.Elements.LSB
 
                     if (w == target)
                     {
-                        entry.Lines.Add(Record(line, w, h, w, h, "kept — already at target width"));
+                        entry.Lines.Add(Record(line, w, h, w, h, "kept — already at nominal width", target));
                         continue;
                     }
 
                     if (w > target)
                     {
-                        Bitmap resized = RescaleToWidth(line.Bitmap, target);
-                        if (resized == null)
-                        {
-                            entry.Lines.Add(Record(line, w, h, w, h, "DEGRADED — rescale failed; kept original bitmap", true));
-                            continue;
-                        }
-                        SwapBitmap(line, resized);
-                        entry.Lines.Add(Record(line, w, h, target, resized.Height, $"downscaled {w}x{h} → {target}x{resized.Height}"));
+                        // v2: no import-time rescale. Keep the high-res bytes as-is and record the
+                        // nominal width for a single render-time resize against it.
+                        entry.Lines.Add(Record(line, w, h, w, h,
+                            $"kept high-res {w}x{h} — nominal width {target} recorded for render-time sizing", target));
+                        continue;
                     }
-                    else // w < target — never upscale: re-source from the largest available web variant.
-                    {
-                        Bitmap larger = null;
-                        try
-                        {
-                            larger = await line.DownloadLargestVariantAsync();
-                        }
-                        catch
-                        {
-                            larger = null; // degrade below
-                        }
 
-                        if (BitmapUsable(larger) && larger.Width >= target)
+                    // w < target — never upscale: re-source from the largest available web variant.
+                    Bitmap larger = null;
+                    try
+                    {
+                        larger = await line.DownloadLargestVariantAsync();
+                    }
+                    catch
+                    {
+                        larger = null; // degrade below
+                    }
+
+                    if (BitmapUsable(larger) && larger.Width >= target)
+                    {
+                        // v2: keep the re-sourced variant as-is — no downscale. The nominal width is
+                        // recorded for render-time sizing instead.
+                        SwapBitmap(line, larger);
+                        line.LoadedFrom = "web:" + line.LargestWebUrl + " (re-sourced for normalization)";
+                        entry.Lines.Add(Record(line, w, h, larger.Width, larger.Height,
+                            $"re-sourced largest variant ({larger.Width}x{larger.Height}) — kept as-is, nominal width {target} recorded", target));
+                    }
+                    else
+                    {
+                        string why = larger == null
+                            ? "no web variant available or download failed"
+                            : $"largest web variant is only {larger.Width}px wide — upscaling to {target} is never performed";
+                        if (larger != null)
                         {
-                            Bitmap final = larger;
-                            bool rescaled = false;
-                            if (larger.Width > target)
-                            {
-                                Bitmap resized = RescaleToWidth(larger, target);
-                                if (resized == null)
-                                {
-                                    try { larger.Dispose(); } catch { /* best effort */ }
-                                    entry.Lines.Add(Record(line, w, h, w, h, "DEGRADED — re-download succeeded but rescale failed; kept original bitmap", true));
-                                    continue;
-                                }
-                                final = resized;
-                                rescaled = true;
-                            }
-                            SwapBitmap(line, final);
-                            line.LoadedFrom = "web:" + line.LargestWebUrl + " (re-downloaded for normalization)";
-                            entry.Lines.Add(Record(line, w, h, target, final.Height,
-                                rescaled
-                                    ? $"re-downloaded largest variant ({larger.Width}x{larger.Height}) then downscaled to {target}x{final.Height}"
-                                    : $"re-downloaded largest variant ({w}x{h} → {target}x{final.Height})"));
+                            try { larger.Dispose(); } catch { /* best effort */ }
                         }
-                        else
-                        {
-                            string why = larger == null
-                                ? "no web variant available or download failed"
-                                : $"largest web variant is only {larger.Width}px wide — upscaling to {target} is never performed";
-                            if (larger != null)
-                            {
-                                try { larger.Dispose(); } catch { /* best effort */ }
-                            }
-                            entry.Lines.Add(Record(line, w, h, w, h, "DEGRADED — kept original bitmap: " + why, true));
-                        }
+                        entry.Lines.Add(Record(line, w, h, w, h, "DEGRADED — kept original bitmap: " + why, target, true));
                     }
                 }
                 catch (Exception ex)
@@ -289,9 +318,19 @@ namespace LutheRun.Elements.LSB
                     {
                         AssetName = line.InferedName ?? "",
                         LoadedFrom = line.LoadedFrom ?? "",
+                        NominalWidth = target,
                         Action = $"DEGRADED — unexpected error during normalization ({ex.GetType().Name}); kept original bitmap",
                         IsIssue = true,
                     });
+                }
+            }
+
+            // v2: record the nominal width for every loaded line (metadata piped through to render time).
+            if (target > 0)
+            {
+                foreach (var line in loaded)
+                {
+                    entry.NominalWidthByAsset[line.InferedName ?? ""] = target;
                 }
             }
 
@@ -333,37 +372,6 @@ namespace LutheRun.Elements.LSB
             return values.GroupBy(x => x).OrderByDescending(g => g.Count()).First().Key;
         }
 
-        /// <summary>
-        /// Resamples <paramref name="source"/> down to exactly <paramref name="targetWidth"/> wide,
-        /// aspect preserved, alpha kept. Returns null on failure (or when no downscale is possible) —
-        /// the caller keeps the original bitmap in place. Never throws.
-        /// </summary>
-        internal static Bitmap RescaleToWidth(Bitmap source, int targetWidth)
-        {
-            try
-            {
-                if (!BitmapUsable(source) || targetWidth <= 0 || targetWidth >= source.Width)
-                {
-                    return null; // only downscale is ever requested — guard anyway
-                }
-
-                double scale = (double)targetWidth / source.Width;
-                int h = Math.Max(1, (int)Math.Round(source.Height * scale)); // aspect preserved
-                var dst = new Bitmap(targetWidth, h, PixelFormat.Format32bppPArgb);     // keep alpha
-                using (var g = Graphics.FromImage(dst))
-                {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;   // text stays crisp on downscale
-                    g.DrawImage(source, new Rectangle(0, 0, targetWidth, h),
-                                new RectangleF(0, 0, source.Width, source.Height), GraphicsUnit.Pixel);
-                }
-                return dst;
-            }
-            catch
-            {
-                return null; // degrade: the original bitmap stays in place
-            }
-        }
-
         /// <summary>True when the bitmap is non-null and still usable — reading its size does not throw.</summary>
         static bool BitmapUsable(Bitmap b)
         {
@@ -392,7 +400,7 @@ namespace LutheRun.Elements.LSB
             }
         }
 
-        static LsbNormalizationLineRecord Record(LSBElementHymn.HymnImageLine line, int ow, int oh, int fw, int fh, string action, bool issue = false)
+        static LsbNormalizationLineRecord Record(LSBElementHymn.HymnImageLine line, int ow, int oh, int fw, int fh, string action, int nominalWidth = 0, bool issue = false)
         {
             return new LsbNormalizationLineRecord
             {
@@ -402,6 +410,7 @@ namespace LutheRun.Elements.LSB
                 OriginalHeight = oh,
                 FinalWidth = fw,
                 FinalHeight = fh,
+                NominalWidth = nominalWidth,
                 Action = action,
                 IsIssue = issue,
             };

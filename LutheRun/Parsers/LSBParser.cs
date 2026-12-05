@@ -106,6 +106,9 @@ namespace LutheRun.Parsers
         public async Task ParseHTML(string path)
         {
             m_elementID = 0;
+            // D2 (fix-import-image-sizes-v2.plan.md RW-1b): reset the offline short-circuit failure
+            // tracker so each import run starts with a fresh consecutive-failure count.
+            LSBElementHymn.HymnImageLine.ResetDownloadFailureTracker();
 
             ServiceFileName = path;
             string html = "";
@@ -571,8 +574,11 @@ namespace LutheRun.Parsers
                                 // lets do it as litimage instead
                                 return false;
                             }
-                            int variance = hymn.LineWidthVariance(Path.GetDirectoryName(ServiceFileName));
-                            if (variance > 10 * hymn.Lines)
+                            double variance = hymn.LineWidthVariance(Path.GetDirectoryName(ServiceFileName));
+                            // RW-1d (fix-import-image-sizes-v2.plan.md): LineWidthVariance is now in nominal-width
+                            // units, so the old 10px-per-line threshold scales to ~0.02 per line (10/480 at the
+                            // typical v1 nominal width); pinned by ImageNormalizationTests against the old formula.
+                            if (variance > 0.02 * hymn.Lines)
                             {
                                 // pretty sure it's not one thing, but lots of sung liturgy
                                 return false;

@@ -3,6 +3,7 @@
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
+using SixLabors.ImageSharp.Processing.Processors.Transforms;
 
 using System;
 using System.Collections.Generic;
@@ -14,6 +15,7 @@ using Xenon.Compiler;
 using Xenon.Helpers;
 using Xenon.LayoutEngine;
 using Xenon.LayoutInfo;
+using Xenon.LayoutInfo.BaseTypes;
 using Xenon.Renderer.Helpers.ImageSharp;
 using Xenon.SlideAssembly;
 
@@ -66,6 +68,30 @@ namespace Xenon.Renderer
                 if (!imageresources.Any())
                 {
                     continue;
+                }
+
+                // RW-5a (fix-import-image-sizes-v2.plan.md): block-level decision — the normalized single-resample path
+                // runs only when every line of the block carries the same nominal width (import-time metadata); otherwise
+                // the legacy native-size canvas + box-fit resize below runs verbatim (byte-identical to v1).
+                bool normalized = imageresources.Count > 0
+                    && imageresources.All(i => i.NominalWidth > 0)
+                    && imageresources.Select(i => i.NominalWidth).Distinct().Count() == 1;
+                int nominalW = normalized ? imageresources[0].NominalWidth : 0;
+
+                if (normalized)
+                {
+                    try
+                    {
+                        RenderNormalizedBlock(ibmp, ikbmp, musicbox, imageresources, nominalW, projassets, messages);
+                        b++;
+                        continue;
+                    }
+                    catch (Exception ex)
+                    {
+                        // RW-5 robustness: never throw out of RenderSlide — log and fall back to the legacy rendering
+                        // of this block so the slide is still produced.
+                        messages.Add(new Compiler.XenonCompilerMessage() { ErrorMessage = "Normalized render failed; fell back to legacy rendering", ErrorName = "Normalized Render Fallback", Generator = "StitchedImageRenderer", Inner = ex.Message, Level = Compiler.XenonCompilerMessageType.Warning, Token = new Token("stitched-normalized-fallback", int.MaxValue) });
+                    }
                 }
 
                 int width = imageresources.Select(i => i.Size.Width).Max();
@@ -150,6 +176,111 @@ namespace Xenon.Renderer
             res.Bitmap = ibmp;
             res.KeyBitmap = ikbmp;
             return res;
+        }
+
+        /// <summary>
+        /// RW-5b (fix-import-image-sizes-v2.plan.md): single-resample rendering for a block whose lines all carry the same
+        /// nominal width. Each line is resampled exactly once — from its original on-disk resolution to its final display size
+        /// (normalization × box-fit combined) — into a canvas already sized to the music box, so CommonDrawingBoxRenderer.Render's
+        /// internal Resize(ResizeMode.Max) is an identity operation and no second resample occurs. Degraded lines (native width &lt; nominal)
+        /// are never upscaled: they render at native size × box-fit scale, centered in their nominal-width slot. Missing assets skip the line
+        /// with a logged message — the slide still renders. Throws only on unexpected faults; RenderSlide catches those and falls back to
+        /// the legacy rendering of the block (never throws out of RenderSlide).
+        /// </summary>
+        private static void RenderNormalizedBlock(Image<Bgra32> ibmp, Image<Bgra32> ikbmp, DrawingBoxLayout musicbox, List<LSBImageResource> imageresources, int nominalW, IAssetResolver projassets, List<Compiler.XenonCompilerMessage> messages)
+        {
+            int boxW = musicbox.Box.Rectangle.Size.Width;   // same fields CommonDrawingBoxRenderer uses
+            int boxH = musicbox.Box.Rectangle.Size.Height;
+
+            // nominal geometry — what the block looks like once every line is at width W
+            int hnomTotal = 0;
+            foreach (var i in imageresources)
+            {
+                hnomTotal += Math.Max(1, (int)Math.Round(i.Size.Height * (double)nominalW / i.Size.Width));
+            }
+
+            // box-fit factor — exactly what ResizeMode.Max would compute on a nominalW × hnomTotal canvas
+            double f = Math.Min((double)boxW / nominalW, (double)boxH / hnomTotal);
+
+            Image<Bgra32> hibmp = new Image<Bgra32>(boxW, boxH);   // EXACT box size → Render()'s resize is identity (pinned by test 5e)
+            int slotW = Math.Max(1, (int)Math.Round(nominalW * f));
+
+            int ox = 0;
+            switch (musicbox.HorizontalAlignment)
+            {
+                case LWJHAlign.Center:
+                case LWJHAlign.Centered:
+                    ox = (boxW - slotW) / 2;
+                    break;
+                case LWJHAlign.Right:
+                    ox = boxW - slotW;
+                    break;
+            }
+
+            int oy = 0;
+            switch (musicbox.VerticalAlignment)
+            {
+                case LWJVAlign.Center:
+                    oy = (boxH - Math.Max(1, (int)Math.Round(hnomTotal * f))) / 2;
+                    break;
+                case LWJVAlign.Bottom:
+                    oy = boxH - Math.Max(1, (int)Math.Round(hnomTotal * f));
+                    break;
+            }
+
+            int y = oy;
+            foreach (var image in imageresources)
+            {
+                Image<Bgra32> src;
+                try
+                {
+                    src = Image.Load<Bgra32>(projassets.GetProjectAssetByName(image.AssetRef).CurrentPath);
+                }
+                catch (Exception ex)
+                {
+                    messages.Add(new Compiler.XenonCompilerMessage() { ErrorMessage = "Error loading image", ErrorName = "Error Loading Asset", Generator = "StitchedImageRenderer", Inner = ex.Message, Level = Compiler.XenonCompilerMessageType.Error, Token = new Token(image.AssetRef, int.MaxValue) });
+                    continue; // skip the line, never abort the slide
+                }
+
+                double s = f * nominalW / src.Width;          // THE combined effective resize: normalization × box-fit
+                int dw, dh, x = ox;
+                if (src.Width >= nominalW)
+                {
+                    // the normal case — one downscale from original quality
+                    dw = Math.Max(1, (int)Math.Round(src.Width * s));
+                    dh = Math.Max(1, (int)Math.Round(src.Height * s));
+                }
+                else
+                {
+                    // degraded line: never stretched to its nominal slot — native size × box-fit only, centered in it
+                    dw = Math.Max(1, (int)Math.Round(src.Width * f));
+                    dh = Math.Max(1, (int)Math.Round(src.Height * f));
+                    x = ox + (slotW - dw) / 2;
+                }
+
+                // THE single resample: scale the line once to its final display size, then draw at 1:1.
+                if (dw != src.Width || dh != src.Height)
+                {
+                    src.Mutate(ctx => ctx.Resize(new ResizeOptions { Mode = ResizeMode.Max, Size = new SixLabors.ImageSharp.Size(dw, dh) }));
+                }
+
+                // keep the draw inside the canvas — rounding drift is sub-pixel and clipping preserves "never throw"
+                if (y >= boxH || x >= boxW)
+                {
+                    continue;
+                }
+                int drawX = Math.Min(x, boxW - 1);
+                int drawY = Math.Min(y, boxH - 1);
+                hibmp.Mutate(ctx => ctx.DrawImage(src, new Point(drawX, drawY), 1f));
+                y += dh;
+            }
+
+            if (musicbox.InvertAll)
+            {
+                hibmp.Mutate(ctx => ctx.Invert());
+            }
+
+            CommonDrawingBoxRenderer.Render(ibmp, ikbmp, musicbox, hibmp);   // identity resize + alignment + key inference — no content resample
         }
 
         public Task<RenderedSlide> VisitSlideForRendering(Slide slide, IAssetResolver assetResolver, ISlideRendertimeInfoProvider info, List<XenonCompilerMessage> Messages, RenderedSlide result)

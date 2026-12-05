@@ -11,8 +11,10 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Xenon.Helpers;
@@ -74,10 +76,19 @@ namespace LutheRun.Elements.LSB
 
         }
 
-        public int LineWidthVariance(string localpath = "")
+        /// <summary>
+        /// The total absolute deviation of each line's trimmed width from the first line's, in
+        /// nominal-width units (fix-import-image-sizes-v2.plan.md RW-1d): each trimmed width is divided by its
+        /// line's NominalWidth (&gt;0) before accumulating, so the value is invariant to the resolution at which
+        /// assets were procured (screen/retina/print). Lines without a nominal keep their raw pixel widths.
+        /// The caller compares this against a threshold proportional to the number of lines (~0.02 per line —
+        /// the old 10px-per-line threshold expressed in nominal-width units at the typical v1 nominal width of
+        /// ~480px) to decide "one thing" vs "lots of sung liturgy".
+        /// </summary>
+        public double LineWidthVariance(string localpath = "")
         {
-            int variance = 0;
-            int width = 0;
+            double variance = 0;
+            double width = 0;
             bool first = true;
             Task.Run(() => GetResourcesFromLocalOrWeb(localpath)).Wait();
             foreach (var image in ImageUrls)
@@ -85,12 +96,12 @@ namespace LutheRun.Elements.LSB
                 // need to perform some image manipulation. crop based on black&white to find true size
                 if (image.Loaded)
                 {
-                    //int iwidth = Xenon.Helpers.GraphicsHelper.TrimBitmap(image.Bitmap, Color.FromArgb(230, 230, 230)).Width;
-                    //var nb = Xenon.Helpers.GraphicsHelper.Rescale(image.Bitmap, 2);
-                    var iwidth = image.Bitmap.TrimBitmap(Color.FromArgb(0, 0, 0, 0), false).Width;
-                    // resize image here?
-                    //image.Bitmap = tb;
-                    //var iwidth = image.Bitmap.Width;
+                    var iwidth = (double)image.Bitmap.TrimBitmap(Color.FromArgb(0, 0, 0, 0), false).Width;
+                    // Normalize by the line's nominal width so the value is resolution-invariant.
+                    if (image.NominalWidth > 0)
+                    {
+                        iwidth /= image.NominalWidth;
+                    }
                     if (first)
                     {
                         width = iwidth;
@@ -571,67 +582,156 @@ namespace LutheRun.Elements.LSB
                 return imageline;
             }
 
+            /// <summary>
+            /// D2 offline short-circuit (fix-import-image-sizes-v2.plan.md): counts consecutive hard connection
+            /// failures within one import run so that after K=3 the remaining lines skip the download attempt
+            /// entirely and use local copies immediately. Reset at parse start (<see cref="LSBParser.ParseHTML"/>).
+            /// Never throws; a reset means a later online run behaves normally.
+            /// </summary>
+            private static int _consecutiveHardFailures = 0;
+
+            internal const int DownloadFailureShortCircuitThreshold = 3;
+
+            internal static bool ShouldSkipDownload() => Volatile.Read(ref _consecutiveHardFailures) >= DownloadFailureShortCircuitThreshold;
+
+            internal static void RecordHardFailure() => Interlocked.Increment(ref _consecutiveHardFailures);
+
+            internal static void ResetDownloadFailureTracker() => Interlocked.Exchange(ref _consecutiveHardFailures, 0);
+
             public Task GetResourcesFromLocalOrWeb(string localpath = "")
             {
 
                 return Task.Run(async () =>
-                           {
-                               Bitmap b = null;
-                               // try loading locally
-                               // (path resolution moved into ResolveLocalImageFile, which also matches percent-encoded names)
-                               string file = ResolveLocalImageFile(localpath, LocalPath);
-                               bool foundlocal = false;
-                               if (file != null)
-                               {
-                                   try
-                                   {
-                                       Debug.WriteLine($"Loading image from local file {file}.");
-                                       b = new Bitmap(file);
-                                       foundlocal = true;
-                                   }
-                                   catch (Exception ex)
-                                   {
-                                       Debug.WriteLine($"Failed to load local file {file} because {ex}. Falling back to web.");
-                                   }
-                               }
-                               if (!foundlocal)
-                               {
-                                   Debug.WriteLine($"Failed to load local file {LocalPath} since it does not exist next to the HTML file. Falling back to web.");
-                                   // No usable local file - fall back to the LARGEST size available for best quality
-                                   // (print > retina > screen); normalization downscales it to the element's consistent width.
-                                   string url = LargestWebUrl;
-                                   if (!string.IsNullOrEmpty(url))
-                                   {
-                                       try
-                                       {
-                                           Debug.WriteLine($"Fetching image {url} from web.");
+                            {
+                                Bitmap b = null;          // the procured bitmap (local or web)
+                                bool foundlocal = false;
 
-                                           using (Stream rstream = await WebHelpers.httpClient.GetStreamAsync(url))
-                                           {
-                                               b = new Bitmap(rstream);
-                                               LoadedFrom = "web:" + url;
-                                           }
-                                       }
-                                       catch (Exception ex)
-                                       {
-                                           Debug.WriteLine($"Failed trying to download: {url}\r\n{ex}");
-                                       }
-                                   }
-                               }
-                               try
-                               {
-                                   if (b != null)
-                                   {
-                                       Bitmap = b;
-                                       Loaded = true;
-                                   }
-                               }
-                               catch (Exception ex)
-                               {
-                                   Debug.WriteLine($"Failed setting image for: {LocalPath}\r\n{ex}");
-                               }
-                           });
+                                // 1. Load local file if it resolves (fast; offline never blocks on a download that can't
+                                //    succeed before the local read).
+                                string file = ResolveLocalImageFile(localpath, LocalPath);
+                                if (file != null)
+                                {
+                                    try
+                                    {
+                                        Debug.WriteLine($"Loading image from local file {file}.");
+                                        b = new Bitmap(file);
+                                        LoadedFrom = "local:" + file;
+                                        foundlocal = true;
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        Debug.WriteLine($"Failed to load local file {file} because {ex}. Falling back to web.");
+                                        try { b?.Dispose(); } catch { /* best effort */ }
+                                        b = null;
+                                        LoadedFrom = "";
+                                    }
+                                }
 
+                                // 2. D1: when a URL exists, ALSO download the largest web variant (print > retina > screen)
+                                //    and keep whichever is LARGER by area — even if local loaded. Honors D2's offline
+                                //    short-circuit (skip the attempt entirely once K consecutive hard failures are seen).
+                                string url = LargestWebUrl;
+                                Bitmap webBmp = null;
+                                if (!string.IsNullOrEmpty(url) && !ShouldSkipDownload())
+                                {
+                                    try
+                                    {
+                                        Debug.WriteLine($"Fetching image {url} from web.");
+
+                                        using (Stream rstream = await WebHelpers.httpClient.GetStreamAsync(url))
+                                        {
+                                            webBmp = new Bitmap(rstream);
+                                        }
+                                        ResetDownloadFailureTracker(); // a success breaks the consecutive-failure run
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        Debug.WriteLine($"Failed trying to download: {url}\r\n{ex}");
+                                        if (IsHardConnectionFailure(ex))
+                                        {
+                                            RecordHardFailure();
+                                        }
+                                    }
+                                }
+
+                                // 3. Choose by area; tie → local. Neither loaded → soft-fail as today (no bitmap).
+                                if (webBmp != null)
+                                {
+                                    try
+                                    {
+                                        int lw = b?.Width ?? 0, lh = b?.Height ?? 0;   // local dims (before any dispose)
+                                        int ww = webBmp.Width, wh = webBmp.Height;      // web dims
+                                        long localArea = (long)lw * lh;
+                                        long webArea = (long)ww * wh;
+
+                                        if (!foundlocal || b == null)
+                                        {
+                                            // Only the web copy is available.
+                                            b = webBmp;
+                                            LoadedFrom = "web:" + url;
+                                            webBmp = null;
+                                        }
+                                        else if (webArea > localArea)
+                                        {
+                                            try { b.Dispose(); } catch { /* best effort */ }
+                                            b = webBmp;
+                                            LoadedFrom = $"local+web: kept larger — local {lw}x{lh} vs web {ww}x{wh} → web";
+                                            webBmp = null;
+                                        }
+                                        else
+                                        {
+                                            // Keep local (tie or smaller).
+                                            try { webBmp.Dispose(); } catch { /* best effort */ }
+                                            webBmp = null;
+                                            LoadedFrom = $"local+web: kept larger — local {lw}x{lh} vs web {ww}x{wh} → local";
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        // If we bailed out mid-way (exception) and the web bitmap wasn't kept, don't leak it.
+                                        if (webBmp != null && !ReferenceEquals(webBmp, b))
+                                        {
+                                            try { webBmp.Dispose(); } catch { /* best effort */ }
+                                            webBmp = null;
+                                        }
+                                    }
+                                }
+
+                                try
+                                {
+                                    if (b != null)
+                                    {
+                                        Bitmap = b;
+                                        Loaded = true;
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    Debug.WriteLine($"Failed setting image for: {LocalPath}\r\n{ex}");
+                                }
+                            });
+            }
+
+            /// <summary>
+            /// True when the exception chain indicates a genuine connectivity problem (a SocketException, or an
+            /// HttpRequestException with no status code) rather than an HTTP-level failure — the latter means we
+            /// reached the server and the retry policy already did its job. Used by D2's offline short-circuit.
+            /// </summary>
+            static bool IsHardConnectionFailure(Exception ex)
+            {
+                for (var e = ex; e != null; e = e.InnerException)
+                {
+                    if (e is System.Net.Http.HttpRequestException hre)
+                    {
+                        // Reached the server (has a status code)? Not a hard failure.
+                        return hre.StatusCode == null;
+                    }
+                    if (e is SocketException)
+                    {
+                        return true;
+                    }
+                }
+                return false;
             }
 
             /// <summary>
@@ -643,7 +743,9 @@ namespace LutheRun.Elements.LSB
             public async Task<Bitmap> DownloadLargestVariantAsync()
             {
                 string url = LargestWebUrl;
-                if (string.IsNullOrEmpty(url))
+                // D2 (fix-import-image-sizes-v2.plan.md RW-1): honor the offline short-circuit — a run that went
+                // offline mid-normalization must not keep retrying a dead connection.
+                if (string.IsNullOrEmpty(url) || ShouldSkipDownload())
                 {
                     return null;
                 }
@@ -651,12 +753,18 @@ namespace LutheRun.Elements.LSB
                 {
                     using (Stream rstream = await WebHelpers.httpClient.GetStreamAsync(url))
                     {
-                        return new Bitmap(rstream);
+                    ResetDownloadFailureTracker(); // a success breaks the consecutive-failure run
+                    return new Bitmap(rstream);
                     }
                 }
                 catch (Exception ex)
                 {
                     Debug.WriteLine($"Failed trying to download largest variant: {url}\r\n{ex}");
+                    // D2: count hard connection failures so the shared short-circuit can kick in.
+                    if (IsHardConnectionFailure(ex))
+                    {
+                        RecordHardFailure();
+                    }
                     return null;
                 }
             }

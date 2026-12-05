@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 using Xenon.Compiler.LanguageDefinition;
@@ -34,6 +35,12 @@ namespace Xenon.Compiler.AST
 
         public int MinMusicHeight { get; set; } = 95;
         public int MaxWordHeight { get; set; } = 45;
+
+        /// <summary>
+        /// The line classifier chosen at Compile time (fix-import-image-sizes-v2.plan.md RW-4e). Null until
+        /// compiled — Generate falls back to a default relative-height classifier with the node's thresholds.
+        /// </summary>
+        internal IStitchedLineClassifier Classifier { get; set; }
 
         private string CopyrightTune
         {
@@ -97,7 +104,9 @@ namespace Xenon.Compiler.AST
 
             if (Lexer.Inspect("("))
             {
-                var fargs = Lexer.ConsumeOptionalNamedArgsUnenclosed_WithFlags(new string[] { "minMusicHeight", "maxWordHeight" });
+                // RW-4e (fix-import-image-sizes-v2.plan.md): lineClassifier / minSplitRatio join the legacy
+                // numeric params as optional source-text configuration for the pluggable line classifier.
+                var fargs = Lexer.ConsumeOptionalNamedArgsUnenclosed_WithFlags(new string[] { "minMusicHeight", "maxWordHeight", "lineClassifier", "minSplitRatio" });
 
                 if (fargs.flags.Contains("stitchall"))
                 {
@@ -117,7 +126,61 @@ namespace Xenon.Compiler.AST
                     hymn.MaxWordHeight = mwh;
                 }
 
+                // RW-4e (fix-import-image-sizes-v2.plan.md): classifier selection. Precedence (deterministic):
+                // explicit lineClassifier > presence of either legacy numeric param ⇒ absolute (backward compat
+                // for hand-edited sources — D8) > default relative. Malformed values are ignored safely.
+                bool hasLegacyParams = fargs.args.ContainsKey("minMusicHeight") || fargs.args.ContainsKey("maxWordHeight");
+                string classifierName = null;
+                if (fargs.args.TryGetValue("lineClassifier", out var lcVal))
+                {
+                    string cn = lcVal.tvalue?.Trim();
+                    if (!string.IsNullOrEmpty(cn) &&
+                        (cn.Equals("relative", StringComparison.OrdinalIgnoreCase) || cn.Equals("absolute", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        classifierName = cn.ToLowerInvariant();
+                    }
+                }
+                double minSplitRatio = 2.0;
+                if (fargs.args.TryGetValue("minSplitRatio", out var msrVal) && double.TryParse(msrVal.tvalue, out double msv) && msv > 0)
+                {
+                    minSplitRatio = msv;
+                }
+
+                if (classifierName == "absolute" || (classifierName != "relative" && hasLegacyParams))
+                {
+                    // LEGACY — v1 absolute thresholds, behavior-pinned for sources that set the numeric params.
+                    hymn.Classifier = new AbsoluteThresholdLineClassifier
+                    {
+                        MinMusicHeight = hymn.MinMusicHeight,
+                        MaxWordHeight = hymn.MaxWordHeight,
+                    };
+                }
+                else
+                {
+                    // NEW DEFAULT (D8) — resolution-invariant relative-height split; single-line elements fall
+                    // back to the legacy thresholds with this node's configured values.
+                    hymn.Classifier = new RelativeHeightLineClassifier(
+                        new AbsoluteThresholdLineClassifier
+                        {
+                            MinMusicHeight = hymn.MinMusicHeight,
+                            MaxWordHeight = hymn.MaxWordHeight,
+                        },
+                        minSplitRatio);
+                }
+
                 Lexer.GobbleWhitespace();
+            }
+
+            // RW-4e (fix-import-image-sizes-v2.plan.md): no parameter group at all → default relative
+            // classifier, so the node is always self-describing about which split it will use.
+            if (hymn.Classifier == null)
+            {
+                hymn.Classifier = new RelativeHeightLineClassifier(
+                    new AbsoluteThresholdLineClassifier
+                    {
+                        MinMusicHeight = hymn.MinMusicHeight,
+                        MaxWordHeight = hymn.MaxWordHeight,
+                    });
             }
 
             Lexer.GobbleandLog("{", "Expected opening '{'");
@@ -233,6 +296,32 @@ namespace Xenon.Compiler.AST
                 }
             }
 
+            // RW-4b (fix-import-image-sizes-v2.plan.md): read the import-time normalization metadata once per
+            // Generate call — assetName → nominal width, used to attach widths to line resources and to size
+            // over-height warnings in display terms. Never throws; missing/corrupt input -> empty dict.
+            Dictionary<string, int> nominalByAsset = ReadNominalWidths(project);
+
+            // RW-4c: small helper that copies a line's nominal width from the metadata onto its resource.
+            LSBImageResource Res(string name, SixLabors.ImageSharp.Size size) =>
+                new LSBImageResource(name, size) { NominalWidth = nominalByAsset.TryGetValue(name, out int nw) ? nw : 0 };
+
+            // RW-4f: nominal-aware sizes — for each asset with a known nominal width W > 0, the display
+            // geometry once every line is at width W: (W, max(1, round(h·W/w))). Used only by the
+            // over-height warnings and the one-slide-vs-per-verse check below.
+            Dictionary<string, SixLabors.ImageSharp.Size> effectiveSizes = new Dictionary<string, SixLabors.ImageSharp.Size>();
+            foreach (var kv in ImageSizes)
+            {
+                if (nominalByAsset.TryGetValue(kv.Key, out int nw) && nw > 0 && kv.Value.Width > 0)
+                {
+                    int eh = Math.Max(1, (int)Math.Round((double)kv.Value.Height * nw / kv.Value.Width));
+                    effectiveSizes[kv.Key] = new SixLabors.ImageSharp.Size(nw, eh);
+                }
+                else
+                {
+                    effectiveSizes[kv.Key] = kv.Value;
+                }
+            }
+
             // create stanzainfo for everything
             // loop over every image
             // when we find a music line we find all text related to it (everything after until next music line)
@@ -271,14 +360,14 @@ namespace Xenon.Compiler.AST
                 }
 
                 //slide.Data[StitchedImageRenderer.DATAKEY_IMAGES] = ImageSizes.Select(i => new LSBImageResource(i.Key, i.Value)).ToList();
-                slide.Data[StitchedImageRenderer.DATAKEY_BOX_ASSIGNED_IMAGES] = ImageSizes.Select(i => (new LSBImageResource(i.Key, i.Value), ImageAssets.First(x => x.name == i.Key).bid)).ToList();
+                slide.Data[StitchedImageRenderer.DATAKEY_BOX_ASSIGNED_IMAGES] = ImageSizes.Select(i => (Res(i.Key, i.Value), ImageAssets.First(x => x.name == i.Key).bid)).ToList();
 
                 slide.AddPostset(_Parent, true, true);
 
                 (this as IXenonASTCommand).ApplyLayoutOverride(project, Logger, slide, LanguageKeywordCommand.StitchedImage);
                 //project.Slides.Add(slide);
                 slides.Add(slide);
-                WarnVerseOverheightStitchAll(Logger, ImageSizes);
+                WarnVerseOverheightStitchAll(Logger, effectiveSizes); // RW-4f: nominal-aware display geometry
 
                 return slide.ToList();
 
@@ -313,7 +402,7 @@ namespace Xenon.Compiler.AST
 
             if (ManualStitch)
             {
-                return BuildFromManualStitch(project, _Parent, Logger, ImageSizes);
+                return BuildFromManualStitch(project, _Parent, Logger, ImageSizes, nominalByAsset);
             }
 
 
@@ -322,12 +411,36 @@ namespace Xenon.Compiler.AST
             LSBImageResource linemusic = null;
             List<LSBImageResource> linetexts = new List<LSBImageResource>();
             List<(LSBImageResource music, List<LSBImageResource> words)> CollatedLines = new List<(LSBImageResource music, List<LSBImageResource> words)>();
+
+            // RW-4d (fix-import-image-sizes-v2.plan.md): the pluggable classifier replaces v1's hardcoded
+            // height comparisons; Unconfident lines are dropped from collation + logged exactly as before.
+            IStitchedLineClassifier clf = Classifier ?? new RelativeHeightLineClassifier(
+                new AbsoluteThresholdLineClassifier { MinMusicHeight = MinMusicHeight, MaxWordHeight = MaxWordHeight });
+            var sizesInOrder = new List<SixLabors.ImageSharp.Size>(ImageAssets.Count);
+            foreach (var a in ImageAssets)
+            {
+                // A missing size means the asset failed to load above — classify it as degenerate so the loop
+                // below can degrade gracefully instead of throwing.
+                sizesInOrder.Add(ImageSizes.TryGetValue(a.name, out var sz) ? sz : new SixLabors.ImageSharp.Size(0, 0));
+            }
+            IReadOnlyList<StitchedLineKind> kinds = clf.Classify(sizesInOrder);
+
             for (int i = 0; i < ImageAssets.Count; i++)
             {
-                // check for new music line
-                if (ImageSizes[ImageAssets[i].name].Height > MinMusicHeight)
+                string name = ImageAssets[i].name;
+                if (!ImageSizes.TryGetValue(name, out var size))
                 {
-                    if (ImageSizes[ImageAssets[i].name].Height > 130 && i == 0)
+                    // Asset failed to load above — no size to classify. Degrade: unconfident line (logged below).
+                    unconfidentaboutlinetype = true;
+                    badlines.Add($"'{ImageAssets[i]}'[{i}](no size)");
+                    continue;
+                }
+
+                StitchedLineKind kind = kinds[i];
+                if (kind == StitchedLineKind.Music)
+                {
+                    // check for new music line
+                    if (size.Height > 130 && i == 0)
                     {
                     }
                     // add previous lines
@@ -337,18 +450,18 @@ namespace Xenon.Compiler.AST
                     }
 
                     // create new stuff
-                    linemusic = new LSBImageResource(ImageAssets[i].name, ImageSizes[ImageAssets[i].name]);
+                    linemusic = Res(name, size);
                     linetexts = new List<LSBImageResource>();
                 }
                 // is text. attach to previous line
-                else if (ImageSizes[ImageAssets[i].name].Height < MaxWordHeight)
+                else if (kind == StitchedLineKind.Word)
                 {
-                    linetexts.Add(new LSBImageResource(ImageAssets[i].name, ImageSizes[ImageAssets[i].name]));
+                    linetexts.Add(Res(name, size));
                 }
                 else
                 {
                     unconfidentaboutlinetype = true;
-                    badlines.Add($"'{ImageAssets[i]}'[{i}]{ImageSizes[ImageAssets[i].name].Height}h");
+                    badlines.Add($"'{ImageAssets[i]}'[{i}]{size.Height}h");
                 }
             }
             if (linemusic != null)
@@ -358,7 +471,7 @@ namespace Xenon.Compiler.AST
 
             if (unconfidentaboutlinetype)
             {
-                Logger.Log(new XenonCompilerMessage() { ErrorMessage = $"Unconfident about linetype of lines {string.Join(", ", badlines)} for hymn {HymnName}{Environment.NewLine}Consider providing optional param (minMusicHeight=XXX,maxWordHeight=XXX). Defaults to (95,45)", ErrorName = "Autogen Unconfident", Generator = "XenonASTStitchedHymn:Generate()", Inner = "", Level = XenonCompilerMessageType.Warning, Token = ("", IXenonASTCommand.GetParentExpression(this)._SourceLine) });
+                Logger.Log(new XenonCompilerMessage() { ErrorMessage = $"Unconfident about linetype of lines {string.Join(", ", badlines)} for hymn {HymnName}{Environment.NewLine}Consider providing optional param (minSplitRatio=X) or (lineClassifier=absolute). Defaults to the relative-height split with minSplitRatio=2.0", ErrorName = "Autogen Unconfident", Generator = "XenonASTStitchedHymn:Generate()", Inner = "", Level = XenonCompilerMessageType.Warning, Token = ("", IXenonASTCommand.GetParentExpression(this)._SourceLine) });
             }
             //if (unconfidentaboutlinetype)
             //{
@@ -406,13 +519,14 @@ namespace Xenon.Compiler.AST
                 }
 
                 //slide.Data[StitchedImageRenderer.DATAKEY_IMAGES] = ImageAssets.Select(i => new LSBImageResource(i.name, ImageSizes[i.name])).ToList();
-                slide.Data[StitchedImageRenderer.DATAKEY_BOX_ASSIGNED_IMAGES] = ImageAssets.Select(i => (new LSBImageResource(i.name, ImageSizes[i.name]), i.bid)).ToList();
+                // RW-4f: skip assets that failed to load above (already logged) instead of crashing the compile.
+                slide.Data[StitchedImageRenderer.DATAKEY_BOX_ASSIGNED_IMAGES] = ImageAssets.Where(a => ImageSizes.ContainsKey(a.name)).Select(i => (Res(i.name, ImageSizes[i.name]), i.bid)).ToList();
 
                 slide.AddPostset(_Parent, true, true);
 
                 (this as IXenonASTCommand).ApplyLayoutOverride(project, Logger, slide, LanguageKeywordCommand.StitchedImage);
                 //project.Slides.Add(slide);
-                WarnVerseOverheight(Logger, ImageSizes);
+                WarnVerseOverheight(Logger, effectiveSizes); // RW-4f: nominal-aware display geometry
 
                 return slide.ToList();
             }
@@ -476,11 +590,18 @@ namespace Xenon.Compiler.AST
             }
 
             // 2. add the height of all the images. if height > 1200??? then we'll do it by stanza
+            // RW-4f (fix-import-image-sizes-v2.plan.md): use nominal-aware display geometry — once every line is at its
+            // recorded nominal width, each asset's display height is h·W/w. Assets that failed to load above have no
+            // size and are skipped (degrade: they contribute nothing rather than crashing the compile).
             const int MaxHeightForImages = 1200;
             int height = 0;
             foreach (var lineitem in ImageAssets)
             {
-                height += ImageSizes[lineitem.name].Height;
+                if (!effectiveSizes.TryGetValue(lineitem.name, out var esz))
+                {
+                    continue;
+                }
+                height += esz.Height;
             }
 
             if (height < MaxHeightForImages)
@@ -602,7 +723,49 @@ namespace Xenon.Compiler.AST
             return slides;
         }
 
-        private List<Slide> BuildFromManualStitch(Project project, IXenonASTElement _Parent, XenonErrorLogger logger, Dictionary<string, SixLabors.ImageSharp.Size> imageSizes)
+        /// <summary>
+        /// RW-4b (fix-import-image-sizes-v2.plan.md): read the import-time normalization metadata from the project's
+        /// ExtraMetadata — assetName → nominal width. The key string is duplicated here as a literal because Xenon must not
+        /// reference LutheRun; it mirrors LsbNormalizationReport.MetadataExtraMetadataKey ("xtra/lsbimport-image-normalization.json").
+        /// Never throws: missing/corrupt input yields an empty dictionary (assets render at native size, v1 behavior).
+        /// </summary>
+        private static Dictionary<string, int> ReadNominalWidths(Project project)
+        {
+            var result = new Dictionary<string, int>();
+            try
+            {
+                if (project?.ExtraMetadata == null || !project.ExtraMetadata.TryGetValue("xtra/lsbimport-image-normalization.json", out string metaJson))
+                {
+                    return result;
+                }
+
+                using JsonDocument doc = JsonDocument.Parse(metaJson);
+                if (!doc.RootElement.TryGetProperty("format", out var fmt) || fmt.ValueKind != JsonValueKind.Number || fmt.GetInt32() != 1)
+                {
+                    return result; // unknown format — ignore safely
+                }
+                if (!doc.RootElement.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Object)
+                {
+                    return result;
+                }
+
+                foreach (var prop in assets.EnumerateObject())
+                {
+                    int w = 0;
+                    if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out w) && w > 0)
+                    {
+                        result[prop.Name] = w;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("Failed to read normalization metadata: " + ex);
+            }
+            return result;
+        }
+
+        private List<Slide> BuildFromManualStitch(Project project, IXenonASTElement _Parent, XenonErrorLogger logger, Dictionary<string, SixLabors.ImageSharp.Size> imageSizes, Dictionary<string, int> nominalByAsset)
         {
             // NO CLUE HOW to handle box assigned images???
             // just dump them into the first box
@@ -638,7 +801,7 @@ namespace Xenon.Compiler.AST
                 }
 
                 // only support box id 0
-                slide.Data[StitchedImageRenderer.DATAKEY_BOX_ASSIGNED_IMAGES] = slideToMake.Select(i => (new LSBImageResource(i, imageSizes[i]), 0)).ToList();
+                slide.Data[StitchedImageRenderer.DATAKEY_BOX_ASSIGNED_IMAGES] = slideToMake.Select(i => (new LSBImageResource(i, imageSizes[i]) { NominalWidth = nominalByAsset.TryGetValue(i, out int nw) ? nw : 0 }, 0)).ToList();
 
                 slide.AddPostset(_Parent, true, true);
 
@@ -652,10 +815,16 @@ namespace Xenon.Compiler.AST
             return slides;
         }
 
-        private void WarnVerseOverheight(XenonErrorLogger Logger, Dictionary<string, SixLabors.ImageSharp.Size> ImageSizes)
+        private void WarnVerseOverheight(XenonErrorLogger Logger, Dictionary<string, SixLabors.ImageSharp.Size> sizes)
         {
-            var heightaprox = 200 + ImageAssets.Select(i => ImageSizes[i.name].Height).Aggregate((item, sum) => sum + item);
-            var mwidth = ImageAssets.Select(i => ImageSizes[i.name].Width).Max();
+            // RW-4f: `sizes` is the nominal-aware display geometry (effectiveSizes); skip assets that failed to load.
+            var loaded = ImageAssets.Where(i => sizes.TryGetValue(i.name, out _)).Select(i => sizes[i.name]).ToList();
+            if (loaded.Count == 0)
+            {
+                return; // nothing to measure — degrade silently
+            }
+            var heightaprox = 200 + loaded.Sum(s => s.Height);
+            var mwidth = loaded.Max(s => s.Width);
             if (heightaprox > 1200)
             {
                 Logger.Log(new XenonCompilerMessage() { ErrorMessage = $"Hymn over height: {HymnName}. Hymn interpreted to have only one verse,w with all lines on the same slide. Expected to have {heightaprox} height.", ErrorName = "Verse Overheight", Generator = "XenonASTStitchedHymn:Generate()", Inner = "", Level = XenonCompilerMessageType.Warning, Token = ("", IXenonASTCommand.GetParentExpression(this)._SourceLine) });
@@ -663,10 +832,15 @@ namespace Xenon.Compiler.AST
             WarnAspectRatio(mwidth, heightaprox, Logger);
         }
 
-        private void WarnVerseOverheightStitchAll(XenonErrorLogger Logger, Dictionary<string, SixLabors.ImageSharp.Size> ImageSizes)
+        private void WarnVerseOverheightStitchAll(XenonErrorLogger Logger, Dictionary<string, SixLabors.ImageSharp.Size> sizes)
         {
-            var heightaprox = 200 + ImageSizes.Select(i => i.Value.Height).Aggregate((item, sum) => sum + item);
-            var mwidth = ImageSizes.Values.Select(s => s.Width).Max();
+            // RW-4f: `sizes` is the nominal-aware display geometry (effectiveSizes).
+            if (!sizes.Any())
+            {
+                return; // nothing to measure — degrade silently
+            }
+            var heightaprox = 200 + sizes.Values.Sum(s => s.Height);
+            var mwidth = sizes.Values.Max(s => s.Width);
             if (heightaprox > 1200)
             {
                 Logger.Log(new XenonCompilerMessage() { ErrorMessage = $"Hymn over height: {HymnName}. Hymn requested with 'stichall' flag, but hymn is expected to have {heightaprox} height.", ErrorName = "StitchAll Overheight", Generator = "XenonASTStitchedHymn:Generate()", Inner = "", Level = XenonCompilerMessageType.Warning, Token = ("", IXenonASTCommand.GetParentExpression(this)._SourceLine) });
