@@ -55,6 +55,10 @@ The typical workflow for creating a service is:
 
 ## LSB Import
 
+Slide Creater can import a service saved from [Lutheran Service Builder](https://www.lutheranservicebuilder.com)
+into Xenon source, and — in the preview build — **re-import** it later so your local edits survive as the bulletin
+changes. See the full operator guide: **[`Re-Importing LSB Services`](../reimport-preview/Re-Import-LSB-Services.md)**.
+
 ## Layouts
 
 ## SC Commands
